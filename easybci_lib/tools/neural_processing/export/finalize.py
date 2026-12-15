@@ -42,6 +42,12 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from easybci_lib.tools.neural_processing.export.layout_spec import (
+    CANONICAL,
+    is_middle_process_state,
+    revised_since_export,
+)
+
 logger = logging.getLogger(__name__)
 
 _state = threading.local()
@@ -132,6 +138,8 @@ def maybe_archive_completed_work_dir(
     (``status="ok"``) run not yet archived in this session.
 
     Returns the archived path, or None when no archive was performed.
+    A finished run the user revised (``revised_since_export``) is being
+    continued and is never archived.
 
     Session-scoped idempotent: same ``(session_id, work_dir)`` pair archives
     only once. Pass ``session_id=None`` to bypass the idempotency check
@@ -146,6 +154,8 @@ def maybe_archive_completed_work_dir(
     except Exception:
         return None
     if record.get("status") != "ok":
+        return None
+    if revised_since_export(wd):
         return None
 
     if session_id and SessionDB is not None:
@@ -430,7 +440,13 @@ def _should_keep_middle_process() -> bool:
 
 
 def _cleanup_middle_process(wd: Path, status: str) -> None:
-    """Remove ``<wd>/middle_process/`` after a successful finalize.
+    """Prune ``<wd>/middle_process/`` after a successful finalize.
+
+    Keeps the run's state (``layout_spec.is_middle_process_state``: confirm marker,
+    routing table, inspection, decoder profile, search ledger / split / test
+    read) — the delivered scripts read the routing table and revise_proposal
+    continues a finished run from it — and removes everything else, including
+    the candidate pipelines under ``search/``.
 
     Only runs when ``status == "ok"`` — partial / migrated / failed runs keep
     middle_process so the user can inspect crashed-pipeline artifacts.
@@ -447,13 +463,20 @@ def _cleanup_middle_process(wd: Path, status: str) -> None:
     mp = wd / "middle_process"
     if not mp.exists() or not mp.is_dir():
         return
-    try:
-        shutil.rmtree(mp)
-        logger.info("finalize: removed %s after successful run", mp)
-    except OSError as exc:  # noqa: BLE001
-        logger.warning(
-            "finalize: failed to remove %s (%s) — leaving in place", mp, exc,
-        )
+    doomed = [p for p in mp.iterdir() if not is_middle_process_state(p.name)]
+    search = mp / "search"
+    if search.is_dir():
+        for pattern in CANONICAL.search_scratch_globs:
+            doomed += list(search.glob(pattern))
+    for p in doomed:
+        try:
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        except OSError as exc:  # noqa: BLE001
+            logger.warning("finalize: failed to remove %s (%s) — leaving in place", p, exc)
+    logger.info("finalize: pruned %s after successful run (%d entries removed)", mp, len(doomed))
 
 
 def _cleanup_orphaned_subject_debris(wd: Path, status: str) -> None:
@@ -499,7 +522,12 @@ def finalize_work_dir(
     wd = Path(work_dir)
     if not wd.exists() or not wd.is_dir():
         return None
-
+    if status == "ok" and revised_since_export(wd):
+        # The user revised a finished run and the turn ended before the new
+        # export: the record on disk describes the old plan. Leave the dir to
+        # the next turn's generate_code → … → export_repo.
+        logger.info("finalize_work_dir: %s revised since its export — not finalized", wd)
+        return None
     try:
         from easybci_lib.tools.neural_processing.export.repo_builder import build_mini_repo
 

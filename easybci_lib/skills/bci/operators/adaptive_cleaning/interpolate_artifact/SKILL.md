@@ -7,8 +7,8 @@ metadata:
   tags: [operator, artifact, interpolate_artifact]
   modalities: [eeg, seeg, ecog, meg]
   step_string: "interpolate_artifact"
-  analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, phase_amplitude_coupling, online_inference]
-  analysis_goal_forbidden: []
+  analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, phase_amplitude_coupling]
+  analysis_goal_forbidden: [online_inference]
 ---
 # Artefact-span interpolation
 
@@ -16,19 +16,20 @@ metadata:
 
 Replace samples inside flagged spans with an interpolant estimated from the surrounding signal (linear, PCHIP, spline), leaving the rest of the trace untouched.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`interpolate_artifact:{spans},{window_ms},{method}`
+`interpolate_artifact:{spans},{window_ms},{method}` — e.g. `interpolate_artifact:bad_spans`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `spans` | bad_spans | `bad_spans` (spans marked by earlier steps) or an event label. |
+| `window_ms` | -5~10 | Window around each event (event-label mode), `a~b` ms. |
+| `method` | linear | `linear` \| `pchip`. |
+| `channels` | signal channels | Restrict to channels, `a\|b\|c`. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `spans` | varies | — | annotation label or mask identifying what to replace |
-| `window_ms` | varies | — | [start, end] around each event, e.g. [-5, 10] around a stimulation pulse |
-| `method` | varies | — | linear | pchip | spline |
-| `dilate_s` | varies | — | grow the mask before interpolating |
-| `channels` | varies | — | restrict the interpolation to these channels (e.g. the eye-tracking channels only) |
+Nothing to interpolate (no spans / no matching events) -> not applied. Needs future samples, so it is forbidden for `online_inference`.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["interpolate_artifact"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

@@ -36,7 +36,7 @@ The router may ask ONE question ONLY when ALL hold:
 - No purpose stated → `generic`
 - Quote triggering phrase in `plan/reasoning.md`
 - `scenario`: `research`(default) | `clinical` | `deployment` — infer from user's words
-- `deliverables`: `["preprocessed"]` default. Add `ai_ready` ONLY when user explicitly asks.
+- `deliverables`: `["preprocessed"]` default. Add `ai_ready` ONLY when user explicitly asks — or when `define_decoder` recorded an algorithm (then AI_ready is added automatically).
 
 **Load paradigm skill:** Once you know the paradigm, call `skill_view(name='<paradigm>')` (e.g. `sleep_staging`, `motor_imagery`). This gives domain context for parameter reasoning. If no specific paradigm applies, skip.
 
@@ -102,6 +102,8 @@ steps = [
 
 **Memory footprint advisory.** If the `plan_pipeline` / `suggest_pipeline` / `propose_pipeline` return carries a `memory_footprint` field (peak native memory > 50% of budget), read its `recommendation` string. When it suggests `resample:<sfreq>`, include that step in your `propose_pipeline` steps list at the recommended target — this heads off the runtime `_gate_peak_mb` fallback that would silently decimate later. When it says "already at or below the goal's Nyquist floor", warn the user directly: this file cannot be processed on the current machine without excluding it or moving to a larger host. The advisory is transparent input, not a mandate — you may propose a different sfreq with reason stated in `rationale`.
 
+**Algorithm runs (`define_decoder` was called):** the propose return carries `algorithm_contract`; `presentation_block` starts with the `## Algorithm` section (input contract, validation scenario, differences from the reference preprocessing). A rejected propose (`guard: algorithm_contract`) lists `violations` with `substitutes` — apply them and propose again. Explain each difference you keep from the reference preprocessing in that step's rationale.
+
 ### Step 4 — CONFIRM (the ONE human gate)
 
 Present from `propose_pipeline` return value (`presentation_block` / `proposal` / `viz` / `web_evidence` / `reasoning_preview`). Do NOT read disk — `plan/` does not exist yet.
@@ -122,6 +124,8 @@ Call: `mark_proposal_confirmed(work_dir=..., user_decision=..., proposal_summary
 
 **`presented_steps` REQUIRED on confirm** — must match staged proposal exactly.
 
+When the plan returns `decoder_search_defaults`, its section is part of the proposal — the user's confirmation covers it (see `workflows/decoder_guided_search.md`).
+
 ---
 
 ## Phase 2: Execution (fully automated — no user gates)
@@ -138,7 +142,7 @@ Call: `mark_proposal_confirmed(work_dir=..., user_decision=..., proposal_summary
 
 The handler auto-loads `steps` from `plan/proposal.json`, reads `proposal.confirmed`, and locates `inspection_report.json` — you do NOT need to pass `steps`, `data_info`, or `inspection_report_path`. Only `work_dir` is required.
 
-Writes: `code/pipeline.py + qc.py + vis.py + run.py + requirements.txt` (+ `build_ai_ready.py` iff `ai_ready ∈ deliverables`).
+Writes: `code/[preprocessing/]pipeline.py + qc.py + vis.py + run.py + requirements.txt` (+ `build_ai_ready.py` iff `ai_ready ∈ deliverables`) — `code/preprocessing/` when a decoder-guided search was confirmed (then also `code/decoder_validation/`).
 
 On `success=true`: proceed IMMEDIATELY to Step 6. Do NOT `read_file` on generated scripts.
 
@@ -150,13 +154,13 @@ On `success=true`: proceed IMMEDIATELY to Step 6. Do NOT `read_file` on generate
 
 `preprocess_neural(data_path=<any_input>, steps=[...], modality=..., analysis_goal=..., output_path=<work_dir>)`
 
-Call ONCE. On failure: patch `code/pipeline.py` via `write_file`, re-invoke with SAME args. Hard cap: 3 attempts.
+Call ONCE. On failure: patch `code/[preprocessing/]pipeline.py` via `write_file`, re-invoke with SAME args. Hard cap: 3 attempts.
 
 **Multi-input:** pass any one input as `data_path` (dispatcher uses routing table internally). Do NOT loop the tool call per input.
 
 ### Step 7 — BUILD AI_READY (conditional)
 
-Only if `code/build_ai_ready.py` exists (from Step 5). `save_processed(...)`.
+Only if `code/[preprocessing/]build_ai_ready.py` exists (from Step 5). `save_processed(...)`.
 
 When absent or `ai_ready ∉ deliverables`: `{success: false, skipped: true}` — treat as clean skip.
 
@@ -166,7 +170,7 @@ When absent or `ai_ready ∉ deliverables`: `{success: false, skipped: true}` �
 
 Runs `qc.py` (→ `QC_out/`) then chains `vis.py` (→ `figures/`). Separate autofix counters.
 
-On vis-only failure: repair `code/vis.py`, re-invoke `quality_check`.
+On vis-only failure: repair `code/[preprocessing/]vis.py`, re-invoke `quality_check`.
 
 **Multi-input:** call ONCE — scripts loop over routing table.
 
@@ -182,18 +186,13 @@ likely cause and let the user decide — never drop a session yourself.
 
 **`reasoning` and `step_states` are MANDATORY** — pass through verbatim from earlier steps. Without them, `reasoning.md` falls back to boilerplate.
 
-### Step 10 — CRYSTALLIZE (save proven skill)
+### Step 10 — CRYSTALLIZE (automatic)
 
-`skill_manage(action="create", category="proven-pipelines", name=<modality>-<paradigm>-<N>ch-<freq>hz-<YYYYMMDD>, content=<full skill text>)`
-
-**Skip crystallization when:**
-- `analysis_goal ∈ {generic, exploratory}` (`crystallize_eligible=False`)
-- Missing per-step rationale in `plan/reasoning.md`
-- Missing `data_profile.channels` or `sfreq_hz`
-
-**Required skill content (matches `_render_skill_md` format):**
-- Frontmatter: `name`, `description`, `layer: L1`, `group: proven-pipelines`, `metadata.analysis_goal`, `metadata.data_profile`, `metadata.qc_grade`, `metadata.version`, `metadata.proven_date`, **`metadata.epoch_window`** ([tmin, tmax] used; omit for continuous recordings), **`metadata.epoch_window_source`** (from proposal.json)
-- Body sections: When to Reuse / Data Profile / Pipeline Steps / Per-Step Rationale / Parameters Used / QC Result / When NOT to Reuse / References
+`export_repo` saves the run as a proven-pipeline skill and reports it as
+`proven_skill` (`crystallized`, `name`, or the `reason` it was skipped:
+non-eligible goal, QC grade, missing rationale or data profile, already
+exists). Tell the user the outcome in one line. Do not call
+`skill_manage(action="create", category="proven-pipelines")` yourself.
 
 ---
 

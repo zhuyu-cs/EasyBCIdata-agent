@@ -14,11 +14,13 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
+
 
 def _phase_facts(wd: Path) -> dict:
     confirmed = (wd / "middle_process" / "proposal.confirmed").is_file()
     staged = (wd / "middle_process" / "proposal.staged.json").is_file()
-    code = (wd / "code" / "pipeline.py").is_file()
+    code = (_code_dir(wd) / "pipeline.py").is_file()
     nwb_dir = wd / "preprocessed_output" / "preprocessed"
     has_nwb = nwb_dir.is_dir() and any(nwb_dir.rglob("*.nwb"))
     record = wd / "plan" / "pipeline_record.json"

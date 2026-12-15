@@ -28,6 +28,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -490,12 +492,41 @@ class ModelAssignment(BaseModel):
     task: str = ""
 
 
+def _probe_gateway_for_status(port: int, my_home: str):
+    """Return the Gateway probe when *port* serves *my_home*, else None.
+
+    Only a same-home answer counts: a Gateway from another profile is not this
+    dashboard's backend, and reporting it as "running" would be the mirror of
+    the bug this fixes.
+    """
+    from easybci_cli.gateway import probe_running_gateway
+
+    probe = probe_running_gateway(port, timeout=0.8)
+    if probe is None or probe.home is None:
+        return None
+    if Path(probe.home).resolve() != Path(my_home).resolve():
+        return None
+    return probe
+
+
 @app.get("/api/status")
 async def get_status():
     current_ver, latest_ver = check_config_version()
 
     gateway_pid = get_running_pid()
     gateway_running = gateway_pid is not None
+    if not gateway_running:
+        # The PID file only covers this home, and it can be missing while a
+        # healthy Gateway serves the port (started from another home that has
+        # since been recreated). Ask the port before calling it stopped.
+        probe = await asyncio.to_thread(
+            _probe_gateway_for_status,
+            int(os.environ.get("EASYBCI_GATEWAY_PORT", "8642")),
+            str(get_easybci_home().resolve()),
+        )
+        if probe is not None:
+            gateway_pid = probe.pid
+            gateway_running = True
 
     gateway_state = None
     gateway_platforms: dict = {}
@@ -2521,7 +2552,7 @@ async def get_session_artifacts(session_id: str, request: Request):
         # Deletable artifact paths for the Workspace context menus.
         # pipeline_yaml_path points at the final pipeline source (code/pipeline.py
         # per the mini-repo contract); qc_dir_path at the whole QC_out directory.
-        pipeline_py = wd / "code" / "pipeline.py"
+        pipeline_py = _code_dir(wd) / "pipeline.py"
         if pipeline_py.exists():
             payload["pipeline_yaml_path"] = str(pipeline_py)
         qc_dir = out_dir / "QC_out"
@@ -4976,6 +5007,41 @@ _mount_plugin_api_routes()
 # `/v1/chat/completions`. In dev mode Vite proxies them to :8642; in
 # production the SPA is served by this Dashboard, so we have to proxy ourselves
 # or the browser hits :9119/v1/* and gets a 404.
+#
+# Auth: once API_SERVER_KEY is set the Gateway refuses every /v1 call without a
+# matching Authorization header, and the SPA cannot supply it — the bundle reads
+# `import.meta.env.VITE_API_SERVER_KEY` at BUILD time, so the shipped web_dist
+# carries an empty value and a runtime .env change never reaches the browser.
+# The proxy therefore attaches the key server-side; the browser never holds it.
+def _gateway_auth_headers() -> dict:
+    """Authorization header for the local Gateway, or {} when no key is set."""
+    from easybci_cli.config import get_env_value
+
+    key = (get_env_value("API_SERVER_KEY") or "").strip()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _gateway_proxy_headers(incoming) -> dict:
+    """Forward a browser's headers, rewriting auth when this Gateway has a key.
+
+    With a key configured the incoming Authorization is replaced: the proxy
+    decides which credential its own Gateway is addressed with, so a stale
+    build-time key (or an invented one) cannot reach the server. Without one,
+    a caller-supplied Authorization is passed through untouched — that is the
+    pre-existing behaviour, and the only way a client can talk to a Gateway
+    that expects a credential the proxy doesn't know about.
+    """
+    headers = {
+        k: v for k, v in incoming.items()
+        if k.lower() not in ("host", "content-length", "transfer-encoding")
+    }
+    own_auth = _gateway_auth_headers()
+    if own_auth:
+        headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        headers.update(own_auth)
+    return headers
+
+
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 async def _proxy_gateway_v1(path: str, request: Request):
     import httpx
@@ -4985,8 +5051,7 @@ async def _proxy_gateway_v1(path: str, request: Request):
     if request.url.query:
         target = f"{target}?{request.url.query}"
     body = await request.body()
-    headers = {k: v for k, v in request.headers.items()
-               if k.lower() not in ("host", "content-length", "transfer-encoding")}
+    headers = _gateway_proxy_headers(request.headers)
     accept = (request.headers.get("accept") or "").lower()
     if "text/event-stream" in accept:
         async def _sse():

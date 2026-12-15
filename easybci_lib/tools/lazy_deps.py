@@ -120,6 +120,8 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     # a session without the extra can still read .cdt without the raw-binary
     # fallback.
     "neural.curry": ("curryreader==0.1.2",),
+    "decoder.deep": ("torch==2.11.0",),
+    "decoder.riemann": ("pyriemann==0.12",),
     # MS-Access event DB (Compumedics EVENTS.MDB). pandas-access also needs the
     # system `mdbtools` package (mdb-export) — best-effort; pipeline degrades
     # gracefully when either is absent (see io/psg_annotations.parse_events).

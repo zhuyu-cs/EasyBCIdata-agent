@@ -1,0 +1,15 @@
+name: Ridge / Wiener filter (spikes)
+aliases: [ridge, wiener, wiener filter, linear decoder]
+kind: classical
+task: regression
+compatible_modalities: [spike]
+compatible_goals: [feature_extraction, online_inference]
+input_contract:
+  requires_full_rank: {value: false, confidence: high}
+  causal: {value: false, confidence: high}
+recipe: ["time_bins:n=5", "scaler", "ridge:alpha=1"]
+reference_preprocessing: []
+notes:
+  - "Binned spike counts with a few lagged bins as features (Glaser et al. 2020)."
+citations:
+  - "Glaser JI et al. Machine learning for neural decoding. eNeuro 2020;7(4):ENEURO.0506-19.2020."

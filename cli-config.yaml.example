@@ -21,6 +21,12 @@ runtime:
   # Overridable per invocation with --systemd-scope / --no-systemd-scope
   # or EASYBCI_SYSTEMD_SCOPE=1/0.
   systemd_scope: false
+  # Share of CPU and memory left free while generated scripts and the decoder
+  # search run (0–0.9; 0 disables). Thread caps (OMP_NUM_THREADS, …) you set
+  # yourself always win.
+  resource_reserve: 0.25
+  # Priority drop of every script subprocess (os.nice; 0 disables, POSIX only).
+  subprocess_nice: 10
 
 # =============================================================================
 # Model Configuration
@@ -672,6 +678,21 @@ agent:
     uwu: "hewwo! i'm your fwiendwy assistant uwu~ i wiww twy my best to hewp you! *nuzzles your code* OwO what's this? wet me take a wook! i pwomise to be vewy hewpful >w<"
     philosopher: "Greetings, seeker of wisdom. I am an assistant who contemplates the deeper meaning behind every query. Let us examine not just the 'how' but the 'why' of your questions. Perhaps in solving your problem, we may glimpse a greater truth about existence itself."
     hype: "YOOO LET'S GOOOO!!! 🔥🔥🔥 I am SO PUMPED to help you today! Every question is AMAZING and we're gonna CRUSH IT together! This is gonna be LEGENDARY! ARE YOU READY?! LET'S DO THIS! 💪😤🚀"
+
+# Decoder-guided preprocessing search (optimize_pipeline_for_decoder).
+decoder_search:
+  slice_seconds: 1500             # one tool call works at most this long, then returns in_progress
+  workers: 2                      # candidate pipelines preprocessed in parallel
+  seeds: 3                        # full mode: seeds 42, 43, ... for the baseline and the top-k recheck (ranked by the mean)
+  eta: 3                          # deep decoders: successive halving keeps the top 1/eta
+  top_k: 3                        # candidates rechecked with every seed before the winner is picked
+  patience: 2                     # combination rounds without a new leader before stopping
+  low_fidelity_max_epochs: 10     # deep decoders: --max-epochs of the cheap screening run
+  low_fidelity_train_fraction: 0.5
+  python: ""                      # interpreter for deep train / eval scripts; empty = this venv
+  deep_timeout_seconds: 0         # 0 = no limit
+  default_combinations: 6         # combinations added to the default budget shown with the proposal
+  sessions_per_subject: 2         # sessions of each subject the search runs on (first and last first); 0 = all
 
 # =============================================================================
 # Toolsets

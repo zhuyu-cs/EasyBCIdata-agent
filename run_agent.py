@@ -562,10 +562,13 @@ You MUST follow the pipeline skill's 14-step flow:
 1. inspect_data → 2. infer analysis_goal → 3. deep_inspect → 4. proven-pipeline reuse check →
 5. plan → 6. propose_pipeline (stages middle_process/proposal.staged.json; plan/ NOT written yet) →
 7. CONFIRM with user, then mark_proposal_confirmed (materializes plan/ + writes proposal.confirmed) →
-8. generate_code (writes code/pipeline.py + qc.py + run.py + requirements.txt) →
-9. preprocess_neural (runs code/pipeline.py) → 10. save_processed (runs build_ai_ready.py) →
-11. quality_check (runs code/qc.py) → 12. export_repo (assembles the final mini-repo) →
-13. skill_manage (save proven-pipeline) → 14. cleanup middle_process/.
+8. generate_code (writes code/[preprocessing/]pipeline.py + qc.py + run.py + requirements.txt;
+   code/preprocessing/ + code/decoder_validation/ when the run serves a decoder) →
+9. preprocess_neural (runs pipeline.py) → 10. save_processed (runs build_ai_ready.py) →
+11. quality_check (runs qc.py) → 12. export_repo (assembles the final mini-repo) →
+13. report export_repo's proven_skill (saved automatically — no skill_manage) → 14. cleanup middle_process/
+(automatic; the run state stays). A change the user asks for after delivery: revise_proposal in the SAME
+work dir, then generate_code → preprocess_neural → save_processed → quality_check → export_repo.
 
 ## Tool invocation — these are function-calling tools, not Python modules or CLI
 The 14 names above (inspect_data, deep_inspect, propose_pipeline, generate_code,

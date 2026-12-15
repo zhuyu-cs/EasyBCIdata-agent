@@ -255,12 +255,11 @@ def _search_web_for_remedies(
         from easybci_lib.tools.neural_processing.research.query_builder import build_queries
         from easybci_lib.tools.neural_processing.research.search_cache import SearchCache
         from easybci_lib.tools.neural_processing.research.evidence_synthesizer import synthesize_evidence
-        from easybci_agent.web_search_registry import get_active_search_provider
+        from easybci_agent.web_search_registry import failover_providers, search_with_failover
     except ImportError:
         return None
 
-    provider = get_active_search_provider()
-    if provider is None:
+    if not failover_providers("search"):
         return None
 
     issue_names = [i.get("check", "") for i in issues]
@@ -297,7 +296,7 @@ def _search_web_for_remedies(
     search_results = []
     for sq in queries[:3]:
         try:
-            response = provider.search(sq.query, limit=3)
+            response = search_with_failover(sq.query, limit=3)
             if response and response.get("success"):
                 search_results.append({
                     "query": sq.query,

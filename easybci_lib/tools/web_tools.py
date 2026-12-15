@@ -133,6 +133,7 @@ from easybci_agent.auxiliary_client import (
     extract_content_or_reasoning,
     get_async_text_auxiliary_client,
 )
+from easybci_agent.web_search_registry import extract_with_failover, search_with_failover
 from easybci_lib.tools.debug_helpers import DebugSession
 # Imported solely so unit tests can monkeypatch these names on
 # tools.web_tools (the firecrawl plugin reads them via its own import chain).
@@ -192,44 +193,6 @@ def _get_backend() -> str:
             return backend
 
     return ""  # no backend available — web search tools stay unregistered
-
-
-def _get_search_backend() -> str:
-    """Determine which backend to use for web_search specifically.
-
-    Selection priority:
-    1. ``web.search_backend`` (per-capability override)
-    2. ``web.backend`` (shared fallback — existing behavior)
-    3. Auto-detect from env vars
-
-    This enables using different providers for search vs extract
-    (e.g. SearXNG for search + Firecrawl for extract).
-    """
-    return _get_capability_backend("search")
-
-
-def _get_extract_backend() -> str:
-    """Determine which backend to use for web_extract specifically.
-
-    Selection priority:
-    1. ``web.extract_backend`` (per-capability override)
-    2. ``web.backend`` (shared fallback — existing behavior)
-    3. Auto-detect from env vars
-    """
-    return _get_capability_backend("extract")
-
-
-def _get_capability_backend(capability: str) -> str:
-    """Shared helper for per-capability backend selection.
-
-    Reads ``web.{capability}_backend`` from config; if set and available,
-    uses it. Otherwise falls through to the shared ``_get_backend()``.
-    """
-    cfg = _load_web_config()
-    specific = (cfg.get(f"{capability}_backend") or "").lower().strip()
-    if specific and _is_backend_available(specific):
-        return specific
-    return _get_backend()
 
 
 def _is_backend_available(backend: str) -> bool:
@@ -854,37 +817,14 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         if is_interrupted():
             return tool_error("Interrupted", success=False)
 
-        # Dispatch through the web search registry. All 6 providers
-        # (brave-free, searxng, exa, parallel, tavily, firecrawl)
-        # now live as plugins; the dispatcher is just a registry lookup +
-        # delegation. Sync only — every provider's search() is sync.
-        from easybci_agent.web_search_registry import (
-            get_active_search_provider,
-            get_provider as _wsp_get_provider,
-        )
-
-        backend = _get_search_backend()
-        provider = _wsp_get_provider(backend) if backend else None
-        if provider is None or not provider.supports_search():
-            # Fall back to availability-walked active provider when the
-            # configured backend isn't a registered search provider (typo,
-            # uninstalled plugin, or capability mismatch).
-            provider = get_active_search_provider()
-
-        if provider is None:
-            response_data = {
-                "success": False,
-                "error": (
-                    "No web search provider configured. "
-                    "Run `easybci tools` to set one up."
-                ),
-            }
-        else:
+        # Every keyed provider is tried in order (configured backend first);
+        # a failing one hands over to the next.
+        response_data = search_with_failover(query, limit)
+        if response_data.get("success"):
             logger.info(
                 "Web search via %s: '%s' (limit: %d)",
-                provider.name, query, limit,
+                response_data.get("provider"), query, limit,
             )
-            response_data = provider.search(query, limit)
             response_data = _maybe_summarize_search_descriptions(response_data, query)
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
@@ -982,70 +922,20 @@ async def web_extract_tool(
         if not safe_urls:
             results = []
         else:
-            backend = _get_extract_backend()
-
-            # All six providers (brave-free, searxng, exa, parallel,
-            # tavily, firecrawl) now live as plugins. The dispatcher is a
-            # registry lookup + delegation. Some providers' extract() is
-            # async (parallel, firecrawl), others sync (exa, tavily) — we
-            # detect coroutine functions and await; sync functions run
-            # inline (the policy gate, SSRF re-check, etc. live inside the
-            # provider itself for the firecrawl per-URL loop).
-            from easybci_agent.web_search_registry import (
-                get_active_extract_provider,
-                get_provider as _wsp_get_provider,
+            # Same ordered failover as web_search, on a worker thread so the
+            # event loop is not blocked (async providers run there too).
+            outcome = await asyncio.to_thread(
+                extract_with_failover, safe_urls, format=format
             )
-
-            provider = _wsp_get_provider(backend) if backend else None
-            if provider is None or not provider.supports_extract():
-                # When the configured name IS registered but doesn't support
-                # extract (search-only providers like brave-free /
-                # searxng), surface that as a typed "search-only" error
-                # rather than silently switching backends. When the name
-                # isn't registered at all (typo / uninstalled plugin), fall
-                # through to the active-provider walk.
-                if provider is not None and not provider.supports_extract():
-                    return json.dumps(
-                        {
-                            "success": False,
-                            "error": (
-                                f"{provider.display_name} is a search-only "
-                                "backend and cannot extract URL content. "
-                                "Set web.extract_backend to firecrawl, "
-                                "tavily, exa, or parallel."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-                provider = get_active_extract_provider()
-                if provider is None:
-                    return json.dumps(
-                        {
-                            "success": False,
-                            "error": (
-                                "No web extract provider configured. "
-                                "Set web.extract_backend to firecrawl, "
-                                "tavily, exa, or parallel."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-
-            logger.info(
-                "Web extract via %s: %d URL(s)", provider.name, len(safe_urls)
-            )
-
-            # Async-or-sync dispatch: parallel + firecrawl have async
-            # extract(); exa + tavily are sync.
-            import inspect
-            if inspect.iscoroutinefunction(provider.extract):
-                results = await provider.extract(safe_urls, format=format)
-            else:
-                # Run sync extract() in a thread so we don't block the
-                # event loop on network I/O.
-                results = await asyncio.to_thread(
-                    provider.extract, safe_urls, format=format
+            if outcome["provider"] is None:
+                return json.dumps(
+                    {"success": False, "error": outcome["error"]},
+                    ensure_ascii=False,
                 )
+            logger.info(
+                "Web extract via %s: %d URL(s)", outcome["provider"], len(safe_urls)
+            )
+            results = outcome["results"]
 
         # Merge any SSRF-blocked results back in
         if ssrf_blocked:

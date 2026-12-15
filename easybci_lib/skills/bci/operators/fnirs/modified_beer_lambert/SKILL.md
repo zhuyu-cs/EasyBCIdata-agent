@@ -6,7 +6,7 @@ group: fnirs
 metadata:
   tags: [operator, fnirs, mbll, beer_lambert, hbo, hbr, hemoglobin]
   modalities: [fnirs]
-  step_string: "mBLL"
+  step_string: "modified_beer_lambert"
   analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, online_inference]
   analysis_goal_forbidden: []
 ---
@@ -34,13 +34,15 @@ Where `L = source-detector distance`, `DPF = differential pathlength factor`.
 
 ## Parameter Format & Defaults
 
-`mBLL:{distance_cm},{dpf_730},{dpf_850}`
+`modified_beer_lambert:{ppf}` — e.g. `modified_beer_lambert:ppf=6`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `distance_cm` | float | 3.0 | Source-detector distance (cm). |
-| `dpf_lo` (kw) | float | 6.0 | DPF for shorter wavelength. |
-| `dpf_hi` (kw) | float | 5.0 | DPF for longer wavelength. |
+| Parameter | Default | Description |
+|---|---|---|
+| `ppf` | 6 | Partial pathlength factor. |
+
+Needs optical-density channels (insert `optical_density` first); output channels are `hbo` / `hbr` in M. `mBLL` is accepted as a synonym.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["modified_beer_lambert"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

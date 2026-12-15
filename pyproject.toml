@@ -90,6 +90,8 @@ neural = [
 # them out of the box rather than waiting for the first NWB write to trigger
 # the LAZY_DEPS["neural.pynwb"] path.
 nwb = ["pynwb==3.1.3", "hdmf==4.3.1"]
+decoder-deep = ["torch==2.11.0"]
+decoder-riemann = ["pyriemann==0.12"]
 dev = ["debugpy==1.8.21", "pytest==9.1.1", "pytest-asyncio==1.4.0", "pytest-xdist==3.8.0", "pytest-split==0.11.0", "mcp==1.28.0", "ty==0.0.51", "ruff==0.15.18"]
 matrix = ["mautrix[encryption]==0.21.0", "Markdown==3.10.2", "aiosqlite==0.22.1", "asyncpg==0.31.0", "aiohttp-socks==0.11.0"]
 cli = ["simple-term-menu==1.6.6"]
@@ -213,6 +215,8 @@ py-modules = ["run_agent"]
 [tool.setuptools.package-data]
 easybci_cli = ["web_dist/**/*"]
 easybci_lib = ["locales/*.yaml"]
+"easybci_lib.tools.neural_processing.decoder" = ["catalog/*.yaml"]
+"easybci_lib.tools.neural_processing.decoder.runtime" = ["interface.md"]
 "services.gateway" = ["assets/**/*"]
 
 [tool.setuptools.packages.find]

@@ -16,23 +16,19 @@ metadata:
 
 Mark contaminated time spans without changing the data: blink events from an EOG channel, muscle bursts by high-frequency z-score, high-amplitude transients by robust amplitude statistics, EMG contamination from a monitor channel envelope.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`detect_artifact_spans:{method},{band},{threshold}`
+`detect_artifact_spans:{method},{band},{threshold}` — e.g. `detect_artifact_spans:amplitude_iqr`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `method` | amplitude_iqr | `amplitude_iqr` \| `muscle_zscore` \| `eog_events` \| `emg_envelope`. |
+| `band` | per method | `lo~hi` Hz; muscle / EMG default `110~140` (capped at 0.45 x fs), blinks `1~10`. |
+| `threshold` | per method | IQR multiple (6) / muscle score (4, MNE `annotate_muscle_zscore`: per-channel z of the band envelope, summed / sqrt(n_ch), 4 Hz low-pass) / robust z of blinks (3). Marking more than 10 % of the recording raises a warning. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `method` | varies | — | eog_events | muscle_zscore | amplitude_iqr | emg_envelope |
-| `band` | varies | — | band the detector works in (1-10 Hz for blinks, 110-140 Hz for muscle) |
-| `threshold` | varies | — | z-score, sigma or IQR multiple |
-| `window_s` | varies | — | analysis window the criterion is evaluated over |
-| `step_s` | varies | — | hop between successive windows for sliding detectors |
-| `duration_s` | varies | — | length of the annotation written around each hit |
-| `monitor_channels` | varies | — | channels the detector reads |
-| `min_length_good_s` | varies | — | shortest gap kept between annotations |
-| `dilate_s` | varies | — | grow every detected span by this many seconds at each end, so that a downstream repair or rejection also covers the artifact's shoulders - the samples that fall below the threshold but are still contaminated |
+Only marks: spans join `meta["bad_spans"]` (overlapping trials are rejected, spans go to NWB `invalid_times`). `eog_events` needs an EOG or frontal-pole channel; `emg_envelope` needs EMG-typed channels.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["detect_artifact_spans"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

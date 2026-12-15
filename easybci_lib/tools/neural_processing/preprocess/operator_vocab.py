@@ -31,6 +31,7 @@ Design notes
 from __future__ import annotations
 
 import difflib
+import re
 from typing import Any, Callable, Dict, List, Tuple
 
 # The canonical operator vocabulary — union of engine + codegen + skill executors.
@@ -72,6 +73,14 @@ CANONICAL_OPERATORS: frozenset[str] = frozenset({
     "no_op",
     "sleep_stager",
     "respiratory_events", "plm_detect", "epoch_qc_sleep",
+    # executors in preprocess/ops/artifact
+    "asr", "ssp_eog", "ssp_ecg",
+    # executors in preprocess/ops/filter
+    "zapline", "comb_filter",
+    # executors in preprocess/ops/reference
+    "mastoid_reference", "laplacian_ref",
+    # executors in preprocess/ops/fnirs
+    "optical_density", "modified_beer_lambert", "short_separation_regression",
 })
 
 
@@ -94,13 +103,13 @@ TRIAL_STAGE = "trial_stage"
 
 OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     # channel ops
-    "pick_channels":         frozenset({ENGINE}),
+    "pick_channels":         frozenset({ENGINE, CODEGEN}),
     "drop_bads":             frozenset({ENGINE, CODEGEN}),
     "drop_nondata_channels": frozenset({ENGINE, CODEGEN}),
-    "interpolate_bads":      frozenset({ENGINE}),
+    "interpolate_bads":      frozenset({ENGINE, CODEGEN}),
     # reference
     "car":                   frozenset({ENGINE, CODEGEN}),
-    "bipolar_ref":           frozenset({ENGINE}),
+    "bipolar_ref":           frozenset({ENGINE, CODEGEN}),
     # filter / transform
     "notch":                 frozenset({ENGINE, CODEGEN}),
     "bandpass":              frozenset({ENGINE, CODEGEN}),
@@ -127,7 +136,7 @@ OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     # epoch / segmentation
     "epoch":                 frozenset({SKILL}),
     "segment":               frozenset({SKILL}),
-    "baseline_correct":      frozenset({SKILL}),
+    "baseline_correct":      frozenset({TRIAL_STAGE}),
     "reject_epochs":         frozenset({TRIAL_STAGE}),
     # event / trial management
     "define_events":         frozenset({SKILL}),
@@ -136,31 +145,31 @@ OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     "select_events":         frozenset({SKILL}),
     "attach_metadata":       frozenset({SKILL}),
     # channel (extended)
-    "detect_bads":           frozenset({SKILL}),
-    "mark_bads":             frozenset({SKILL}),
+    "detect_bads":           frozenset({CODEGEN}),
+    "mark_bads":             frozenset({CODEGEN}),
     "set_channel_types":     frozenset({SKILL}),
-    "set_montage":           frozenset({SKILL}),
-    "derive_bipolar_channel": frozenset({SKILL}),
-    "minmax_scale":          frozenset({SKILL}),
+    "set_montage":           frozenset({CODEGEN}),
+    "derive_bipolar_channel": frozenset({CODEGEN}),
+    "minmax_scale":          frozenset({CODEGEN}),
     # adaptive cleaning (extended)
     "ic_classify":           frozenset({SKILL}),
     "manual_ic_selection":   frozenset({SKILL}),
-    "detect_artifact_spans": frozenset({SKILL}),
-    "interpolate_artifact":  frozenset({SKILL}),
+    "detect_artifact_spans": frozenset({CODEGEN}),
+    "interpolate_artifact":  frozenset({CODEGEN}),
     "reject_bad_segments":   frozenset({CODEGEN}),
     "wavelet_ica":           frozenset({SKILL}),
-    "overlap_regression":    frozenset({SKILL}),
+    "overlap_regression":    frozenset({CODEGEN}),
     # MEG hardware
-    "maxwell_filter":        frozenset({SKILL}),
-    "ctf_grad_comp":         frozenset({SKILL}),
+    "maxwell_filter":        frozenset({CODEGEN}),
+    "ctf_grad_comp":         frozenset({CODEGEN}),
     "estimate_head_position": frozenset({SKILL}),
     "align_head_position":   frozenset({SKILL}),
     # filter (extended)
-    "detrend":               frozenset({SKILL}),
+    "detrend":               frozenset({CODEGEN}),
     "filter_bank":           frozenset({SKILL}),
-    "smooth":                frozenset({SKILL}),
+    "smooth":                frozenset({CODEGEN}),
     # reference (extended)
-    "reref_channels":        frozenset({SKILL}),
+    "reref_channels":        frozenset({CODEGEN}),
     # spatial (extended)
     "dss":                   frozenset({SKILL}),
     # spectral (extended)
@@ -170,9 +179,9 @@ OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     "graph_metrics":         frozenset({SKILL}),
     # dataset-level
     "concatenate":           frozenset({SKILL}),
-    "crop":                  frozenset({SKILL}),
+    "crop":                  frozenset({CODEGEN}),
     "split_runs":            frozenset({SKILL}),
-    "equalize_channels":     frozenset({SKILL}),
+    "equalize_channels":     frozenset({CODEGEN}),
     "exclude_subjects":      frozenset({SKILL}),
     "sort_epochs":           frozenset({SKILL}),
     # misc
@@ -183,6 +192,17 @@ OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     "respiratory_events":    frozenset({SKILL}),
     "plm_detect":            frozenset({SKILL}),
     "epoch_qc_sleep":        frozenset({SKILL}),
+    # executors in preprocess/ops (not in the original vocabulary)
+    "asr":                   frozenset({CODEGEN}),
+    "ssp_eog":               frozenset({CODEGEN}),
+    "ssp_ecg":               frozenset({CODEGEN}),
+    "zapline":               frozenset({CODEGEN}),
+    "comb_filter":           frozenset({CODEGEN}),
+    "mastoid_reference":     frozenset({CODEGEN}),
+    "laplacian_ref":         frozenset({CODEGEN}),
+    "optical_density":       frozenset({CODEGEN}),
+    "modified_beer_lambert": frozenset({CODEGEN}),
+    "short_separation_regression": frozenset({CODEGEN}),
 }
 
 # Invariant: the capability table and CANONICAL_OPERATORS describe the same set,
@@ -223,6 +243,44 @@ def runnable_operators() -> List[str]:
             if CODEGEN in ex or TRIAL_STAGE in ex]
 
 
+# Step classes shared by plan-time policies (cleanup injection, ocular
+# coverage). Policies read these instead of keeping their own lists.
+REFERENCE_OPS: frozenset[str] = frozenset({
+    "car", "bipolar_ref", "reref_channels", "mastoid_reference", "laplacian_ref",
+})
+# Steps that read EOG / ECG / EMG channels, so the data-only cleanup must
+# come after the last of them. detect_artifact_spans counts only for its
+# eog_events / emg_envelope methods (see ``consumes_aux_channels``).
+AUX_CHANNEL_CONSUMERS: frozenset[str] = frozenset({
+    "ica", "regression_eog", "ssp_eog", "ssp_ecg", "derive_bipolar_channel",
+    "detect_artifact_spans",
+})
+BAD_CHANNEL_HANDLERS: frozenset[str] = frozenset({
+    "drop_bads", "detect_bads", "mark_bads", "interpolate_bads",
+})
+# Steps with a ``causal=1`` form, forced for online (real-time) analysis.
+CAUSAL_CAPABLE_OPS: frozenset[str] = frozenset({"smooth", "comb_filter"})
+# Steps that remove ocular artifacts, and steps that remove power-line noise: one
+# member of a class does the job of another (decoder-guided search swaps them).
+OCULAR_OPS: frozenset[str] = frozenset({"ica", "regression_eog", "ssp_eog"})
+LINE_NOISE_OPS: frozenset[str] = frozenset({"notch", "zapline", "comb_filter"})
+
+# Steps whose fit reads trial labels (supervised spatial filters, label-aware
+# rejection). Decoder-guided search may only run them fitted on the training
+# split and applied to the rest; no executor supports that yet, so a candidate
+# containing one is rejected.
+LABEL_FIT_OPS: frozenset[str] = frozenset()
+
+
+def consumes_aux_channels(step: Any) -> bool:
+    """True when ``step`` reads auxiliary (EOG / ECG / EMG) channels."""
+    op, _, param = step_to_string(step).partition(":")
+    op = op.strip()
+    if op == "detect_artifact_spans":
+        return param.split(",", 1)[0].strip() in ("eog_events", "emg_envelope")
+    return op in AUX_CHANNEL_CONSUMERS
+
+
 # ── Substitutes for non-runnable operators ──────────────────────────────────
 # Shown to the LLM when the plan-time gate rejects a step, so it can propose a
 # runnable alternative instead of discovering the gap at execution time.
@@ -238,44 +296,21 @@ _EPOCHING_NOTE = (
 _EVENTS_NOTE = "events are read automatically from the recording / sidecar; no step needed"
 _DATASET_NOTE = "dataset-level operation, not a per-file pipeline step"
 _MEG_NOTE = (
-    "MEG hardware compensation is not available in the generated pipeline; "
-    "apply it upstream before EasyBCI"
+    "MEG head-position estimation / alignment is not available in the generated "
+    "pipeline; apply it upstream before EasyBCI"
 )
-_FNIRS_NOTE = "fNIRS optical conversion is not available in the generated pipeline"
 
 _SUBSTITUTES: Dict[str, Tuple[Tuple[str, ...], str]] = {
     # ocular / artifact
-    "ssp_eog": (("regression_eog", "ica"), ""),
-    "ssp_ecg": (("ica",), ""),
-    "asr": (("reject_bad_segments", "clip"), ""),
     "wavelet_ica": (("ica",), ""),
     "ic_classify": (("ica",), ""),
     "manual_ic_selection": (("ica",), ""),
-    "overlap_regression": (("regression_eog",), ""),
     "autoreject": (("reject_epochs",), ""),
-    "detect_artifact_spans": (("reject_bad_segments",), ""),
-    "interpolate_artifact": (("reject_bad_segments", "clip"), ""),
     # filter
-    "zapline": (("notch",), ""),
-    "comb_filter": (("notch",), ""),
-    "detrend": (("bandpass",), "use a high-pass edge, e.g. bandpass:0.1,"),
-    "high_pass_dc_removal": (("bandpass",), "use a high-pass edge, e.g. bandpass:0.1,"),
-    "smooth": (("bandpass",), "use a low-pass edge, e.g. bandpass:,30"),
-    "anti_alias_resample": (("resample",), "resample applies its own anti-alias filter"),
     # reference
-    "bipolar_ref": (("car",), ""),
-    "reref_channels": (("car",), ""),
-    "laplacian_ref": (("car",), ""),
-    "mastoid_reference": (("car",), ""),
     "rest_reference": (("car",), ""),
     # channel
-    "interpolate_bads": (("drop_bads",), "bad channels are dropped, not interpolated"),
-    "detect_bads": (("drop_bads",), "drop_bads:auto detects and drops"),
-    "mark_bads": (("drop_bads",), "name channels explicitly: drop_bads:auto,<ch1>,<ch2>"),
-    "pick_channels": (("drop_nondata_channels", "drop_bads"), ""),
-    "minmax_scale": (("scale",), "scale:minmax"),
     "set_channel_types": ((), "channel types come from the loader; no step needed"),
-    "set_montage": ((), "no montage is needed by the generated pipeline"),
     # spike
     "spike_sorting": (("threshold_spike",), ""),
     "bin_spikes": (("mua_binning",), ""),
@@ -289,22 +324,20 @@ _NOTE_GROUPS: Tuple[Tuple[frozenset, str], ...] = (
         "dtf_pdc", "granger_causality", "pli_wpli", "plv", "cwt_morlet",
         "log_band_power", "multitaper_psd", "spectral_edge_freq", "stft",
         "dipole_fit", "lcmv_beamformer", "sloreta", "extract_psd_bands",
-        "extract_csp", "extract_tfr", "extract_connectivity", "baseline_correct",
+        "extract_csp", "extract_tfr", "extract_connectivity",
         "autocorrelogram", "cross_correlogram", "waveform_snippet",
         "peakdetect_qrs", "hfo_detector", "ied_detector", "sleep_stager",
         "respiratory_events", "plm_detect", "epoch_qc_sleep",
         "electrode_coord_validate", "marker_integrity_check",
-        "derive_bipolar_channel",
     }), _DOWNSTREAM_NOTE),
     (frozenset({"epoch", "segment"}), _EPOCHING_NOTE),
     (frozenset({"define_events", "import_events", "repair_events",
                 "select_events", "attach_metadata"}), _EVENTS_NOTE),
-    (frozenset({"concatenate", "crop", "split_runs", "equalize_channels",
-                "exclude_subjects", "sort_epochs"}), _DATASET_NOTE),
-    (frozenset({"maxwell_filter", "ctf_grad_comp", "estimate_head_position",
+    (frozenset({"concatenate", "split_runs", "sort_epochs"}), _DATASET_NOTE),
+    (frozenset({"exclude_subjects"}),
+     "applied at the routing layer by scan_dataset_quality (excluded files are unrouted)"),
+    (frozenset({"estimate_head_position",
                 "align_head_position"}), _MEG_NOTE),
-    (frozenset({"modified_beer_lambert", "optical_density",
-                "short_separation_regression"}), _FNIRS_NOTE),
 )
 
 
@@ -334,6 +367,9 @@ def _param_value_str(value: Any, list_sep: str = ",") -> str:
 
 # Operators whose param string is ``key=value`` pairs rather than positional
 # values — serializing their dict params by value alone loses every key.
+# ``clip`` dict keys that carry their unit: ``uv`` / ``threshold_uv`` / ``max_abs_mv`` …
+_CLIP_UNITS = {"uv": "uV", "mv": "mV", "nv": "nV", "v": "V", "pt": "pT", "ft": "fT", "t": "T"}
+_CLIP_KEY_UNIT = re.compile(r"(?:^|_)(uv|mv|nv|pt|ft|v|t)$")
 _KV_PARAM_OPERATORS: frozenset = frozenset({"reject_epochs", "reject_bad_segments"})
 
 # Multi-slot positional operators: dict params are placed by key name, never
@@ -406,6 +442,7 @@ def step_to_string(step: Any) -> str:
     if not isinstance(step, dict):
         return str(step or "").strip()
     op = str(step.get("operator") or step.get("name") or "").strip()
+    op = OPERATOR_RENAMES.get(op.lower(), op)
     params = step.get("params")
     if params is None:
         params = step.get("parameters")
@@ -419,10 +456,15 @@ def step_to_string(step: Any) -> str:
             if low.get("sd") not in (None, ""):
                 ps = "sd=" + _param_value_str(low["sd"])
             else:
-                v = next((low[k] for k in ("max_abs", "threshold", "value", "uv") if low.get(k) not in (None, "")),
-                         next((val for key, val in low.items() if key != "unit"), None))
-                unit = "uV" if "uv" in low and low.get("uv") not in (None, "") else low.get("unit")
-                ps = _param_value_str(v) + (str(unit).strip() if unit not in (None, "") else "")
+                # a unit may ride on the key (``uv``, ``threshold_uv``): without it the
+                # number would be read in data units (volts for MNE EEG) and clip nothing
+                vals = {k: v for k, v in low.items() if v not in (None, "") and k not in ("unit", "mode")}
+                key = next((k for k in ("max_abs", "threshold", "value", "uv") if k in vals),
+                           next((k for k in vals if _CLIP_KEY_UNIT.search(k)), next(iter(vals), None)))
+                m = _CLIP_KEY_UNIT.search(key or "")
+                unit = low.get("unit") if low.get("unit") not in (None, "") else (
+                    _CLIP_UNITS[m.group(1)] if m else None)
+                ps = _param_value_str(vals.get(key)) + (str(unit).strip() if unit not in (None, "") else "")
         elif op.lower() in _KV_PARAM_OPERATORS:
             ps = ",".join(
                 "{}={}".format(k, _param_value_str(v, "~"))
@@ -526,6 +568,29 @@ def _syn_drop_bads(param: str) -> str:
     return f"drop_bads:{param}" if param.strip() else "drop_bads"
 
 
+def _syn_high_pass_dc_removal(param: str) -> str:
+    return "bandpass:{},".format(param.strip() or "0.1")
+
+
+def _syn_anti_alias_resample(param: str) -> str:
+    return f"resample:{param.strip()}" if param.strip() else "resample"
+
+
+# Pure renames (skill doc long-names → canonical short-names): the parameters mean the same, so
+# ``step_to_string`` applies them before ordering dict params — ``bandpass_filter`` {l_freq, h_freq}
+# must serialize like ``bandpass`` (low, high), not in dict order.
+OPERATOR_RENAMES: Dict[str, str] = {
+    "notch_filter": "notch",
+    "bandpass_filter": "bandpass",
+    "mbll": "modified_beer_lambert",
+    "short_sep_regression": "short_separation_regression",
+}
+
+
+def _rename(canonical: str) -> Callable[[str], str]:
+    return lambda p: f"{canonical}:{p}" if p else canonical
+
+
 # Synonym operator-token → rewrite(param) -> canonical step string.
 OPERATOR_SYNONYMS: Dict[str, Callable[[str], str]] = {
     "highpass": _syn_highpass,
@@ -537,9 +602,9 @@ OPERATOR_SYNONYMS: Dict[str, Callable[[str], str]] = {
     "bad_channels": _syn_drop_bads,
     "drop_bad_channels": _syn_drop_bads,
     "reject_channels": _syn_drop_bads,
-    # Skill doc long-names → canonical short-names
-    "notch_filter": lambda p: f"notch:{p}" if p else "notch",
-    "bandpass_filter": lambda p: f"bandpass:{p}" if p else "bandpass",
+    **{alias: _rename(op) for alias, op in OPERATOR_RENAMES.items()},
+    "high_pass_dc_removal": _syn_high_pass_dc_removal,
+    "anti_alias_resample": _syn_anti_alias_resample,
 }
 
 

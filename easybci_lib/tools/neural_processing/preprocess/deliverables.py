@@ -3,7 +3,8 @@
 `deliverables` is the delivery-output axis: which artefact families a run
 produces. It replaces the old "goal.produces_ai_ready auto-inference" as the
 gate for beyond-NWB outputs. `preprocessed` (NWB) is ALWAYS implied. `ai_ready`
-(epochs.pkl) is opt-in — added only when the user explicitly asks at confirm.
+(epochs.pkl) is added when the user explicitly asks, or when an algorithm
+profile exists (the data is then shaped for that decoder).
 
 Consumers: neural_tools.py (propose/confirm/codegen), contract_check.py,
 repo_builder.py.
@@ -40,6 +41,14 @@ def normalize_deliverables(deliverables: Optional[List[str]]) -> List[str]:
         )
     requested.add("preprocessed")
     return [d for d in _ORDER if d in requested]
+
+
+ALGORITHM_CONTRACT_REASON = "algorithm_contract"
+
+
+def require_ai_ready_for_algorithm(deliverables: Optional[List[str]]) -> List[str]:
+    """Deliverables once an algorithm profile exists: AI_ready is always produced."""
+    return normalize_deliverables(list(deliverables or []) + ["ai_ready"])
 
 
 def resolve_deliverables(

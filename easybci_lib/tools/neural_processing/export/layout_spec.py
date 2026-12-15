@@ -14,12 +14,15 @@ Consumers:
 - ``export/finalize.py``      verify_and_repair on finalize
 - ``repair_layout`` tool      schema derives required paths
 - ``pipeline`` SKILL.md       Step 12 references CANONICAL
+- every reader of the generated scripts — through code_dir() / rel_code() / work_dir_of()
 
 Any new consumer must be added here so we can grep the surface later.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Mapping
 
 try:
@@ -64,14 +67,34 @@ class LayoutSpec:
     )
     figures_root: str = "preprocessed_output/figures"
     qc_root: str = "preprocessed_output/QC_out"
+    code_root: str = "code"
+    preprocessing_subdir: str = "preprocessing"
+    validation_subdir: str = "decoder_validation"
+    validation_files: tuple[str, ...] = ("validate.py", "split.json", "inputs.json", "README.md")
     forbidden_paths: tuple[str, ...] = (
         "code/middle_process",
+        "code/preprocessing/middle_process",
     )
     filename_disallowed_chars: tuple[str, ...] = (" ",)
     preprocessed_ext_allowed: tuple[str, ...] = (".nwb",)
     ai_ready_ext_allowed: tuple[str, ...] = (".pkl",)
     figures_ext_allowed: tuple[str, ...] = (".png",)
     transient_top_level: tuple[str, ...] = ("middle_process",)
+    # What stays in middle_process/ after a successful export: the run's state
+    # (confirm marker, routing table, inspection, decoder profile, search
+    # ledger / split / test read). The delivered scripts read the routing
+    # table, and revise_proposal continues a finished run from this state.
+    # Everything else (archived code, candidate pipelines, scratch) is removed.
+    middle_process_state: tuple[str, ...] = (
+        "proposal.confirmed", "proposal.staged.json", "inputs_routing.json", "inspection_report.json",
+        "inspect", "dataset_qc.json", "dataset_survey.json", "excluded_inputs.json",
+        "algorithm_profile.staged.json", "algorithm_research.json", "revision_history.jsonl",
+        "batch_memory_plan.json", "format_downgrade.json", "search",
+    )
+    # Kept as well: the per-file trial decisions code/decoder_validation/ splits from.
+    middle_process_state_globs: tuple[str, ...] = ("trial_rejection__*.json",)
+    # Inside middle_process/search/: candidate pipelines and the smoke run (the bulk).
+    search_scratch_globs: tuple[str, ...] = ("cand_*", "smoke")
 
 
 @dataclass(frozen=True)
@@ -86,6 +109,42 @@ class ResolvedLayoutSpec:
 
 
 CANONICAL = LayoutSpec()
+
+# First line of the README layout_repair writes when a run has none; a build
+# that finds it has not written the real README yet.
+README_STUB_HEADING = "# Auto-generated stub"
+
+
+def is_middle_process_state(name: str) -> bool:
+    """Whether a top-level ``middle_process/`` entry is run state (kept after export)."""
+    import fnmatch
+    return name in CANONICAL.middle_process_state or any(
+        fnmatch.fnmatch(name, g) for g in CANONICAL.middle_process_state_globs)
+
+
+def revised_since_export(work_dir) -> bool:
+    """True when ``revise_proposal`` changed the confirmed plan after the last export.
+
+    Such a work dir is a finished run being continued, not a new request:
+    it is not archived to ``_runN`` and its next export rebuilds everything.
+    """
+    wd = Path(work_dir)
+    try:
+        marker = json.loads((wd / "middle_process" / "proposal.confirmed").read_text(encoding="utf-8"))
+        record = json.loads((wd / "plan" / "pipeline_record.json").read_text(encoding="utf-8"))
+        revised, exported = str(marker.get("revised_at") or ""), str(record.get("exported_at") or "")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(revised) and revised > exported
+
+
+def readme_is_stub(work_dir) -> bool:
+    """README.md missing or still layout_repair's placeholder."""
+    try:
+        text = (Path(work_dir) / "README.md").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return text.lstrip().startswith(README_STUB_HEADING)
 
 
 def resolve_for_goal(
@@ -135,3 +194,53 @@ def resolve_for_goal(
         produces_figures=produces_figures,
         produces_ai_ready=produces_ai_ready,
     )
+
+
+def is_split_layout(work_dir) -> bool:
+    """Whether the work dir keeps its code in code/preprocessing/ + code/decoder_validation/.
+
+    Every run that serves a decoder (``define_decoder`` profile confirmed with
+    the plan) does — with or without a decoder-guided search. Decided by the
+    confirm marker / ``plan/algorithm_profile.json``; once delivered the
+    directory on disk still tells.
+    """
+    wd = Path(work_dir)
+    if (wd / CANONICAL.code_root / CANONICAL.validation_subdir).is_dir():
+        return True
+    try:
+        marker = json.loads((wd / "middle_process" / "proposal.confirmed").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(marker, dict):
+        return False
+    ds = marker.get("decoder_search")
+    if isinstance(ds, dict) and ds.get("enabled"):
+        return True
+    return bool(marker.get("algorithm")) and (wd / "plan" / "algorithm_profile.json").is_file()
+
+
+def code_dir(work_dir) -> Path:
+    """Directory of the generated data-preparation scripts (pipeline.py, qc.py, … , io_loaders/)."""
+    root = Path(work_dir) / CANONICAL.code_root
+    return root / CANONICAL.preprocessing_subdir if is_split_layout(work_dir) else root
+
+
+def validation_dir(work_dir):
+    """code/decoder_validation/ of a work dir with a confirmed search, else None."""
+    if not is_split_layout(work_dir):
+        return None
+    return Path(work_dir) / CANONICAL.code_root / CANONICAL.validation_subdir
+
+
+def rel_code(work_dir, name: str = "") -> str:
+    """``code/<name>`` or ``code/preprocessing/<name>`` relative to the work dir (for messages and checks)."""
+    rel = code_dir(work_dir).relative_to(Path(work_dir)).as_posix()
+    return f"{rel}/{name}" if name else rel
+
+
+def work_dir_of(script_path) -> Path:
+    """The work dir of a generated script, flat or split layout."""
+    p = Path(script_path).resolve().parent
+    if p.name == CANONICAL.preprocessing_subdir and p.parent.name == CANONICAL.code_root:
+        return p.parent.parent
+    return p.parent

@@ -32,7 +32,10 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
+
+from easybci_lib import resource_budget
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +157,7 @@ def _parse_traceback(stderr: str, stage_script: Path) -> Dict[str, Any]:
 
 
 def _archive_failed(work_dir: Path, stage: Stage) -> Optional[Path]:
-    src = work_dir / "code" / f"{stage}.py"
+    src = _code_dir(work_dir) / f"{stage}.py"
     if not src.exists():
         return None
     dest_dir = work_dir / "middle_process" / "code"
@@ -169,7 +172,7 @@ def _archive_failed(work_dir: Path, stage: Stage) -> Optional[Path]:
         return None
 
 
-def _archive_stderr(work_dir: Path, stage: Stage, stderr: str) -> Optional[Path]:
+def _archive_stderr(work_dir: Path, stage: str, stderr: str) -> Optional[Path]:
     """Persist the FULL stderr from a failed run.
 
     ``stderr_tail`` in the return dict is only the last 4KB and can be shed by
@@ -221,6 +224,76 @@ def _load_status(work_dir: Path, stage: Stage) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _effective_timeout(timeout: Optional[int]) -> Optional[int]:
+    """``None`` / ``<=0`` → unlimited, capped by ``EASYBCI_SCRIPT_TIMEOUT_MAX``."""
+    if timeout is not None and timeout <= 0:
+        timeout = None
+    _env_cap = os.environ.get("EASYBCI_SCRIPT_TIMEOUT_MAX")
+    if _env_cap:
+        try:
+            cap = int(_env_cap)
+            if cap > 0 and (timeout is None or timeout > cap):
+                timeout = cap
+        except ValueError:
+            pass
+    return timeout
+
+
+def run_python(
+    script: Path,
+    args: List[str],
+    *,
+    cwd: Path,
+    label: str,
+    timeout: Optional[int] = None,
+    env_extra: Optional[Dict[str, str]] = None,
+    python: Optional[str] = None,
+    parallel: int = 1,
+) -> Dict[str, Any]:
+    """Run ``python <script> *args`` in ``cwd``.
+
+    Returns ``{ok, retcode, stdout_tail, stderr_tail, peak_rss_mb}``; a failure
+    adds the parsed ``traceback`` and ``stderr_path`` (full stderr saved under
+    ``<cwd>/middle_process/<label>_stderr_<ts>.txt``). The child runs at a
+    lowered priority with BLAS / OpenMP threads capped to its share of the
+    CPU headroom (``parallel`` = jobs running side by side); thread variables
+    already in the environment or ``env_extra`` win.
+    """
+    timeout = _effective_timeout(timeout)
+    cmd = [python or sys.executable, str(script), *[str(a) for a in args]]
+    env = _subprocess_env({**resource_budget.thread_env(parallel), **(env_extra or {})})
+    timed_out = False
+    proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, preexec_fn=resource_budget.preexec())
+    watch = resource_budget.PeakRss(proc.pid)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        retcode = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        stderr = (stderr or "") + f"\n[script_runner] Timed out after {timeout}s"
+        retcode = -9
+    peak = watch.stop()
+    stdout, stderr = stdout or "", stderr or ""
+    if retcode == 0 and not timed_out:
+        return {"ok": True, "retcode": 0, "stdout_tail": _tail(stdout), "stderr_tail": _tail(stderr),
+                "peak_rss_mb": peak}
+    tb = _parse_traceback(stderr, Path(script))
+    if timed_out:
+        tb["error_type"] = "TimeoutError"
+        tb["error_message"] = f"Script exceeded {timeout}s wall time"
+        tb["suggestion_kind"] = "timeout"
+    stderr_path = _archive_stderr(Path(cwd), label, stderr)
+    return {
+        "ok": False, "retcode": retcode,
+        "stdout_tail": _tail(stdout), "stderr_tail": _tail(stderr),
+        "stderr_path": str(stderr_path) if stderr_path else None,
+        "traceback": tb, "peak_rss_mb": peak,
+    }
+
+
 def run_script(
     *,
     work_dir: str,
@@ -228,6 +301,7 @@ def run_script(
     input_path: Optional[str] = None,
     timeout: Optional[int] = None,
     env_extra: Optional[Dict[str, str]] = None,
+    parallel: int = 1,
 ) -> Dict[str, Any]:
     """Run the generated stage script and return a structured result.
 
@@ -242,19 +316,8 @@ def run_script(
     long BCI batches must not be hard-killed). Set ``EASYBCI_SCRIPT_TIMEOUT_MAX``
     for an environment-wide ceiling.
     """
-    if timeout is not None and timeout <= 0:
-        timeout = None
-    _env_cap = os.environ.get("EASYBCI_SCRIPT_TIMEOUT_MAX")
-    if _env_cap:
-        try:
-            cap = int(_env_cap)
-            if cap > 0 and (timeout is None or timeout > cap):
-                timeout = cap
-        except ValueError:
-            pass
-
     wd = Path(work_dir)
-    script = wd / "code" / f"{stage}.py"
+    script = _code_dir(wd) / f"{stage}.py"
 
     if not script.exists():
         return {
@@ -284,55 +347,21 @@ def run_script(
     except ImportError:
         pass
 
-    if input_path is None:
-        cmd = [sys.executable, str(script), str(wd)]
-    else:
-        cmd = [sys.executable, str(script), str(input_path), str(wd)]
-    timed_out = False
-    try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
-            cwd=str(wd), check=False, env=_subprocess_env(env_extra),
-        )
-        stdout, stderr, retcode = proc.stdout, proc.stderr, proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stdout = exc.stdout or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", errors="replace")
-        stderr = exc.stderr or ""
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
-        stderr += f"\n[script_runner] Timed out after {timeout}s"
-        retcode = -9
-
-    if retcode == 0 and not timed_out:
-        return {
-            "ok": True,
-            "stage": stage,
-            "retcode": 0,
-            "stdout_tail": _tail(stdout),
-            "stderr_tail": _tail(stderr),
-            "status": _load_status(wd, stage),
-        }
-
-    tb = _parse_traceback(stderr, script)
-    if timed_out:
-        tb["error_type"] = "TimeoutError"
-        tb["error_message"] = f"Script exceeded {timeout}s wall time"
-        tb["suggestion_kind"] = "timeout"
+    args = [str(wd)] if input_path is None else [str(input_path), str(wd)]
+    res = run_python(script, args, cwd=wd, label=stage, timeout=timeout, env_extra=env_extra,
+                     parallel=parallel)
+    if res["ok"]:
+        return {"ok": True, "stage": stage, "retcode": 0, "stdout_tail": res["stdout_tail"],
+                "stderr_tail": res["stderr_tail"], "status": _load_status(wd, stage),
+                "peak_rss_mb": res.get("peak_rss_mb")}
     archived = _archive_failed(wd, stage)
-    stderr_path = _archive_stderr(wd, stage, stderr)
     return {
-        "ok": False,
-        "stage": stage,
-        "retcode": retcode,
-        "stdout_tail": _tail(stdout),
-        "stderr_tail": _tail(stderr),
-        "stderr_path": str(stderr_path) if stderr_path else None,
-        "traceback": tb,
+        "ok": False, "stage": stage, "retcode": res["retcode"],
+        "stdout_tail": res["stdout_tail"], "stderr_tail": res["stderr_tail"],
+        "stderr_path": res["stderr_path"], "traceback": res["traceback"],
         "archived_to": str(archived) if archived else None,
+        "peak_rss_mb": res.get("peak_rss_mb"),
     }
 
 
-__all__ = ["run_script", "Stage"]
+__all__ = ["run_script", "run_python", "Stage"]

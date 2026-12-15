@@ -31,12 +31,11 @@ baseline mean.
 
 ## Parameter Format & Defaults
 
-`optical_density:{baseline_s}`
+`optical_density` — e.g. `optical_density`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `baseline_s` | float | 10.0 | Baseline interval at start (seconds). |
-| `epsilon` (kw) | float | 1e-12 | Numerical floor for log. |
+Needs raw `fnirs_cw_amplitude` channels with source / detector positions; otherwise not applied. Run before `modified_beer_lambert`.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["optical_density"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

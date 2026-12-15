@@ -5,6 +5,7 @@ import { fileServeUrl } from "@/lib/api";
 import { useHighlighter, isSupportedLang } from "@/hooks/useHighlighter";
 import { useThemeStore } from "@/stores/themeStore";
 import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
+import { renderMediaDirectives } from "@/lib/mediaDirectives";
 import { isPipelineYaml } from "./pipelineYaml";
 import { isProposalJson } from "./proposalJson";
 import { tryParseQCMetrics } from "./qcMetrics";
@@ -241,9 +242,16 @@ const MarkdownBlock = memo(function MarkdownBlock({ text, closed }: { text: stri
 // answer looks exactly like it did live.
 export const MarkdownContent = memo(function MarkdownContent({ content, streaming }: { content: string; streaming: boolean }) {
   const blocks = useMemo(() => splitMarkdownBlocks(content, !streaming), [content, streaming]);
+  // `MEDIA:` directives become Markdown images/links, so both the live and the
+  // stored path render them identically. Inside a code fence the text is
+  // literal — an agent explaining the syntax must not get a rewritten sample.
+  const shown = useMemo(
+    () => blocks.map((b) => (b.fenced ? b : { ...b, text: renderMediaDirectives(b.text) })),
+    [blocks],
+  );
   return (
     <>
-      {blocks.map((b) => (
+      {shown.map((b) => (
         <MarkdownBlock key={b.key} text={b.text} closed={b.closed} />
       ))}
     </>

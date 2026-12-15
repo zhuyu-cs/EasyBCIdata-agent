@@ -22,6 +22,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import yaml
+
 try:
     from easybci_lib.tools.neural_processing.preprocess.analysis_goals import (
         REGISTRY as _GOAL_REGISTRY,
@@ -32,6 +34,11 @@ except Exception:  # noqa: BLE001
 logger = logging.getLogger(__name__)
 
 from easybci_lib.tools.neural_processing.export.layout_spec import CANONICAL as _LAYOUT
+from easybci_lib.tools.neural_processing.export.layout_spec import (
+    code_dir as _code_dir,
+    rel_code as _rel_code,
+    validation_dir as _validation_dir,
+)
 from easybci_lib.tools.neural_processing.quality.trial_reject import normalize_epoch_window
 
 # Preserved public names for legacy readers; both consumers already grep
@@ -113,7 +120,7 @@ def check_contract(work_dir, *, analysis_goal: str = "generic") -> List[Dict[str
             "severity": "error",
             "detail": (
                 "preprocessed_output/figures/sub-<id>/<session>/ contains no PNG files. "
-                "code/vis.py should produce at least one figure per session — "
+                f"{_rel_code(out_dir, 'vis.py')} should produce at least one figure per session — "
                 "Step 8 may have been skipped or failed."
             ),
             "path": str(figures_root),
@@ -198,8 +205,8 @@ def verify_layout_strict(
     # Layout invariant: middle_process/ lives at <wd>/middle_process/, NEVER
     # under <wd>/code/. The forbidden path here is a hard violation; surfacing
     # it via missing[] keeps the existing LayoutContractError shape.
-    if (wd / "code" / "middle_process").exists():
-        missing.append("FORBIDDEN: code/middle_process/ (move to middle_process/code/)")
+    if (wd / "code" / "middle_process").exists() or (_code_dir(wd) / "middle_process").exists():
+        missing.append(f"FORBIDDEN: {_rel_code(wd)}/middle_process/ (move to middle_process/code/)")
 
     if not missing and not husk_fields:
         return
@@ -561,7 +568,7 @@ def verify_layout_strict_multi(
                 )
 
     # Forbidden directory invariant.
-    if (wd / "code" / "middle_process").exists():
+    if (wd / "code" / "middle_process").exists() or (_code_dir(wd) / "middle_process").exists():
         errors.append(
             "forbidden directory: <wd>/code/middle_process/ — middle_process/ "
             "MUST live at <wd>/middle_process/, never under code/"
@@ -580,7 +587,7 @@ def _check_pipeline_code_standard(out_dir: Path) -> List[Dict[str, Any]]:
     ``validate_mini_repo`` / ``easybci finalize`` flag pipelines that fail
     the lint.  Best-effort: if the checker import fails (unexpected) we
     log and return zero issues rather than blocking finalize."""
-    pipeline_py = out_dir / "code" / "pipeline.py"
+    pipeline_py = _code_dir(out_dir) / "pipeline.py"
     if not pipeline_py.exists():
         return []
     try:
@@ -617,6 +624,14 @@ def validate_mini_repo(work_dir: str) -> Dict[str, Any]:
         for f in _REQUIRED_FILES:
             if not (root / f).is_file():
                 missing.append(f)
+        # A run serving a decoder splits code/ into preprocessing/ + decoder_validation/.
+        vdir = _validation_dir(root)
+        if vdir is not None:
+            if not _code_dir(root).is_dir():
+                missing.append(f"{_rel_code(root)}/")
+            for f in _LAYOUT.validation_files:
+                if not (vdir / f).is_file():
+                    missing.append(f"{vdir.relative_to(root).as_posix()}/{f}")
         # A pipeline_record under plan/ is the explainability anchor.
         if (root / "plan").is_dir() and not (root / "plan" / "pipeline_record.json").is_file():
             missing.append("plan/pipeline_record.json")
@@ -662,18 +677,40 @@ def _sanitize(token: str) -> str:
     return out or "x"
 
 
+def _qc_reports(qc_root: Path) -> list:
+    """Per-file QC reports: ``<stem>_qc_report.json`` (qc.py) and the older ``qc_report_*.json``."""
+    return sorted({*qc_root.rglob("*_qc_report.json"), *qc_root.rglob("qc_report_*.json")})
+
+
+# QC reports carry the grade in one of two shapes: the generated ``qc.py`` writes
+# ``metrics.overall.grade`` with Pass / Fail, while an agent-supplied
+# ``qc_feedback`` carries an A–F letter. Both are normalised here so the
+# crystallization gate reads one vocabulary.
+def _read_qc_grade(data: Dict[str, Any]) -> Optional[str]:
+    """Grade of one QC report: ``qc_feedback.grade`` first, then ``metrics.overall.grade``."""
+    fb = data.get("qc_feedback")
+    if isinstance(fb, dict) and fb.get("grade"):
+        return str(fb.get("grade"))
+    metrics = data.get("metrics")
+    if isinstance(metrics, dict):
+        overall = metrics.get("overall")
+        if isinstance(overall, dict) and overall.get("grade"):
+            return str(overall["grade"])
+    return None
+
+
 def _find_qc_grade(work_dir: Path) -> Optional[str]:
     """Best-effort scan of QC reports for a pass/fail-ish grade."""
     qc_root = work_dir / "preprocessed_output" / "QC_out"
     if not qc_root.is_dir():
         return None
-    for jf in sorted(qc_root.rglob("qc_report_*.json")):
+    for jf in _qc_reports(qc_root):
         data = _load_json(jf)
         if not data:
             continue
-        fb = data.get("qc_feedback")
-        if isinstance(fb, dict) and fb.get("grade"):
-            return str(fb.get("grade"))
+        grade = _read_qc_grade(data)
+        if grade:
+            return grade
     return None
 
 
@@ -690,15 +727,20 @@ def _extract_step_rationale(reasoning_md: Path, step_names: list[str]) -> list[s
     except Exception:
         return ["" for _ in step_names]
     out = []
+    pos = 0
     for name in step_names:
+        # headings carry the operator only ("## Step 3 — notch"), steps may carry params ("notch:50")
+        op = str(name).split(":", 1)[0].strip()
         pattern = re.compile(
-            r"(?:^|\n)#{2,3}\s+(?:Step\s+\d+:\s+)?"
-            + re.escape(str(name))
+            r"(?:^|\n)#{2,3}\s+(?:Step\s+\d+\s*(?:[:—–-])\s*)?"
+            + re.escape(op)
             + r"\b(.*?)(?=\n#{1,3}\s|\Z)",
             re.DOTALL | re.IGNORECASE,
         )
-        m = pattern.search(text)
-        out.append(m.group(1).strip() if m else "")
+        m = pattern.search(text, pos) or pattern.search(text)
+        if m and m.start() >= pos:
+            pos = m.end()
+        out.append(re.sub(r"<!--.*?-->", "", m.group(1), flags=re.DOTALL).strip() if m else "")
     return out
 
 
@@ -714,10 +756,10 @@ def _extract_step_params(proposal_json: Path, step_names: list[str]) -> list[dic
     by_name: dict[str, dict] = {}
     for s in steps:
         if isinstance(s, dict):
-            key = s.get("name") or s.get("op") or ""
-            by_name[str(key)] = s
+            key = s.get("operator") or s.get("name") or s.get("op") or ""
+            by_name.setdefault(str(key), s)
     return [
-        {"name": n, "params": (by_name.get(str(n)) or {}).get("params") or {}}
+        {"name": n, "params": (by_name.get(str(n).split(":", 1)[0].strip()) or {}).get("params") or {}}
         for n in step_names
     ]
 
@@ -743,6 +785,7 @@ def _gather_profile(work_dir: Path) -> Dict[str, Any]:
         "source_run_path": str(work_dir),
         "epoch_window": None,
         "epoch_window_source": None,
+        "algorithm": None,
     }
     cfg = _load_yaml(work_dir / "plan" / "config.yaml")
     if cfg:
@@ -755,6 +798,12 @@ def _gather_profile(work_dir: Path) -> Dict[str, Any]:
         _goal_from_cfg = cfg.get("analysis_goal")
         if _goal_from_cfg:
             profile["analysis_goal"] = str(_goal_from_cfg).strip()
+
+    # config.yaml only has what export_repo was passed; the confirmed proposal has the plan's values
+    if not profile["modality"] or not profile["paradigm"]:
+        _prop = _load_json(work_dir / "plan" / "proposal.json") or {}
+        profile["modality"] = profile["modality"] or _prop.get("modality")
+        profile["paradigm"] = profile["paradigm"] or _prop.get("paradigm")
 
     # source_file / source_format come from the routing table (multi-input,
     # modern path) first, then pipeline_record.json input_path (legacy
@@ -783,6 +832,13 @@ def _gather_profile(work_dir: Path) -> Dict[str, Any]:
         if _ew is not None:
             profile["epoch_window"] = _ew
             profile["epoch_window_source"] = pr.get("epoch_window_source") or None
+        alg = pr.get("algorithm") if isinstance(pr.get("algorithm"), dict) else None
+        if alg and alg.get("name"):
+            search = alg.get("search") or {}
+            delivered = search.get("delivered", "best" if search.get("adopted") else "baseline")
+            profile["algorithm"] = {
+                "name": alg["name"], "validation_scenario": alg.get("validation_scenario"),
+                "selected_by": "decoder_guided_search" if delivered == "best" else "plan"}
         if not _src_path:
             _src_path = (
                 (pr.get("input_path") or "").strip()
@@ -800,10 +856,20 @@ def _gather_profile(work_dir: Path) -> Dict[str, Any]:
     # Sampling rate + channel count + duration + qc metrics from any QC report.
     qc_root = work_dir / "preprocessed_output" / "QC_out"
     if qc_root.is_dir():
-        for jf in sorted(qc_root.rglob("qc_report_*.json")):
+        for jf in _qc_reports(qc_root):
             data = _load_json(jf)
             if not data:
                 continue
+            # qc.py writes the data shape under metrics.after (before as fallback)
+            _m = data.get("metrics")
+            if not isinstance(_m, dict):
+                _m = {}
+            _shape = _m.get("after") or _m.get("before") or {}
+            if isinstance(_shape, dict):
+                profile["sampling_rate"] = _shape.get("frequency_hz")
+                profile["n_channels"] = _shape.get("n_channels")
+                if _shape.get("n_samples") and _shape.get("frequency_hz"):
+                    profile["duration_s"] = float(_shape["n_samples"]) / float(_shape["frequency_hz"])
             sr = data.get("sampling_rate")
             if isinstance(sr, dict):
                 profile["sampling_rate"] = sr.get("after") or sr.get("before")
@@ -821,7 +887,7 @@ def _gather_profile(work_dir: Path) -> Dict[str, Any]:
             bad = data.get("bad_channels")
             profile["qc_metrics"] = {
                 "bad_channels_count": len(bad) if isinstance(bad, list) else 0,
-                "qc_grade": data.get("qc_grade"),
+                "qc_grade": data.get("qc_grade") or (_m.get("overall") or {}).get("grade"),
                 "artifact_rate": data.get("artifact_rate"),
                 "ica_components_rejected": data.get("ica_components_rejected"),
             }
@@ -865,6 +931,10 @@ def _build_skill_name(profile: Dict[str, Any], date_str: str) -> Optional[str]:
             parts.append(f"{int(round(float(freq)))}hz")
         except Exception:
             pass
+    # preprocessing served to a decoder differs per decoder: keep one skill per algorithm
+    alg = (profile.get("algorithm") or {}).get("name")
+    if alg:
+        parts.append(_sanitize(alg)[:20].strip("-._"))
     parts.append(_sanitize(date_str))
     name = "-".join(parts)
     return name[:64]
@@ -946,6 +1016,18 @@ def _render_skill_md(name: str, profile: Dict[str, Any], grade: str, date_str: s
         _ew_body = (f"\n\nEpoch window: `[{float(_ew[0])}, {float(_ew[1])}]` s "
                     f"({profile.get('epoch_window_source') or 'unspecified'})")
 
+    _alg = profile.get("algorithm") or {}
+    _alg_meta = ""
+    _alg_body = ""
+    if _alg.get("name"):
+        _alg_meta = (f"\n  algorithm: {json.dumps(_alg['name'])}"
+                     f"\n  validation_scenario: {_alg.get('validation_scenario') or 'unspecified'}"
+                     f"\n  selected_by: {_alg['selected_by']}")
+        _alg_body = (f"\n\nPreprocessing for decoder {_alg['name']} "
+                     f"({_alg.get('validation_scenario') or 'unspecified'} validation)"
+                     + (", chosen by decoder-guided search." if _alg["selected_by"] == "decoder_guided_search"
+                        else "."))
+
     # Reference-import extension (optional; absent for auto-crystallized skills).
     _source_kind = profile.get("source_kind")
     _extra_meta = ""
@@ -1000,7 +1082,7 @@ metadata:
   data_profile:
     channels: {nch}
     sfreq_hz: {freq}
-    duration_s: {dur_str}
+    duration_s: {dur_str if dur_str != "?" else "null"}
     cohort_tag: {cohort}
   qc_grade: {grade}
   qc_metrics:
@@ -1011,7 +1093,7 @@ metadata:
   web_evidence_used: {str(web_used).lower()}
   version: 1
   auto_crystallized: {("false" if _source_kind else "true")}
-  proven_date: "{date_str}"{_ew_meta}{_extra_meta}
+  proven_date: "{date_str}"{_ew_meta}{_alg_meta}{_extra_meta}
 ---
 
 # Proven Pipeline: {mod} {par} ({nch}ch @ {freq}Hz)
@@ -1037,7 +1119,7 @@ metadata:
 ## Pipeline Steps
 ```
 {chain}
-```{_ew_body}
+```{_ew_body}{_alg_body}
 
 ### Per-Step Rationale
 {rationale_block}
@@ -1065,8 +1147,29 @@ metadata:
 """
 
 
-# Grades we treat as "passing enough" to crystallize. D/F are not stored.
-_PASSING_GRADES = {"A", "B", "C"}
+def _same_source_run(skill_md: Path, work_dir: Path) -> bool:
+    """True when the proven skill was crystallized from *work_dir*."""
+    try:
+        text = skill_md.read_text(encoding="utf-8")
+        front = yaml.safe_load(text.split("---", 2)[1]) if text.startswith("---") else None
+        src = ((front or {}).get("metadata") or {}).get("source_run")
+        return bool(src) and Path(str(src)).resolve() == work_dir.resolve()
+    except (OSError, IndexError, yaml.YAMLError, TypeError, ValueError):
+        return False
+
+
+# Grades we treat as "passing enough" to crystallize. D/F are not stored; the
+# generated qc.py's Pass / Fail share the same gate.
+_PASSING_GRADES = {"A", "B", "C", "PASS"}
+
+
+def _search_signal(root: Path) -> Dict[str, Any]:
+    """``signal`` of the decoder-guided search report (``{}`` without a search)."""
+    try:
+        rep = json.loads((root / "plan" / "search_report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return rep.get("signal") or {} if isinstance(rep, dict) else {}
 
 
 def maybe_crystallize_proven(work_dir: str, date_str: str) -> Dict[str, Any]:
@@ -1088,6 +1191,12 @@ def maybe_crystallize_proven(work_dir: str, date_str: str) -> Dict[str, Any]:
         grade = _find_qc_grade(root)
         if grade is not None and grade.upper() not in _PASSING_GRADES:
             return {"crystallized": False, "reason": f"qc_grade_{grade}"}
+
+        # A decoder that found no signal cannot vouch for the preprocessing it was searched on.
+        signal = _search_signal(root)
+        if signal.get("no_signal"):
+            return {"crystallized": False, "reason": "decoder_no_signal",
+                    "score": signal.get("score"), "chance_level": signal.get("chance_level")}
 
         profile = _gather_profile(root)
 
@@ -1124,14 +1233,23 @@ def maybe_crystallize_proven(work_dir: str, date_str: str) -> Dict[str, Any]:
 
         from easybci_lib.tools import skill_manager_tool as smt
 
-        # Dedup: skip if a skill with this name already exists anywhere.
+        # Dedup: skip if a skill with this name already exists anywhere — unless
+        # it came from this same run (revised and delivered again): then the
+        # skill is updated to the steps that were delivered last.
         try:
-            if smt._find_skill(name):
-                return {"crystallized": False, "reason": "already_exists", "name": name}
+            existing = smt._find_skill(name)
         except Exception:
-            pass
-
+            existing = None
         content = _render_skill_md(name, profile, grade or "C", date_str)
+        if existing:
+            if not _same_source_run(Path(existing["path"]) / "SKILL.md", root):
+                return {"crystallized": False, "reason": "already_exists", "name": name}
+            result = smt._edit_skill(name, content)
+            if result.get("success"):
+                logger.info("Updated proven pipeline skill from the same run: %s", name)
+                return {"crystallized": True, "updated": True, "name": name, "path": result.get("path")}
+            return {"crystallized": False, "reason": "update_failed",
+                    "error": result.get("error"), "name": name}
         result = smt._create_skill(name, content, category="proven-pipelines")
         if result.get("success"):
             logger.info("Crystallized proven pipeline skill: %s", name)

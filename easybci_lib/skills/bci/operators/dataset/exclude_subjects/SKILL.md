@@ -30,7 +30,12 @@ Drop whole subjects, sessions or runs from the analysed set against a stated cri
 
 ## When to Use
 
-Refer to the reference pipelines that use this operator — it fills a gap that no existing registry operator covers.
+Not a pipeline step. Exclusion happens at the routing layer: `scan_dataset_quality`
+judges every file (bad-channel share, duration, missing events for classification)
+and unroutes excluded files (`middle_process/excluded_inputs.json`, reason
+`dataset_qc`); the plan's `dataset_quality` block shows them to the user. To change
+the set, re-run `scan_dataset_quality` with `force_exclude` / `force_include`
+(file_ids). Source files are never touched.
 
 ## Ordering
 

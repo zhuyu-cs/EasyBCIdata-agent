@@ -113,6 +113,9 @@ def build_index(root: Path) -> Dict[str, Any]:
                 entry["step_string"] = step_string
             if modalities:
                 entry["modalities"] = modalities
+            # read by preprocess/op_params.op_applicability (what the decoder search may add)
+            if step_string and md.get("analysis_goal_forbidden"):
+                entry["analysis_goal_forbidden"] = md["analysis_goal_forbidden"]
         layers[layer].setdefault(group, []).append(entry)
 
     # Sort groups by their declared enum order, then unknown groups alphabetically

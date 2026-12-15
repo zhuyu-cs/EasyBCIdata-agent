@@ -376,8 +376,10 @@ def check_source_data_command(command: str) -> tuple:
     # or a non-filename character. Otherwise sibling paths like
     # /foo/Neuropixel_preprocess_work_dir would falsely match /foo/Neuropixel.
     import re as _re
+    # `sed` writes only in place (`sed -n 1,40p f` is a read).
     write_verb_anywhere = _re.compile(
-        r"\b(rm|mv|cp|truncate|shred|chmod|chown|tee|mkdir|touch|tar|unzip|sed)\b",
+        r"\b(rm|mv|cp|truncate|shred|chmod|chown|tee|mkdir|touch|tar|unzip)\b"
+        r"|\bsed\b[^|;&\n]*\s-(?:[a-hj-zA-Z]*i|-in-place)",
         _re.IGNORECASE,
     )
     _path_boundary = r"(?=/|$|[^A-Za-z0-9._\-])"

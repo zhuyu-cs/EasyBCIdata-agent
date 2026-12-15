@@ -14,37 +14,35 @@ metadata:
 
 ## Function
 
-Reduce several recordings to their common channel set (or a supplied set) so they can be combined.
+Select and order every file's channels to the dataset channel set decided by
+`scan_dataset_quality`, so all AI_ready outputs share one channel list. You do not
+write this step yourself: when the confirmed plan carries `dataset_quality.final_channels`
+it is appended automatically as the last continuous-signal step.
 
 ## Parameter Format
 
-`equalize_channels:{mode},{scope}`
+`equalize_channels:<ch1>,<ch2>,...` — the final channel set, in output order.
 
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `mode` | varies | — | intersection | supplied_list |
-| `scope` | varies | — | runs | sessions | subjects |
+| channel list | names | required | final channel set from `dataset_quality.final_channels` |
 
-## When to Use
+## Behaviour
 
-Refer to the reference pipelines that use this operator — it fills a gap that no existing registry operator covers.
+- Channels not in the list are dropped; the list order becomes the output order.
+- A listed channel missing from a file is an **error** (never a zero row): the file
+  dropped a channel the dataset keeps. Plan `interpolate_bads` (positions needed) or
+  re-run `scan_dataset_quality` so the channel leaves the set.
+- Invasive recordings (ECoG / sEEG / spike) have no shared set; the step is not added.
 
 ## Ordering
 
-- Apply AFTER: `drop_bads`, `interpolate_bads`
-- Apply BEFORE: `concatenate`
+- Apply AFTER: `drop_bads`, `interpolate_bads`, `drop_nondata_channels`
+- Apply BEFORE: trial-stage steps (`reject_epochs`, `baseline_correct`)
 
 ## Relationship to Existing Operators
 
-**Nearest:** `channel/pick_channels`
-
-pick_channels takes a fixed name list or a channel type; it cannot compute the intersection across several recordings, which is the whole point when different runs have different bad-channel sets.
-
-## Reference Code
-
-```python
-def equalize_channels(d, inputs=None, mode="intersection", supplied_list=None, **_):
-    alln=[_names(d,np.asarray(d["data"]).shape[0])]+[_names(z,np.asarray(z["data"]).shape[0]) for z in (inputs or [])]; names=list(supplied_list) if mode=="supplied_list" else list(set.intersection(*(set(x) for x in alln))); cn=_names(d,np.asarray(d["data"]).shape[0]); idx=[cn.index(n) for n in names]; return _out(d,np.asarray(d["data"])[idx],"equalize_channels",ch_names=names)
-```
+**Nearest:** `channel/pick_channels` — a fixed list chosen by hand; `equalize_channels`
+takes the dataset-level set and fails loudly when a file cannot provide it.

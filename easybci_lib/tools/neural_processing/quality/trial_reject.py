@@ -13,7 +13,10 @@ the rejected fraction prevents over-deletion when the whole recording is
 poor — the cap is reported, never silently applied.
 """
 # --- trial_reject: begin ---
+import csv as _tr_csv
+import os as _tr_os
 import re as _tr_re
+import sys as _tr_sys
 
 import numpy as _tr_np
 
@@ -101,12 +104,50 @@ def parse_trial_reject_param(param, warnings=None):
     return cfg
 
 
-def collect_trial_events(annotations, fs, n_samples):
+def read_sidecar_events(path):
+    """Sidecar events (BIDS events.tsv or legacy csv) -> annotations dict."""
+    delim = "\t" if str(path).lower().endswith((".tsv", ".tab")) else ","
+    onset, duration, desc = [], [], []
+    with open(path, "r", encoding="utf-8") as f:
+        for row in _tr_csv.DictReader(f, delimiter=delim):
+            t = row.get("onset") or row.get("time_s")
+            if t in (None, "", "n/a"):
+                continue
+            try:
+                onset.append(float(t))
+            except ValueError:
+                continue
+            try:
+                duration.append(float(row.get("duration") or 0.0))
+            except ValueError:
+                duration.append(0.0)
+            lab = row.get("trial_type")
+            if lab in (None, "", "n/a"):
+                lab = row.get("value") or row.get("event_code") or "event"
+            desc.append(str(lab).strip())
+    return {"onset": onset, "duration": duration, "description": desc}
+
+
+def trial_annotations(meta, inp):
+    """``(annotations, source)``: the routing entry's events sidecar wins over the recording's."""
+    annotations = (meta or {}).get("annotations")
+    ev_path = (inp or {}).get("events_path")
+    if ev_path and _tr_os.path.isfile(ev_path):
+        try:
+            return read_sidecar_events(ev_path), "sidecar:" + _tr_os.path.basename(ev_path)
+        except Exception as exc:  # noqa: BLE001
+            print("[trials] sidecar events unreadable ({}); using recording annotations".format(exc),
+                  file=_tr_sys.stderr)
+    return annotations, "recording"
+
+
+def collect_trial_events(annotations, fs, n_samples, trial_labels=None):
     """Trial events from loader annotations (onset/duration in seconds).
 
     Returns (events, n_excluded). Each event: dict(onset_s, duration_s,
-    label, source_flag, trial_index). Descriptions that look like artifact or
-    boundary markers are excluded and counted.
+    label, source_flag, trial_index). With ``trial_labels`` ({event: class})
+    only the listed events are trials, labelled with their class; without it,
+    descriptions that look like artifact or boundary markers are excluded.
     """
     if not isinstance(annotations, dict):
         return [], 0
@@ -122,7 +163,12 @@ def collect_trial_events(annotations, fs, n_samples):
             excluded += 1
             continue
         desc = str(descs[i]) if i < len(descs) else "event"
-        if _TR_NON_TRIAL_RX.match(desc.strip()):
+        if trial_labels:
+            if desc.strip() not in trial_labels:
+                excluded += 1
+                continue
+            desc = str(trial_labels[desc.strip()])
+        elif _TR_NON_TRIAL_RX.match(desc.strip()):
             excluded += 1
             continue
         dur = 0.0
@@ -261,6 +307,45 @@ def trial_features(data, bounds):
     return ptp, logvar, hard
 
 
+def raw_trial_scan(data, fs, events, window, channels, bad_channels=(), ignore_channels=()):
+    """Candidate-independent hard flags per trial on the raw recording.
+
+    One dict per event: ``trial_index``, ``onset_s``, ``label``, ``hard``
+    ('' = usable, ``out_of_bounds``, ``recording_flag:…``, ``non_finite:…``,
+    ``flat_channel:…``). Channels already marked bad, or non-finite / flat in
+    most trials, are channel problems and do not condemn a trial; nor do
+    ``ignore_channels`` (non-data channels such as a trigger line, which is
+    flat between pulses, or EOG leads).
+    """
+    bounds, oob = epoch_bounds(events, fs, window, int(data.shape[1]))
+    skip = set(bad_channels or ()) | set(ignore_channels or ())
+    live = _tr_np.asarray([c not in skip for c in channels], dtype=bool)
+    nonfin = _tr_np.zeros((len(bounds), len(channels)), dtype=bool)
+    flat = _tr_np.zeros_like(nonfin)
+    for k, (_ev, s, e) in enumerate(bounds):
+        seg = _tr_np.asarray(data[:, s:e], dtype=_tr_np.float64)
+        fin = _tr_np.isfinite(seg)
+        nonfin[k] = ~fin.all(axis=1)
+        seg = _tr_np.where(fin, seg, 0.0)
+        flat[k] = (seg.max(axis=1) - seg.min(axis=1)) == 0
+    if bounds:
+        live &= (nonfin.mean(axis=0) <= 0.5) & (flat.mean(axis=0) <= 0.5)
+    hard = {int(i): "out_of_bounds" for i in oob}
+    for k, (ev, _s, _e) in enumerate(bounds):
+        bad_nf = [str(channels[j]) for j in _tr_np.flatnonzero(nonfin[k] & live)]
+        bad_fl = [str(channels[j]) for j in _tr_np.flatnonzero(flat[k] & live)]
+        why = ""
+        if ev.get("source_flag"):
+            why = "recording_flag:" + str(ev["source_flag"])
+        elif bad_nf:
+            why = "non_finite:" + ",".join(bad_nf[:4])
+        elif bad_fl:
+            why = "flat_channel:" + ",".join(bad_fl[:4])
+        hard[int(ev["trial_index"])] = why
+    return [{"trial_index": int(ev["trial_index"]), "onset_s": float(ev["onset_s"]),
+             "label": ev["label"], "hard": hard[int(ev["trial_index"])]} for ev in events]
+
+
 def _robust_z(x):
     """Column-wise one-sided robust z (median / 1.4826*MAD), NaN-safe."""
     med = _tr_np.nanmedian(x, axis=0)
@@ -368,6 +453,30 @@ def normalize_epoch_window(value):
     if not tmax > tmin:
         return None
     return [tmin, tmax]
+
+
+def normalize_trial_labels(value):
+    """``{event: class}`` with non-empty string keys and values, else ``None``."""
+    if not isinstance(value, dict):
+        return None
+    out = {str(k).strip(): str(v).strip() for k, v in value.items()
+           if str(k).strip() and v is not None and str(v).strip()}
+    return out or None
+
+
+def confirmed_trial_labels(work_dir):
+    """The trial-label decision of a work dir: confirmed marker, then plan/proposal.json."""
+    import json
+    from pathlib import Path
+
+    for rel in ("middle_process/proposal.confirmed", "plan/proposal.json"):
+        try:
+            data = json.loads((Path(work_dir) / rel).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and "trial_labels" in data:
+            return normalize_trial_labels(data.get("trial_labels"))
+    return None
 
 
 def inline_source() -> str:

@@ -16,16 +16,17 @@ metadata:
 
 Attach a named standard montage or a digitised position file to the channel set.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`set_montage:{montage},{on_missing}`
+`set_montage:{montage}` — e.g. `set_montage:auto`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `montage` | auto | `auto` (best name match among standard_1005/1020, biosemi*, GSN-HydroCel-*) \| an MNE standard montage name \| `file=<path>` (custom montage; relative to the recording). |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `montage` | varies | — | standard name (biosemi64, GSN-HydroCel-129, standard_1020) or file path |
-| `on_missing` | varies | — | raise | warn | ignore for channels absent from the montage |
+EEG channels left without a position are reported as `unmatched`.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["set_montage"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

@@ -27,4 +27,4 @@ parameters:
     research_trigger: never
     canonical_question: ""
     empirical_defaults:
-      _default: {value: "infomax", origin: "MNE default; robust on EEG"}
+      _default: {value: "fastica", origin: "MNE default; op_ica default (step token ica:infomax / ica:picard picks another)"}

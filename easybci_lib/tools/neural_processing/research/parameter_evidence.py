@@ -11,6 +11,22 @@ SourceLiteral = Literal[
     "web", "empirical_default", "registry_miss", "user_provided"
 ]
 
+# Words an LLM writes for a confidence (the decoder contract fields use them) → the 0–1 number kept here.
+_CONFIDENCE_WORDS = {"high": 0.9, "medium": 0.6, "low": 0.3}
+
+
+def coerce_confidence(value: Any) -> float:
+    """A 0–1 confidence from a number, a numeric string or ``high`` / ``medium`` / ``low`` (else 0.0)."""
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in _CONFIDENCE_WORDS:
+            return _CONFIDENCE_WORDS[word]
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(1.0, max(0.0, x)) if x == x else 0.0
+
 
 @dataclass(frozen=True)
 class Citation:
@@ -81,7 +97,7 @@ class ParameterEvidence:
             parameter=d.get("parameter", ""),
             value=d.get("value"),
             source=d.get("source", "empirical_default"),
-            confidence=float(d.get("confidence", 0.0)),
+            confidence=coerce_confidence(d.get("confidence", 0.0)),
             citations=tuple(Citation.from_dict(c) for c in d.get("citations", []) or []),
             summary=d.get("summary", ""),
             rationale=d.get("rationale", "") or "",

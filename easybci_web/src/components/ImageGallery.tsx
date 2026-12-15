@@ -1,49 +1,32 @@
 import { useState, useMemo, lazy, Suspense, memo } from "react";
 import type { Turn } from "@/lib/turns";
 import { fileServeUrl } from "@/lib/api";
+import { extractImagePaths } from "@/lib/conversationImages";
 import { t } from "@/lib/i18n";
 
 const FilePreview = lazy(() =>
   import("@/components/FilePreview").then((m) => ({ default: m.FilePreview })),
 );
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "svg", "webp"]);
-const IMAGE_PATH_RE = /(?:^|\s)(\/(?:[^\s/]+\/)*[^\s/]+\.(?:png|jpg|jpeg|gif|svg|webp))(?:\s|$|[,.);\]}])/gi;
-
-function extractImagePaths(turns: Turn[]): string[] {
-  const seen = new Set<string>();
-  const paths: string[] = [];
-  const add = (p: string) => {
-    if (!seen.has(p)) {
-      seen.add(p);
-      paths.push(p);
-    }
-  };
-
-  for (const turn of turns) {
-    for (const item of turn.items) {
-      if (item.kind === "text") {
-        const re = new RegExp(IMAGE_PATH_RE.source, IMAGE_PATH_RE.flags);
-        let match: RegExpExecArray | null;
-        while ((match = re.exec(item.text)) !== null) add(match[1]);
-      } else if (item.kind === "step" && item.step.preview) {
-        const ext = item.step.preview.split(".").pop()?.toLowerCase() ?? "";
-        if (IMAGE_EXTS.has(ext)) add(item.step.preview);
-      }
-    }
-  }
-  return paths;
-}
+/** A path the server could not hand back — the file is gone, was never written,
+ *  or sits outside the served roots. Dropped from the gallery rather than left
+ *  as a broken tile. */
+type LoadState = "loading" | "ok" | "failed";
 
 function Thumbnail({
   path,
   onClick,
+  onFail,
 }: {
   path: string;
   onClick: () => void;
+  onFail: () => void;
 }) {
   const fileName = path.split("/").pop() ?? path;
   const src = fileServeUrl(path);
+  const [state, setState] = useState<LoadState>("loading");
+
+  if (state === "failed") return null;
 
   return (
     <button
@@ -56,6 +39,11 @@ function Thumbnail({
         alt={fileName}
         className="w-full h-full object-cover"
         loading="lazy"
+        onError={() => {
+          setState("failed");
+          onFail();
+        }}
+        onLoad={() => setState("ok")}
       />
       <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-colors duration-150 flex items-center justify-center">
         <svg
@@ -114,8 +102,15 @@ function ImageGalleryImpl({ turns, excludeLast = false }: Props) {
     [turns, excludeLast],
   );
   const [previewPath, setPreviewPath] = useState<string | null>(null);
+  // Paths the browser could not load. Kept here, above the thumbnails, so a
+  // tile that fails is gone for good instead of reappearing on the next render.
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const shown = images.filter((p) => !failed.has(p));
 
-  if (images.length === 0) return null;
+  const onFail = (path: string) =>
+    setFailed((prev) => (prev.has(path) ? prev : new Set(prev).add(path)));
+
+  if (shown.length === 0) return null;
 
   return (
     <>
@@ -131,30 +126,31 @@ function ImageGalleryImpl({ turns, excludeLast = false }: Props) {
               {t("Images in Conversation")}
             </span>
             <span className="text-[11px] text-[var(--text-faint)]">
-              {images.length}
+              {shown.length}
             </span>
           </div>
-          {images.length === 1 && <DownloadButton path={images[0]} />}
+          {shown.length === 1 && <DownloadButton path={shown[0]} />}
         </div>
 
         <div
           className="p-2 grid gap-2"
           style={{
-            gridTemplateColumns: `repeat(${Math.min(images.length, 4)}, 1fr)`,
+            gridTemplateColumns: `repeat(${Math.min(shown.length, 4)}, 1fr)`,
           }}
         >
-          {images.map((path) => (
+          {shown.map((path) => (
             <Thumbnail
               key={path}
               path={path}
               onClick={() => setPreviewPath(path)}
+              onFail={() => onFail(path)}
             />
           ))}
         </div>
 
-        {images.length > 1 && (
+        {shown.length > 1 && (
           <div className="px-3 py-1.5 border-t border-[var(--border-primary)] flex items-center gap-1">
-            {images.map((path) => (
+            {shown.map((path) => (
               <DownloadButton key={path} path={path} />
             ))}
           </div>
@@ -165,7 +161,7 @@ function ImageGalleryImpl({ turns, excludeLast = false }: Props) {
         <Suspense fallback={null}>
           <FilePreview
             filePath={previewPath}
-            siblings={images}
+            siblings={shown}
             onNavigate={setPreviewPath}
             onClose={() => setPreviewPath(null)}
           />

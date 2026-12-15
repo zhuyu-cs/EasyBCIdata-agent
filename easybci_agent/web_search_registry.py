@@ -28,13 +28,27 @@ The capability filter (``supports_search`` / ``supports_extract`` /
 ``supports_crawl``) is applied at every step so a search-only provider
 (``brave-free``) configured as ``web.extract_backend`` correctly falls
 through to an extract-capable backend.
+
+Failover
+--------
+Tool calls go through :func:`search_with_failover` / :func:`extract_with_failover`,
+which try :func:`failover_providers` in order (configured backend, then the
+legacy preference, then any other keyed provider) until one succeeds. A
+quota / auth failure (HTTP 401/402/403/429/432, "quota", "usage limit",
+"invalid api key") moves that provider to the back of the order for
+``_COOLDOWN_SECONDS`` in this process; a later success clears it. The
+``get_active_*`` resolvers above remain for status displays.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
+import re
 import threading
-from typing import Dict, List, NamedTuple, Optional, Tuple
+import time
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from easybci_agent.web_search_provider import WebSearchProvider
 
@@ -367,6 +381,174 @@ def diagnose_active_provider(
     return provider, errors
 
 
+# ---------------------------------------------------------------------------
+# Failover dispatch
+# ---------------------------------------------------------------------------
+
+# Failures that a retry seconds later will not fix: auth, payment, rate and
+# quota limits (Tavily answers 432 when a plan's credits are used up).
+_PERSISTENT_FAILURE_RE = re.compile(
+    r"\b(?:401|402|403|429|432)\b"
+    r"|usage limit|quota|rate limit|invalid api key|insufficient credits",
+    re.IGNORECASE,
+)
+_COOLDOWN_SECONDS = 1800.0
+_cooldown_until: Dict[str, float] = {}
+
+_NO_PROVIDER_ERROR = (
+    "No web {capability} provider configured. Set EXA_API_KEY or "
+    "TAVILY_API_KEY (check with `easybci doctor websearch`)."
+)
+
+
+def _is_available(provider: WebSearchProvider) -> bool:
+    try:
+        return bool(provider.is_available())
+    except Exception as exc:  # noqa: BLE001 — a buggy provider must not break dispatch
+        logger.debug("provider %s.is_available() raised %s", provider.name, exc)
+        return False
+
+
+def failover_providers(capability: str) -> List[WebSearchProvider]:
+    """Providers to try for *capability* ("search" | "extract"), in order.
+
+    Only providers that support *capability* and have credentials: the
+    configured backend (``web.<capability>_backend`` or ``web.backend``)
+    first, then :data:`_LEGACY_PREFERENCE`, then the rest by name. Providers
+    on cooldown go last rather than being dropped, so a sole provider is
+    still tried. When none has credentials, the configured backend alone is
+    returned (if registered) so its precise "key not set" error surfaces.
+    """
+    configured = (
+        _read_config_key("web", f"{capability}_backend")
+        or _read_config_key("web", "backend")
+    )
+    now = time.monotonic()
+    with _lock:
+        snapshot = dict(_providers)
+        cooling = {name for name, until in _cooldown_until.items() if until > now}
+    rank = {name: i for i, name in enumerate(_LEGACY_PREFERENCE)}
+    ordered = sorted(
+        (p for p in snapshot.values()
+         if _capability_filter(p, capability) and _is_available(p)),
+        key=lambda p: (p.name != configured, rank.get(p.name, len(rank)), p.name),
+    )
+    if not ordered:
+        explicit = snapshot.get(configured) if configured else None
+        if explicit is not None and _capability_filter(explicit, capability):
+            return [explicit]
+        return []
+    return (
+        [p for p in ordered if p.name not in cooling]
+        + [p for p in ordered if p.name in cooling]
+    )
+
+
+def _record_outcome(name: str, error: Optional[str]) -> None:
+    """Clear *name*'s cooldown on success; start one on a persistent failure."""
+    with _lock:
+        if error is None:
+            _cooldown_until.pop(name, None)
+            return
+        if not _PERSISTENT_FAILURE_RE.search(error):
+            return
+        newly = _cooldown_until.get(name, 0.0) <= time.monotonic()
+        _cooldown_until[name] = time.monotonic() + _COOLDOWN_SECONDS
+    if newly:
+        logger.warning(
+            "Web provider %s failed with a quota/auth error; trying it last for "
+            "%d min: %s", name, int(_COOLDOWN_SECONDS // 60), error[:200],
+        )
+
+
+def search_with_failover(query: str, limit: int = 5) -> Dict[str, Any]:
+    """Search with the first provider that succeeds.
+
+    Returns the provider's response plus ``provider`` (who answered) and,
+    when earlier providers failed, ``failed_providers``. When every provider
+    fails: ``{"success": False, "error": "<name>: <error>; ...",
+    "failed_providers": [...]}``. Never raises.
+    """
+    providers = failover_providers("search")
+    if not providers:
+        return {"success": False, "error": _NO_PROVIDER_ERROR.format(capability="search")}
+    failures: List[Dict[str, str]] = []
+    for provider in providers:
+        try:
+            response = provider.search(query, limit)
+        except Exception as exc:  # noqa: BLE001 — move on to the next provider
+            response = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        if isinstance(response, dict) and response.get("success"):
+            _record_outcome(provider.name, None)
+            out = dict(response)
+            out["provider"] = provider.name
+            if failures:
+                out["failed_providers"] = failures
+            return out
+        if isinstance(response, dict):
+            error = str(response.get("error") or "unknown error")
+        else:
+            error = f"unexpected response {type(response).__name__}"
+        if error == "Interrupted":
+            return {"success": False, "error": "Interrupted"}
+        _record_outcome(provider.name, error)
+        failures.append({"provider": provider.name, "error": error[:300]})
+    return {
+        "success": False,
+        "error": "; ".join(f"{f['provider']}: {f['error']}" for f in failures),
+        "failed_providers": failures,
+    }
+
+
+def _batch_error(results: Any) -> Optional[str]:
+    """The error when an extract batch failed as a whole, else None."""
+    if not isinstance(results, list):
+        return f"unexpected extract response {type(results).__name__}"
+    errors = [r.get("error") for r in results if isinstance(r, dict)]
+    if results and len(errors) == len(results) and all(errors):
+        return str(errors[0])
+    return None
+
+
+def extract_with_failover(urls: List[str], **kwargs: Any) -> Dict[str, Any]:
+    """Extract *urls* with the first provider whose batch is not all errors.
+
+    Returns ``{"provider", "results", "failed_providers"}``; ``provider`` is
+    None (with ``error``) when no extract provider is configured. When every
+    provider fails, ``results`` hold the last provider's per-URL errors.
+    Async ``extract()`` implementations run under :func:`asyncio.run`, so
+    call this from a thread without a running event loop.
+    """
+    providers = failover_providers("extract")
+    if not providers:
+        return {
+            "provider": None, "results": [], "failed_providers": [],
+            "error": _NO_PROVIDER_ERROR.format(capability="extract"),
+        }
+    failures: List[Dict[str, str]] = []
+    results: Any = []
+    for provider in providers:
+        try:
+            if inspect.iscoroutinefunction(provider.extract):
+                results = asyncio.run(provider.extract(urls, **kwargs))
+            else:
+                results = provider.extract(urls, **kwargs)
+            error = _batch_error(results)
+        except Exception as exc:  # noqa: BLE001 — move on to the next provider
+            error = f"{type(exc).__name__}: {exc}"
+            results = [
+                {"url": u, "title": "", "content": "", "error": f"{provider.name}: {error}"}
+                for u in urls
+            ]
+        if error == "Interrupted":
+            return {"provider": provider.name, "results": results, "failed_providers": failures}
+        _record_outcome(provider.name, error)
+        if error is None:
+            return {"provider": provider.name, "results": results, "failed_providers": failures}
+        failures.append({"provider": provider.name, "error": error[:300]})
+    return {"provider": providers[-1].name, "results": results, "failed_providers": failures}
+
+
 def get_active_extract_provider() -> Optional[WebSearchProvider]:
     """Resolve the currently-active web extract provider.
 
@@ -393,6 +575,7 @@ def get_active_crawl_provider() -> Optional[WebSearchProvider]:
 
 
 def _reset_for_tests() -> None:
-    """Clear the registry. **Test-only.**"""
+    """Clear the registry and provider cooldowns. **Test-only.**"""
     with _lock:
         _providers.clear()
+        _cooldown_until.clear()

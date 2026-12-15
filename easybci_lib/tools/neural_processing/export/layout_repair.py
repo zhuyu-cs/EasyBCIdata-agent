@@ -25,10 +25,22 @@ from typing import Callable, Optional
 
 from easybci_lib.tools.neural_processing.export.layout_spec import (
     CANONICAL,
+    README_STUB_HEADING,
     LayoutSpec,
     ResolvedLayoutSpec,
+    code_dir,
+    is_split_layout,
+    rel_code,
     resolve_for_goal,
+    validation_dir,
 )
+
+try:
+    from easybci_lib.tools.neural_processing.decoder.validation_bundle import (
+        write_validation_bundle as _write_validation_bundle,
+    )
+except Exception:  # noqa: BLE001 — decoder-guided search is optional
+    _write_validation_bundle = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -89,28 +101,32 @@ def _fix_missing_dir(wd: Path, dir_name: str, *, dry_run: bool) -> FixResult:
         )
 
 
-# --- Primitive: forbidden code/middle_process ------------------------------
+# --- Primitive: forbidden code/[preprocessing/]middle_process -------------
 
-def _fix_forbidden_code_middle_process(wd: Path, *, dry_run: bool) -> FixResult:
-    """Relocate <wd>/code/middle_process/ contents to <wd>/middle_process/code/.
+def _fix_forbidden_code_middle_process(
+    wd: Path, *, dry_run: bool, rel: str = "code/middle_process",
+) -> FixResult:
+    """Relocate <wd>/<rel>/ contents (code/middle_process/ or
+    code/preprocessing/middle_process/) to <wd>/middle_process/code/.
 
     The forbidden directory is a hard contract violation (Step 14 cleanup
     depends on middle_process/ living exclusively at wd root; anything
     under code/middle_process/ survives the cleanup and pollutes the mini-repo).
     """
     started = time.monotonic()
-    forbidden = wd / "code" / "middle_process"
+    kind = f"forbidden:{rel}"
+    forbidden = wd / rel
     if not forbidden.exists():
         return FixResult(
-            kind="forbidden:code/middle_process", applied=False,
+            kind=kind, applied=False,
             notes=[], residual=False, elapsed_s=time.monotonic() - started,
         )
 
     dest = wd / "middle_process" / "code"
     if dry_run:
         return FixResult(
-            kind="forbidden:code/middle_process", applied=False,
-            notes=[f"would move code/middle_process/* → {dest.relative_to(wd)}/"],
+            kind=kind, applied=False,
+            notes=[f"would move {rel}/* → {dest.relative_to(wd)}/"],
             residual=True, elapsed_s=time.monotonic() - started,
         )
 
@@ -127,19 +143,19 @@ def _fix_forbidden_code_middle_process(wd: Path, *, dry_run: bool) -> FixResult:
                 )
             shutil.move(str(child), str(target))
             notes.append(
-                f"moved code/middle_process/{child.name} → middle_process/code/{target.name}"
+                f"moved {rel}/{child.name} → middle_process/code/{target.name}"
             )
         forbidden.rmdir()
-        notes.append("removed empty code/middle_process/")
+        notes.append(f"removed empty {rel}/")
     except OSError as exc:
         logger.warning("_fix_forbidden_code_middle_process failed: %s", exc)
         return FixResult(
-            kind="forbidden:code/middle_process", applied=len(notes) > 0,
+            kind=kind, applied=len(notes) > 0,
             notes=notes + [f"error: {exc}"], residual=True,
             elapsed_s=time.monotonic() - started,
         )
     return FixResult(
-        kind="forbidden:code/middle_process", applied=True,
+        kind=kind, applied=True,
         notes=notes, residual=False, elapsed_s=time.monotonic() - started,
     )
 
@@ -161,7 +177,7 @@ def _fix_missing_readme(wd: Path, *, dry_run: bool) -> FixResult:
             notes=[], residual=False, elapsed_s=time.monotonic() - started,
         )
     body = (
-        "# Auto-generated stub\n\n"
+        f"{README_STUB_HEADING}\n\n"
         "This README was synthesized by layout_repair because the run\n"
         "finalized without producing one. See plan/reasoning.md for\n"
         "pipeline provenance and plan/pipeline_record.json for the record.\n"
@@ -321,20 +337,21 @@ def _fix_missing_code_script(
     ``codegen.generator.generate_*_script`` based on ``script_name``.
     """
     started = time.monotonic()
-    target = wd / "code" / script_name
+    target = code_dir(wd) / script_name
+    rel = rel_code(wd, script_name)
     if target.is_file():
         return FixResult(
-            kind=f"missing_file:code/{script_name}", applied=False,
+            kind=f"missing_file:{rel}", applied=False,
             notes=[], residual=False, elapsed_s=time.monotonic() - started,
         )
     if generator is None:
         raise Unrepairable(
-            f"code/{script_name} missing and no generator provided"
+            f"{rel} missing and no generator provided"
         )
     if dry_run:
         return FixResult(
-            kind=f"missing_file:code/{script_name}", applied=False,
-            notes=[f"would regenerate code/{script_name} via codegen"], residual=True,
+            kind=f"missing_file:{rel}", applied=False,
+            notes=[f"would regenerate {rel} via codegen"], residual=True,
             elapsed_s=time.monotonic() - started,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -343,19 +360,76 @@ def _fix_missing_code_script(
     except Exception as exc:  # noqa: BLE001 - generator may fail for any reason
         logger.warning("code regen for %s failed: %s", script_name, exc)
         return FixResult(
-            kind=f"missing_file:code/{script_name}", applied=False,
+            kind=f"missing_file:{rel}", applied=False,
             notes=[f"codegen failed: {exc}"], residual=True,
             elapsed_s=time.monotonic() - started,
         )
     ok = target.is_file()
     return FixResult(
-        kind=f"missing_file:code/{script_name}", applied=ok,
+        kind=f"missing_file:{rel}", applied=ok,
         notes=(
-            [f"regenerated code/{script_name}"] if ok
+            [f"regenerated {rel}"] if ok
             else ["codegen returned but no file written"]
         ),
         residual=not ok, elapsed_s=time.monotonic() - started,
     )
+
+
+# --- Primitive: code in the wrong layout ------------------------------------
+
+_CODE_ENTRIES_EXCLUDED = {CANONICAL.preprocessing_subdir, CANONICAL.validation_subdir, "middle_process"}
+
+
+def _misplaced_code(wd: Path) -> list[Path]:
+    """Script files / io_loaders sitting in the wrong code directory for this work dir's layout."""
+    root = wd / CANONICAL.code_root
+    if is_split_layout(wd):
+        return [p for p in root.iterdir() if p.name not in _CODE_ENTRIES_EXCLUDED] if root.is_dir() else []
+    sub = root / CANONICAL.preprocessing_subdir
+    return [p for p in sub.iterdir() if p.name != "middle_process"] if sub.is_dir() else []
+
+
+def _fix_code_layout(wd: Path, *, dry_run: bool) -> FixResult:
+    """Move the scripts into code/preprocessing/ (a run serving a decoder) or back into code/."""
+    started = time.monotonic()
+    split = is_split_layout(wd)
+    dest = code_dir(wd)
+    moved: list[str] = []
+    for p in _misplaced_code(wd):
+        if (dest / p.name).exists():
+            continue
+        moved.append(p.name)
+        if not dry_run:
+            dest.mkdir(parents=True, exist_ok=True)
+            p.rename(dest / p.name)
+    if not dry_run and not split:
+        sub = wd / CANONICAL.code_root / CANONICAL.preprocessing_subdir
+        if sub.is_dir() and not any(sub.iterdir()):
+            sub.rmdir()
+    left = _misplaced_code(wd)
+    return FixResult(
+        kind="code_layout:split" if split else "code_layout:flat",
+        applied=not dry_run and bool(moved),
+        notes=[f"{'would move' if dry_run else 'moved'} {n} → {rel_code(wd, n)}" for n in moved]
+        + [f"{p.name} left in place: {rel_code(wd, p.name)} already exists" for p in left],
+        residual=bool(left), elapsed_s=time.monotonic() - started,
+    )
+
+
+def _fix_missing_validation_file(wd: Path, name: str, *, dry_run: bool) -> FixResult:
+    """Rewrite code/decoder_validation/ from the run state (search, or the delivered trial decisions)."""
+    started = time.monotonic()
+    rel = f"{CANONICAL.code_root}/{CANONICAL.validation_subdir}/{name}"
+    if dry_run:
+        return FixResult(kind=f"missing_file:{rel}", applied=False,
+                         notes=[f"would rewrite {rel} from the search state"], residual=True,
+                         elapsed_s=time.monotonic() - started)
+    written = _write_validation_bundle(wd) if _write_validation_bundle is not None else []
+    ok = rel in written
+    return FixResult(kind=f"missing_file:{rel}", applied=ok,
+                     notes=[f"rewrote {rel}"] if ok else
+                     [f"{rel} absent — no run state to rebuild it from (search or delivered trials)"],
+                     residual=not ok, elapsed_s=time.monotonic() - started)
 
 
 # --- Primitive: missing artifact (subprocess re-run) -----------------------
@@ -392,11 +466,11 @@ def _fix_missing_artifact(
             notes=[f"unknown stage {stage!r}"], residual=True,
             elapsed_s=time.monotonic() - started,
         )
-    script = wd / "code" / script_name
+    script = code_dir(wd) / script_name
     if not script.is_file():
         return FixResult(
             kind=f"missing_artifact:{stage}", applied=False,
-            notes=[f"code/{script_name} absent — regenerate the script first"],
+            notes=[f"{rel_code(wd, script_name)} absent — regenerate the script first"],
             residual=True, elapsed_s=time.monotonic() - started,
         )
 
@@ -412,7 +486,7 @@ def _fix_missing_artifact(
     if dry_run:
         return FixResult(
             kind=f"missing_artifact:{stage}", applied=False,
-            notes=[f"would re-run code/{script_name} <work_dir>"], residual=True,
+            notes=[f"would re-run {rel_code(wd, script_name)} <work_dir>"], residual=True,
             elapsed_s=time.monotonic() - started,
         )
     try:
@@ -426,7 +500,7 @@ def _fix_missing_artifact(
         )
     return FixResult(
         kind=f"missing_artifact:{stage}", applied=ok,
-        notes=[f"re-ran code/{script_name} (success={ok})"],
+        notes=[f"re-ran {rel_code(wd, script_name)} (success={ok})"],
         residual=not ok, elapsed_s=time.monotonic() - started,
     )
 
@@ -539,17 +613,34 @@ def detect_violations(
                 Violation(kind=f"forbidden:{forb}", detail=f"{forb} must not exist",
                           path=str(wd / forb))
             )
-    # code/ scripts required for this goal
-    if (wd / "code").is_dir():
+    # scripts sitting in the other layout's directory are moved, not regenerated
+    misplaced = _misplaced_code(wd)
+    if misplaced:
+        violations.append(Violation(
+            kind="code_layout", detail="scripts are not in " + rel_code(wd),
+            path=str(wd / CANONICAL.code_root),
+        ))
+    # code/ (or code/preprocessing/) scripts required for this goal
+    cdir = code_dir(wd)
+    if cdir.is_dir() and not misplaced:
         for script in resolved.code_files_required:
-            if not (wd / "code" / script).is_file():
+            if not (cdir / script).is_file():
+                rel = rel_code(wd, script)
                 violations.append(
                     Violation(
-                        kind=f"missing_file:code/{script}",
-                        detail=f"code/{script} absent",
-                        path=str(wd / "code" / script),
+                        kind=f"missing_file:{rel}",
+                        detail=f"{rel} absent",
+                        path=str(cdir / script),
                     )
                 )
+        vdir = validation_dir(wd)
+        if vdir is not None:
+            for name in CANONICAL.validation_files:
+                if not (vdir / name).is_file():
+                    rel = f"{CANONICAL.code_root}/{CANONICAL.validation_subdir}/{name}"
+                    violations.append(Violation(
+                        kind=f"missing_file:{rel}", detail=f"{rel} absent", path=str(vdir / name),
+                    ))
     # husk check on plan/proposal.json
     proposal_path = wd / "plan" / "proposal.json"
     if proposal_path.is_file():
@@ -631,16 +722,20 @@ def _dispatch_violation(
     wd: Path, v: Violation, *, dry_run: bool, allow_subprocess: bool,
     generator: Optional[CodegenGenerator], runner: Optional[ScriptRunner],
 ) -> FixResult:
+    if v.kind == "code_layout":
+        return _fix_code_layout(wd, dry_run=dry_run)
     if v.kind.startswith("missing_dir:"):
         return _fix_missing_dir(wd, v.kind.split(":", 1)[1], dry_run=dry_run)
     if v.kind == "missing_file:README.md":
         return _fix_missing_readme(wd, dry_run=dry_run)
-    if v.kind.startswith("missing_file:code/"):
-        script = v.kind.split(":code/", 1)[1]
+    if v.kind.startswith(f"missing_file:{CANONICAL.code_root}/{CANONICAL.validation_subdir}/"):
+        return _fix_missing_validation_file(wd, v.kind.rsplit("/", 1)[1], dry_run=dry_run)
+    if v.kind.startswith(f"missing_file:{CANONICAL.code_root}/"):
+        script = v.kind.rsplit("/", 1)[1]
         return _fix_missing_code_script(wd, script, dry_run=dry_run, generator=generator)
     if v.kind.startswith("forbidden:"):
-        # Only code/middle_process supported today; extend if forbidden_paths grows.
-        return _fix_forbidden_code_middle_process(wd, dry_run=dry_run)
+        # Only code/[preprocessing/]middle_process today; extend if forbidden_paths grows.
+        return _fix_forbidden_code_middle_process(wd, dry_run=dry_run, rel=v.kind.split(":", 1)[1])
     if v.kind.startswith("husk:proposal"):
         return _fix_husk_proposal(wd, dry_run=dry_run)
     if v.kind.startswith("orphan:"):

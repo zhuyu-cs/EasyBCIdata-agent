@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir, rel_code as _rel_code
+
 logger = logging.getLogger(__name__)
 
 
@@ -211,7 +213,7 @@ def smoke_test_pipeline(
     Dict with: success, stdout, stderr, execution_time_s, output_verified, details.
     """
     repo = Path(mini_repo_dir)
-    code_dir = repo / "code"
+    code_dir = _code_dir(repo)
     results_dir = repo / "results"
 
     # Find the script to execute
@@ -220,7 +222,7 @@ def smoke_test_pipeline(
     config_path = repo / "plan" / "config.yaml"
 
     if not pipeline_script.exists():
-        return {"success": False, "error": "code/pipeline.py not found in mini-repo"}
+        return {"success": False, "error": f"{_rel_code(repo, 'pipeline.py')} not found in mini-repo"}
 
     python = python_executable or sys.executable
 
@@ -366,7 +368,7 @@ def generate_dockerfile(
     repo = Path(mini_repo_dir)
 
     # Read requirements
-    reqs_path = repo / "code" / "requirements.txt"
+    reqs_path = _code_dir(repo) / "requirements.txt"
     requirements = ""
     if reqs_path.exists():
         requirements = reqs_path.read_text(encoding="utf-8").strip()
@@ -385,10 +387,11 @@ RUN apt-get update && apt-get install -y python{python_version} python3-pip && \
 
     # Check if config.yaml exists
     has_config = (repo / "plan" / "config.yaml").exists()
+    reqs_rel = _rel_code(repo, "requirements.txt")
     run_cmd = (
-        'CMD ["python", "code/run.py", "--config", "plan/config.yaml"]'
+        f'CMD ["python", "{_rel_code(repo, "run.py")}", "--config", "plan/config.yaml"]'
         if has_config
-        else 'CMD ["python", "code/pipeline.py"]'
+        else f'CMD ["python", "{_rel_code(repo, "pipeline.py")}"]'
     )
 
     dockerfile = f"""# Auto-generated Dockerfile for EasyBCI reproducible pipeline
@@ -398,8 +401,8 @@ FROM {base}
 WORKDIR /pipeline
 
 # Install dependencies
-COPY code/requirements.txt /pipeline/code/requirements.txt
-RUN pip install --no-cache-dir -r code/requirements.txt
+COPY {reqs_rel} /pipeline/{reqs_rel}
+RUN pip install --no-cache-dir -r {reqs_rel}
 
 # Copy pipeline code and configuration
 COPY code/ /pipeline/code/
@@ -561,13 +564,13 @@ def _check_repo_structure(mini_repo_dir: str) -> Dict[str, Any]:
     """Verify the mini-repo has all required files."""
     repo = Path(mini_repo_dir)
     required = [
-        "code/pipeline.py",
-        "code/requirements.txt",
+        _rel_code(repo, "pipeline.py"),
+        _rel_code(repo, "requirements.txt"),
         "plan/config.yaml",
         "meta/input_ref.json",
     ]
     optional = [
-        "code/run.py",
+        _rel_code(repo, "run.py"),
         "results/",
         "figures/",
         "README.md",

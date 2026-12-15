@@ -35,12 +35,16 @@ spherical-spline interpolation of the full montage.
 
 ## Parameter Format & Defaults
 
-`laplacian_ref:{knn}`
+`laplacian_ref:{knn}` — e.g. `laplacian_ref:knn=4`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `knn` | int | 4 | Number of nearest neighbours. |
-| `method` (kw) | str | "knn" | "knn" or "spline". |
+| Parameter | Default | Description |
+|---|---|---|
+| `knn` | 4 | Neighbours whose mean is subtracted. |
+| `method` | knn | `knn` \| `spline` (MNE current source density; unit becomes V/m^2, channel types stay EEG). |
+
+Needs EEG positions (add `set_montage:auto` first); missing -> not applied.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["laplacian_ref"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

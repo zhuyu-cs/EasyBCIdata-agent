@@ -16,15 +16,17 @@ metadata:
 
 Apply CTF synthetic-gradiometer noise compensation at a given grade using the reference sensor array.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`ctf_grad_comp:{grade}`
+`ctf_grad_comp:{grade}` — e.g. `ctf_grad_comp:3`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `grade` | 3 | Synthetic gradiometer order (0-3). |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `grade` | varies | — | 0-3 compensation grade |
+Only CTF data with compensation channels; otherwise not applied.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["ctf_grad_comp"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

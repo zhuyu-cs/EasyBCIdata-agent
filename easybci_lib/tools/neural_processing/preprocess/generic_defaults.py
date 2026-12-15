@@ -119,12 +119,14 @@ def generic_pipeline_defaults(fingerprint: Dict[str, Any] | None = None) -> Dict
 
     # 4. ICA — only when channel count permits stable decomposition.
     if isinstance(n_ch, int) and n_ch >= _ICA_MIN_CHANNELS:
-        steps.append(f"ica:{min(n_ch, 30)}")
+        # op_ica fixes the component count itself (min(data rank, 20)); a number here
+        # would be read as a reference channel name.
+        steps.append("ica")
         rationale.append(
             f"Generic Safe Default: ICA enabled because the recording has "
             f"{n_ch} ≥ {_ICA_MIN_CHANNELS} channels. Below this threshold the "
-            "decomposition is unstable; here it is safe to extract up to "
-            "min(n_channels, 30) components."
+            "decomposition is unstable; the executor extracts min(data rank, 20) "
+            "components."
         )
 
     # 5. Resample — only when fs is excessive.

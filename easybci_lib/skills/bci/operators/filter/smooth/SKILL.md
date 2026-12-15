@@ -7,7 +7,7 @@ metadata:
   tags: [operator, filter, smooth]
   modalities: [eeg, seeg, ecog, meg]
   step_string: "smooth"
-  analysis_goal_allowed: [feature_extraction, clinical_screening, exploratory, generic]
+  analysis_goal_allowed: [feature_extraction, clinical_screening, exploratory, generic, online_inference]
   analysis_goal_forbidden: []
 ---
 # Temporal smoothing
@@ -16,17 +16,19 @@ metadata:
 
 Smooth along time with a moving average, Savitzky-Golay polynomial or Gaussian kernel.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`smooth:{method},{window},{order}`
+`smooth:{method}` — e.g. `smooth:method=gauss,win_ms=50`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `method` | boxcar | `boxcar` \| `gauss` \| `savgol`. |
+| `win_ms` | 50 | Kernel length (ms). |
+| `causal` | 0 | `1` = only current and past samples (boxcar / gauss; set automatically for `online_inference`). |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `method` | varies | — | moving_average | savgol | gaussian |
-| `window` | varies | — | window length in samples or seconds |
-| `order` | varies | — | polynomial order for savgol |
+`savgol` with `causal=1` -> not applied.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["smooth"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

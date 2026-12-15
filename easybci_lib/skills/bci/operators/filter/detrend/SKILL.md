@@ -16,18 +16,18 @@ metadata:
 
 Fit and subtract a low-order polynomial (constant, linear, quadratic) per channel over the whole recording or per epoch, optionally masking the current trial out of the fit.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`detrend:{order},{level},{mask_trial}`
+`detrend:{mode}` — e.g. `detrend:linear`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `mode` | linear | `linear` \| `constant`. |
+| `poly` | - | `poly=<order>` fits and removes a polynomial instead. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `order` | varies | — | 0 = DC offset removal, 1 = linear, 2 = quadratic |
-| `level` | varies | — | recording | epoch |
-| `mask_trial` | varies | — | exclude the trial being corrected from its own trend estimate |
-| `pad_s` | varies | — | padding used around the masked span |
+Per signal channel over the whole recording.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["detrend"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

@@ -16,25 +16,17 @@ metadata:
 
 Score every channel against one or more statistical criteria (flatness, extreme amplitude, low neighbour correlation, RANSAC predictability, high-frequency noise, kurtosis, non-1/f PSD shape, robust ESD outlier, MEG noisy/flat) and write the resulting list to bad-channel metadata.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`detect_bads:{criteria},{thresholds},{n_iterations}`
+`detect_bads:auto` — e.g. `detect_bads:auto`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `k` | 10 | Channel std outside [1/k, k] x the median of its channel type is bad; NaN-heavy or flat channels always are. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `criteria` | varies | — | which detectors to run |
-| `thresholds` | varies | — | per-criterion threshold (correlation, z, IQR multiple, kurtosis SD) |
-| `n_iterations` | varies | — | repeat until convergence, as PREP does |
-| `reference_for_detection` | varies | — | reference used while scoring |
-| `action` | varies | — | set the bad-channel list, or merge with a list already present |
-| `verification` | varies | — | whether the automatic list was confirmed or edited by a human before use |
-| `cross_talk` | varies | — | path to the system's cross-talk correction file, when the detection is carried out through a spatial model that needs it |
-| `calibration` | varies | — | path to the system's fine-calibration file, same case as cross_talk |
-| `coord_frame` | varies | — | coordinate frame the detection is carried out in - typically head or device |
-| `head_pos` | varies | — | continuous head-position estimate to compensate for while detecting, for recordings where the subject moved |
-| `origin` | varies | — | centre of the sphere used by the spatial model the detection relies on, or auto to fit it from the sensor or electrode positions |
+Marks only: channels join `meta["bad_channels"]`; follow with `interpolate_bads` (repair) or `drop_bads` (remove).
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["detect_bads"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

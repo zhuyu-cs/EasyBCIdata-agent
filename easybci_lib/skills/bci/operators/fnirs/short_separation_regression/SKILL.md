@@ -6,7 +6,7 @@ group: fnirs
 metadata:
   tags: [operator, fnirs, short_separation, ssr, systemic, gagnon]
   modalities: [fnirs]
-  step_string: "short_sep_regression"
+  step_string: "short_separation_regression"
   analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, online_inference]
   analysis_goal_forbidden: []
 ---
@@ -35,11 +35,15 @@ Per HbO and HbR separately.
 
 ## Parameter Format & Defaults
 
-`short_sep_regression:{short_indices}`
+`short_separation_regression:{max_dist}` — e.g. `short_separation_regression:max_dist=0.01`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `short_indices` | list[int] | required | Indices of short-separation channels. |
+| Parameter | Default | Description |
+|---|---|---|
+| `max_dist` | 0.01 | Source-detector distance (m) below which a channel counts as short. |
+
+Each long channel regresses out the nearest short channel of the same chromophore / wavelength; no short or no long channels -> not applied. `short_sep_regression` is accepted as a synonym.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["short_separation_regression"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

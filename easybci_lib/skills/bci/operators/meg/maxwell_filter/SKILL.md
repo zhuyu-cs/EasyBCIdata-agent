@@ -16,21 +16,20 @@ metadata:
 
 Signal-space separation for MEG: project onto the internal multipole basis, optionally with temporal extension, cross-talk correction, fine calibration, movement compensation and alignment to a destination head position.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`maxwell_filter:{st_duration},{coord_frame},{cross_talk}`
+`maxwell_filter:{st}` — e.g. `maxwell_filter`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `st` | 0 | tSSS buffer (s); 0 = plain SSS. |
+| `calibration` | - | Fine-calibration file (relative to the recording). |
+| `cross_talk` | - | Cross-talk file (relative to the recording). |
+| `origin` | auto | Expansion origin. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `st_duration` | varies | — | tSSS buffer length in seconds; null = plain SSS |
-| `coord_frame` | varies | — | head | meg |
-| `cross_talk` | varies | — | cross-talk correction file |
-| `calibration` | varies | — | fine-calibration file |
-| `head_pos` | varies | — | cHPI head-position traces for movement compensation |
-| `destination` | varies | — | target head position |
-| `origin` | varies | — | expansion origin |
+Only FIF MEG with digitisation; otherwise not applied. The SSS dimension caps the data rank.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["maxwell_filter"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

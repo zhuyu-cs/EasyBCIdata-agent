@@ -16,9 +16,13 @@ metadata:
 
 Reconstructs data for bad channels using spherical spline interpolation from neighboring good channels. Preserves total channel count while replacing corrupted data with estimated values.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`interpolate_bads` — No parameters. Operates on channels marked as bad in metadata.
+`interpolate_bads` — e.g. `interpolate_bads`
+
+Repairs `meta["bad_channels"]` (from `detect_bads` / `mark_bads` / the recording). EEG / MEG channels with sensor positions are interpolated (spherical spline / field mapping) and stay in the data; channels without a position or invasive contacts are **dropped** instead (`interpolate_fallback_drop` warning) — add `set_montage:auto` before it for EEG without positions. Interpolated channels lower the data rank by their number.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["interpolate_bads"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## How It Works
 

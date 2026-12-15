@@ -59,7 +59,7 @@ export const RunStatusBar = memo(function RunStatusBar({
             {progress.sub_step && <span className="truncate min-w-0">{progress.sub_step}</span>}
           </>
         ) : (
-          <span>{t("Agent is thinking")}</span>
+          <span>{t("Working…")}</span>
         )}
         {!isStopping && <TurnEtaIndicator latestTurnEta={latestTurnEta} />}
       </>

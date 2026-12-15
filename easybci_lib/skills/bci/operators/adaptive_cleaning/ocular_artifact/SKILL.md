@@ -7,7 +7,7 @@ metadata:
   kind: decision
   tags: [decision, adaptive_cleaning, eog, blink, ocular, ica, regression]
   modalities: [eeg, meg]
-  related_operators: [ica, regression_eog]
+  related_operators: [ica, regression_eog, ssp_eog]
   analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, phase_amplitude_coupling, online_inference]
   analysis_goal_forbidden: []
 ---
@@ -52,6 +52,7 @@ on the same scale.
 | EOG channel | otherwise | `regression_eog` |
 | Frontal pole / AF only | ≥ 12 effective channels, ICA data sufficient, not `online_inference` | `ica:eog` — the frontal channels are the blink reference |
 | Frontal pole / AF only | otherwise | `regression_eog:auto` — note in the proposal that real frontal EEG is regressed out with the blink |
+| EOG channel or frontal pole, MEG or a fixed projector wanted (online / low compute) | blinks detectable as events | `ssp_eog` — counts as ocular handling; the projector lowers the data rank by its size |
 | Neither, names recognised as 10-20 / 10-10 | — | Ocular artifacts cannot be removed. Say so in the proposal; trial rejection is the only fallback |
 | Neither, names not recognised (`montage_recognized: false`, e.g. `E1..E128`, `A1..D32`) | — | Ask the user which electrodes sit near the eyes and name them: `ica:eog,<ch>,...` or `regression_eog:<ch>,...` |
 

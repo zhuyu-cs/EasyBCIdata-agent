@@ -8569,40 +8569,122 @@ def cmd_dashboard(args):
         from easybci_lib.constants import get_easybci_home as _get_home_fn
         _my_home = str(_get_home_fn().resolve())
 
-        def _gateway_matches_home(port: int) -> bool:
+        def _probe_gateway(port: int, key: str) -> "GatewayProbe":
+            """Read what the Gateway on *port* says about itself.
+
+            ``accepts_key`` is measured with OUR key, not by asking whether
+            auth is required: a Gateway holding a different key also answers
+            401 to an unauthenticated probe, and confusing "needs a key" with
+            "rejects mine" is what made a key mismatch look like a healthy
+            instance.
+            """
+            from easybci_cli.gateway import GatewayProbe, resolve_gateway_home
+
+            probe = GatewayProbe(port=port)
             try:
                 import urllib.request, json as _json
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{port}/health/detailed", timeout=1.5
                 ) as r:
                     payload = _json.loads(r.read().decode("utf-8"))
-                gw_pid = payload.get("pid")
-                if not gw_pid:
-                    return False
-                env_path = Path(f"/proc/{gw_pid}/environ")
-                if not env_path.exists():
-                    # Non-Linux or permissions issue — fall back to "trust it"
-                    # rather than over-fragmenting; this only affects the rare
-                    # profile case anyway.
-                    return True
-                raw = env_path.read_bytes().split(b"\x00")
-                env = dict(
-                    item.split(b"=", 1)
-                    for item in raw if b"=" in item
-                )
-                gw_home = env.get(b"EASYBCI_HOME", b"").decode("utf-8", "ignore")
-                if not gw_home:
-                    # Gateway running in default home (no env var set)
-                    gw_home = str(Path.home() / ".easybci")
-                return str(Path(gw_home).resolve()) == _my_home
             except Exception:
-                return False
+                return probe
+            probe.pid = payload.get("pid")
+            probe.home = resolve_gateway_home(payload, probe.pid)
+            probe.accepts_key = _gateway_accepts_key(port, key)
+            return probe
+
+        def _gateway_accepts_key(port: int, key: str) -> Optional[bool]:
+            """True when the Gateway serves /v1 with *key*; None if unknown."""
+            import urllib.request, urllib.error
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models")
+            if key:
+                req.add_header("Authorization", f"Bearer {key}")
+            try:
+                with urllib.request.urlopen(req, timeout=2.0) as r:
+                    return 200 <= r.status < 300
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    return False
+                return None
+            except Exception:
+                return None
+
+        def _retire_gateway(port: int, pid: int) -> None:
+            """Stop a same-home Gateway holding a stale key, so ours can bind.
+
+            SIGTERM carries a takeover marker first so the target treats this
+            as planned (exit 0) instead of a crash. Its PID file and scoped
+            locks are ours to clean when it is gone.
+            """
+            import time as _time
+            from services.gateway.status import (
+                clear_takeover_marker,
+                get_running_pid,
+                release_all_scoped_locks,
+                remove_pid_file,
+                terminate_pid,
+                write_takeover_marker,
+            )
+
+            print(f"  · Gateway on :{port} (PID {pid}) holds a different access "
+                  f"key than .env — replacing it so this dashboard can talk to it")
+            try:
+                write_takeover_marker(pid)
+                terminate_pid(pid, force=False)
+            except (ProcessLookupError, PermissionError, OSError) as _e:
+                logger.debug("Could not signal gateway PID %s: %s", pid, _e)
+            for _ in range(50):
+                if _port_owner_pid(port) is None:
+                    break
+                _time.sleep(0.1)
+            else:
+                try:
+                    terminate_pid(pid, force=True)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                _time.sleep(0.3)
+            if get_running_pid() == pid:
+                remove_pid_file()
+            try:
+                clear_takeover_marker()
+                release_all_scoped_locks(owner_pid=pid)
+            except Exception:
+                pass
+
+        # The Gateway authenticates every /v1 call against API_SERVER_KEY, and
+        # warns on every start when it has none. Generate and persist one up
+        # front so a fresh start is covered, then hand it to the child (its
+        # environment is built below) and let the proxy forward it server-side
+        # — the WebUI's bundle reads the key at build time, so it cannot.
+        from easybci_cli.gateway import RESTART, decide_gateway_reuse as _decide_reuse
+        from easybci_cli.gateway import ensure_api_server_key as _ensure_key
+
+        _gateway_key = _ensure_key()
 
         _existing_gw_port = None
-        for _probe_port in (int(os.environ.get("EASYBCI_GATEWAY_PORT", "8642")), 8642):
-            if _is_responsive(_probe_port, "Gateway") and _gateway_matches_home(_probe_port):
-                _existing_gw_port = _probe_port
+        _probed = None
+        for _probe_port in dict.fromkeys(
+            (int(os.environ.get("EASYBCI_GATEWAY_PORT", "8642")), 8642)
+        ):
+            if _is_responsive(_probe_port, "Gateway"):
+                _probed = _probe_gateway(_probe_port, _gateway_key)
                 break
+
+        if _probed is not None:
+            _decision = _decide_reuse(_probed, _my_home, bool(_gateway_key))
+            if _decision == RESTART:
+                _old_pid = _probed.pid or _port_owner_pid(_probed.port)
+                if _old_pid:
+                    _retire_gateway(_probed.port, _old_pid)
+                else:
+                    print(f"  · Gateway on :{_probed.port} rejects this "
+                          f"install's key but its PID is unknown; leaving it alone")
+            elif _decision == "reuse":
+                _existing_gw_port = _probed.port
+            else:
+                print(f"  · Gateway on :{_probed.port} serves a different "
+                      f"EASYBCI_HOME — not reusing it")
 
         if _existing_gw_port is not None:
             print(f"  · Reusing live Gateway on :{_existing_gw_port} (same EASYBCI_HOME)")
@@ -8635,6 +8717,8 @@ def cmd_dashboard(args):
                     + "," + ",".join(f"http://localhost:{9119 + i}" for i in range(0, 50)),
                 ),
             }
+            if _gateway_key:
+                _gw_env["API_SERVER_KEY"] = _gateway_key
             gateway_proc = subprocess.Popen(
                 [sys.executable, "-m", "services.gateway.run"],
                 cwd=str(PROJECT_ROOT),

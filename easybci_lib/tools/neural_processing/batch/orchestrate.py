@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -223,7 +224,9 @@ def build_repro_repo(
         from easybci_lib.tools.neural_processing.codegen.generator import (
             _enforce_clean_output,
         )
-        repo_steps = _enforce_clean_output(repo_steps, analysis_goal=analysis_goal)
+        from easybci_lib.tools.neural_processing.io.dataset_scan import final_channels_for
+        repo_steps = _enforce_clean_output(repo_steps, analysis_goal=analysis_goal,
+                                           final_channels=final_channels_for(work_dir))
     except Exception:
         pass
     load_target_hz = resample_target_hz(repo_steps)
@@ -567,7 +570,7 @@ def _scaffold_repo(wd: Path, steps, modality, analysis_goal, paradigm, table, sc
 
     # qc.py + vis.py (mirror _handle_generate_code — repo_builder omits them).
     try:
-        code_dir = wd / "code"
+        code_dir = _code_dir(wd)
         code_dir.mkdir(parents=True, exist_ok=True)
         (code_dir / "qc.py").write_text(
             generate_qc_script_v2(steps=list(steps), data_info=data_info,

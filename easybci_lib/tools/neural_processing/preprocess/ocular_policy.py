@@ -3,9 +3,9 @@
 Pure function of the inspection report(s) and the proposed steps: were blinks
 seen, which reference is available (``resolve_eog_reference`` — the same
 resolver the generated ``op_ica`` / ``op_regression_eog`` use), does a step
-remove them (``ica`` targeting eog / ``regression_eog``), and which steps only
-look like ocular handling — ``clip`` / ``scale`` / trial rejection clip,
-rescale or drop trials; the blink stays in every kept trial. The result is a
+remove them (``ica`` targeting eog / ``regression_eog`` / ``ssp_eog``), and
+which steps only look like ocular handling — ``clip`` / ``scale`` / ``asr`` /
+span marking or patching / trial rejection; the blink stays in the kept data. The result is a
 tool-return block asking for the decision to be shown to the user; it never
 blocks a proposal. Decision table:
 ``bci/operators/adaptive_cleaning/ocular_artifact/SKILL.md``.
@@ -19,7 +19,10 @@ from typing import Any, Callable, Optional
 
 from easybci_lib.tools.neural_processing.output.format_policy import is_invasive
 from easybci_lib.tools.neural_processing.preprocess.eog_reference import resolve_eog_reference
-from easybci_lib.tools.neural_processing.preprocess.operator_vocab import step_to_string
+from easybci_lib.tools.neural_processing.preprocess.operator_vocab import (
+    REFERENCE_OPS,
+    step_to_string,
+)
 
 
 def _load_t() -> Optional[Callable[..., str]]:
@@ -42,7 +45,8 @@ ICA_SAMPLES_PER_COMPONENT_SQ = 25
 ICA_MAX_COMPONENTS = 20
 # A frontal proxy carries real EEG; ICA against it needs enough dimensions.
 ICA_MIN_CHANNELS = 12
-_NOT_OCULAR_OPS = ("clip", "scale", "reject_epochs", "reject_bad_segments")
+_NOT_OCULAR_OPS = ("clip", "scale", "reject_epochs", "reject_bad_segments", "asr",
+                   "detect_artifact_spans", "interpolate_artifact")
 # Paradigms whose eye movements are the signal (REM in sleep staging,
 # saccade / gaze studies). A floor, matched as substrings of the paradigm.
 _EOG_AS_SIGNAL = ("sleep", "psg", "eye", "saccade", "gaze", "oculo")
@@ -55,7 +59,7 @@ def _op(step: str) -> tuple[str, str]:
 
 def _handles_ocular(step: str) -> bool:
     op, param = _op(step)
-    if op == "regression_eog":
+    if op in ("regression_eog", "ssp_eog"):
         return True
     if op == "ica":
         targets = [t for t in (p.strip() for p in param.split(",")) if t in ("eog", "ecg")]
@@ -64,9 +68,16 @@ def _handles_ocular(step: str) -> bool:
 
 
 def _fs_at_ica(fs: float, step_strs: list[str]) -> float:
-    """Sampling rate the ICA will see: the lowest of the native rate and any resample target."""
+    """Sampling rate the ICA will see: the native rate, lowered only by resample
+    steps placed before the ICA (or before the recommended spot right after the
+    last bandpass when no ICA is planned yet)."""
+    ops = [_op(s)[0] for s in step_strs]
+    if "ica" in ops:
+        at = ops.index("ica")
+    else:
+        at = max((i + 1 for i, o in enumerate(ops) if o == "bandpass"), default=0)
     rates = [fs] if fs > 0 else []
-    for s in step_strs:
+    for s in step_strs[:at]:
         op, param = _op(s)
         if op == "resample":
             try:
@@ -193,12 +204,13 @@ def assess_ocular(report: Optional[dict[str, Any]], steps: list[Any], *,
         block["exempt"] = "no_reference"
     block["must_present"] = bool(block["detected"] is True and not block["handled_by"]
                                  and block["exempt"] is None)
-    car_at = next((i for i, s in enumerate(step_strs) if _op(s)[0] == "car"), None)
+    ref_at = next((i for i, s in enumerate(step_strs) if _op(s)[0] in REFERENCE_OPS), None)
     late = [s for i, s in enumerate(step_strs)
-            if car_at is not None and i > car_at and _handles_ocular(s)]
+            if ref_at is not None and i > ref_at and _handles_ocular(s)]
     if late:
-        block["order_warning"] = (f"{', '.join(late)} runs after car: the average reference has "
-                                  "already spread the blink to every channel — move it before car.")
+        ref_op = _op(step_strs[ref_at])[0]
+        block["order_warning"] = (f"{', '.join(late)} runs after {ref_op}: re-referencing has "
+                                  f"already spread the blink to every channel — move it before {ref_op}.")
     hint = _hint(block)
     if hint:
         block["hint"] = hint
@@ -263,11 +275,11 @@ _FALLBACK = {
     "ocular.none": "none (no EOG or frontal-pole channel)",
     "ocular.handled_by": "Removed by",
     "ocular.not_handled": "No step in this pipeline removes ocular artifacts",
-    "ocular.not_counted": "{steps} do not remove ocular artifacts — they clip, rescale or drop trials; the blink stays in every kept trial",
+    "ocular.not_counted": "{steps} do not remove ocular artifacts — they clip, rescale, patch spans or drop trials; the blink stays in the kept data",
     "ocular.recommended": "Recommended",
     "ocular.no_method": "Ocular artifacts cannot be removed (no EOG or frontal-pole channel); trial rejection is the only fallback",
     "ocular.exempt": "Not required for this run ({reason})",
-    "ocular.order_warning": "Ocular removal runs after car — the average reference has already spread blinks to every channel; move it before car",
+    "ocular.order_warning": "Ocular removal runs after re-referencing — the reference has already spread blinks to every channel; move it before the re-reference step",
 }
 
 

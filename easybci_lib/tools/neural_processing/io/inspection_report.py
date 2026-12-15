@@ -25,9 +25,10 @@ logger = logging.getLogger(__name__)
 # v2 → v3 added optional ``file_id`` (sha256-of-first-1MB[:8]) so multi-input
 # work_dirs can address per-file reports under ``middle_process/inspect/<file_id>/``.
 # v3 → v4 added optional ``events_summary`` (structured digest of sidecar CSV/TSV).
+# v4 → v5 added optional fingerprint ``data_unit`` / ``unpositioned_channels``.
 # Older reports remain readable — new fields are allowed to be None / absent.
-SCHEMA_VERSION = "4"
-_COMPATIBLE_SCHEMA_VERSIONS = {"1", "2", "3", "4"}
+SCHEMA_VERSION = "5"
+_COMPATIBLE_SCHEMA_VERSIONS = {"1", "2", "3", "4", "5"}
 
 
 @dataclass
@@ -52,6 +53,11 @@ class Fingerprint:
     duration_s: float
     n_events: int
     event_types: list[str]
+    # Signal unit the loader reports ("V", "T", "uV" …; "unknown" when it cannot tell).
+    data_unit: str | None = None
+    # Channels without a sensor position (all of them when the file has none);
+    # None when not measured.
+    unpositioned_channels: list[str] | None = None
 
 
 @dataclass
@@ -61,6 +67,10 @@ class ChannelSummary:
     bad_candidates_high_variance: list[str]
     bad_candidates_flat: list[str]
     bad_candidates_spike: list[str]
+    # Recording-declared reasons (open_circuit, impedance_high:…) for must_drop.
+    drop_reasons: dict[str, str] = field(default_factory=dict)
+    # Ocular-reference channels whose high variance is blink amplitude.
+    blink_variance: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -158,10 +168,14 @@ class InspectionReport:
         suspect_reasons: dict[str, str] = {}
 
         stats_by_name = {s.name: s for s in self.channel_stats}
+        variances = [s.variance for s in self.channel_stats if s.variance > 0]
+        median_var = sorted(variances)[len(variances) // 2] if variances else 0.0
+        declared = self.channel_summary.drop_reasons or {}
         for name in must_drop:
-            must_drop_reasons[name] = self._reason_tag(stats_by_name.get(name))
+            must_drop_reasons[name] = declared.get(name) or self._reason_tag(
+                stats_by_name.get(name), median_var)
         for name in suspect:
-            suspect_reasons[name] = self._reason_tag(stats_by_name.get(name))
+            suspect_reasons[name] = self._reason_tag(stats_by_name.get(name), median_var)
 
         good = total - len(must_drop) - len(suspect)
         return {
@@ -174,20 +188,22 @@ class InspectionReport:
         }
 
     @staticmethod
-    def _reason_tag(stat: Optional[ChannelStat]) -> str:
+    def _reason_tag(stat: Optional[ChannelStat], median_var: float = 0.0) -> str:
+        """Short evidence tag. NaN / Inf below 1 % are acquisition gaps shared by
+        every channel (handled at file level), not a reason to drop one."""
         if stat is None:
             return "unknown"
         parts = []
         if stat.flat_pct > 50.0:
             parts.append(f"flat_{stat.flat_pct:.0f}%")
-        if stat.nan_pct > 0:
-            parts.append(f"nan_{stat.nan_pct:.1f}%")
-        if stat.inf_pct > 0:
-            parts.append(f"inf_{stat.inf_pct:.1f}%")
+        if stat.nan_pct >= 1.0:
+            parts.append(f"nan_{stat.nan_pct:.0f}%")
+        if stat.inf_pct >= 1.0:
+            parts.append(f"inf_{stat.inf_pct:.0f}%")
         if stat.spike_count > 50:
             parts.append(f"spikes_{stat.spike_count}")
-        if stat.variance > 0 and not parts:
-            parts.append(f"high_var_{stat.variance:.1f}")
+        if not parts and median_var > 0 and stat.variance > 0:
+            parts.append(f"var_{stat.variance / median_var:.1f}x_median")
         return "+".join(parts) if parts else "flagged"
 
     @classmethod
@@ -241,6 +257,20 @@ def save_inspection_report(report: InspectionReport, path: Path) -> Path:
 def load_inspection_report(path: Path) -> InspectionReport:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     return InspectionReport.from_dict(data)
+
+
+def load_report_for_codegen(path: Any) -> Optional[dict]:
+    """The report the generated scripts are built from; None when absent or not a valid report.
+
+    generate_code and the decoder-guided search candidates both go through
+    this, so a searched pipeline and the delivered one see the same hints.
+    """
+    try:
+        if path and Path(path).is_file():
+            return load_inspection_report(Path(path)).to_dict()
+    except Exception as exc:  # noqa: BLE001 — codegen proceeds without inspection-driven hints
+        logger.debug("inspection_report %s not usable for codegen: %s", path, exc)
+    return None
 
 
 _FILE_ID_BYTES = 1 << 20  # 1 MiB head

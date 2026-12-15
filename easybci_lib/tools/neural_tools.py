@@ -30,7 +30,20 @@ from easybci_agent.source_data_guard import (
     register_source_path,
     unread_docs as _unread_docs,
 )
+from easybci_lib.tools.neural_processing.codegen.generator import (
+    _enforce_clean_output as _clean_output,
+    cleanup_was_appended as _cleanup_was_appended,
+    inserted_step_reason as _inserted_step_reason,
+)
+from easybci_lib.tools.neural_processing.codegen.io_bundle import bundle_io_loaders
+from easybci_lib.tools.neural_processing.export.layout_spec import (
+    code_dir as _layout_code_dir,
+    is_middle_process_state as _is_mp_state,
+    rel_code as _layout_rel_code,
+)
+from easybci_lib.tools.neural_processing.io.inspection_report import load_report_for_codegen
 from easybci_lib.tools.neural_processing.preprocess.operator_vocab import (
+    OPERATOR_RENAMES as _OPERATOR_RENAMES,
     check_runnable as _check_runnable,
     non_runnable_envelope as _non_runnable_envelope,
     runnable_operators as _runnable_operators,
@@ -61,9 +74,15 @@ except Exception:  # noqa: BLE001
 try:
     from easybci_agent.web_search_registry import (
         diagnose_active_provider,  # noqa: F401
+        extract_with_failover,
+        failover_providers,
+        search_with_failover,
     )
 except Exception:  # noqa: BLE001
     diagnose_active_provider = None  # type: ignore[assignment]
+    extract_with_failover = None  # type: ignore[assignment]
+    failover_providers = None  # type: ignore[assignment]
+    search_with_failover = None  # type: ignore[assignment]
 
 try:
     from easybci_lib.tools.neural_processing.quality.trial_reject import (
@@ -92,9 +111,17 @@ except Exception:  # noqa: BLE001
 
 try:
     from easybci_lib.tools.neural_processing.quality.trial_reject import (
+        confirmed_trial_labels,
         normalize_epoch_window as _normalize_epoch_window,
+        normalize_trial_labels,
     )
 except Exception:  # noqa: BLE001
+    def confirmed_trial_labels(work_dir):  # type: ignore[misc]
+        return None
+
+    def normalize_trial_labels(value):  # type: ignore[misc]
+        return None
+
     def _normalize_epoch_window(value):  # type: ignore[misc]
         try:
             a, b = float(value[0]), float(value[1])
@@ -120,6 +147,32 @@ try:
     )
 except Exception:  # noqa: BLE001
     _decide_epoch_window = None  # type: ignore[assignment]
+try:
+    from easybci_lib.tools.neural_processing.decoder import contract as _decoder_contract
+    from easybci_lib.tools.neural_processing.decoder import profile as _decoder_profile
+    from easybci_lib.tools.neural_processing.decoder.render import (
+        render_algorithm_section as _render_algorithm_section,
+    )
+    from easybci_lib.tools.neural_processing.preprocess.deliverables import (
+        ALGORITHM_CONTRACT_REASON as _ALGORITHM_CONTRACT_REASON,
+        require_ai_ready_for_algorithm as _require_ai_ready_for_algorithm,
+    )
+    from easybci_lib.tools.neural_processing.output.format_policy import is_invasive as _is_invasive
+    from easybci_lib.tools.neural_processing.preprocess.amplitude_units import (
+        normalize_unit as _normalize_unit,
+    )
+except Exception:  # noqa: BLE001
+    _decoder_profile = None  # type: ignore[assignment]
+try:
+    from easybci_lib.tools.neural_processing.decoder.search import defaults as _search_defaults
+except Exception:  # noqa: BLE001 — the search is optional; plans work without it
+    _search_defaults = None  # type: ignore[assignment]
+try:
+    from easybci_lib.tools.neural_processing.decoder.validation_bundle import (
+        write_validation_bundle as _write_validation_bundle,
+    )
+except Exception:  # noqa: BLE001 — see _search_defaults
+    _write_validation_bundle = None  # type: ignore[assignment]
 try:
     from easybci_lib.tools.neural_processing.preprocess.ocular_policy import (
         assess_ocular_multi as _assess_ocular_multi,
@@ -504,10 +557,19 @@ def _pipeline_has_produced_output(work_dir: Path) -> bool:
     return any(out.rglob("*.nwb"))
 
 
-def _maybe_archive_prior_run(args: dict, kw: dict, *, phase: str) -> None:
+def _maybe_archive_prior_run(args: dict, kw: dict, *, phase: str) -> Path | None:
     """Best-effort: if work_dir resolved from args already contains a finalized
     (``plan/pipeline_record.json status=="ok"``) run, rename it to ``_runN`` so
     a fresh preprocessing request starts in a clean directory.
+
+    Returns the archived path, or None when nothing was renamed. Callers that
+    go on to READ the work_dir must act on that: everything the old run left
+    behind — inspection_report.json included — moved with it, so it no longer
+    describes the new request.
+
+    A work_dir with ``middle_process/proposal.confirmed`` is never archived:
+    that marker means Phase 1 is closed and the run is being continued
+    (generate_code → preprocess → export), which archiving would destroy.
 
     Idempotent within a session — only the first handler entry in a given turn
     actually archives; subsequent calls on the same (session_id, work_dir) are
@@ -519,21 +581,25 @@ def _maybe_archive_prior_run(args: dict, kw: dict, *, phase: str) -> None:
         )
         wd = _resolve_work_dir_from_args(args)
         if wd is None:
-            return
+            return None
+        if (wd / "middle_process" / "proposal.confirmed").is_file():
+            return None
         # Don't archive if autofix is mid-flight on any stage — the run is
         # being actively debugged; archiving would destroy working artifacts.
         afs = _read_autofix_state(str(wd))
         if any(isinstance(r, dict) and int(r.get("attempts", 0)) > 0
                for r in afs.values()):
-            return
+            return None
         sid = (kw.get("session_id") or args.get("_session_id") or "").strip() or None
         archived = maybe_archive_completed_work_dir(wd, sid)
         if archived is not None:
             logger.info(
                 "%s: archived previous finalized run %s → %s", phase, wd, archived
             )
+        return archived
     except Exception as exc:  # noqa: BLE001
         logger.debug("%s: archive check failed (continuing): %s", phase, exc)
+        return None
 
 
 def _reject_if_already_confirmed(work_dir, tool_name: str) -> dict | None:
@@ -1086,6 +1152,19 @@ MARK_PROPOSAL_CONFIRMED_SCHEMA = {
                 "type": "string",
                 "description": "One-line summary of the proposal (audit trail)",
             },
+            "decoder_search": {
+                "type": "object",
+                "description": (
+                    "Only when an algorithm profile exists: what the user said about the decoder-guided search "
+                    "shown in the proposal (decoder_search_defaults). Omit to use the defaults. Keys: enabled "
+                    "(false = do not search), mode (fast|full), budget (>= 2), dimensions (restrict to listed "
+                    "dimensions: a full name, a step like car@6, an operator like bandpass, or a class: "
+                    "reference / ocular / line_noise / window), sessions_per_subject (0 = every session)."),
+                "properties": {"enabled": {"type": "boolean"}, "mode": {"type": "string", "enum": ["fast", "full"]},
+                               "budget": {"type": "integer", "minimum": 2},
+                               "dimensions": {"type": "array", "items": {"type": "string"}},
+                               "sessions_per_subject": {"type": "integer", "minimum": 0}},
+            },
             "presented_steps": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -1126,16 +1205,21 @@ REVISE_PROPOSAL_SCHEMA = {
                     "The COMPLETE revised step list in canonical form, e.g. "
                     "['notch:50', 'bandpass:1,40', 'resample:256']. This "
                     "replaces the existing steps entirely — omit a step to "
-                    "remove it, add a step to insert it, reorder as needed."
+                    "remove it, add a step to insert it, reorder as needed. "
+                    "The analysis goal's output cleanup is re-applied as in "
+                    "propose_pipeline (steps it adds come back in system_inserted)."
                 ),
             },
             "revision_reason": {
                 "type": "string",
                 "description": (
-                    "Why the user wants to revise (e.g. 'user asked to remove "
-                    "drop_bads because it deletes respiratory channels')"
+                    "Why the user wants to revise (e.g. 'user asked for a "
+                    "wider band: bandpass 1-40 Hz')"
                 ),
             },
+            "trial_labels": {"type": "object", "additionalProperties": {"type": "string"},
+                             "description": "Optional new {event: class} trial selection (replaces the "
+                                            "confirmed one). Omit to keep it."},
             "epoch_window": {
                 "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
                 "description": (
@@ -1158,8 +1242,9 @@ REVISE_PROPOSAL_SCHEMA = {
 PREPROCESS_NEURAL_SCHEMA = {
     "name": "preprocess_neural",
     "description": (
-        "Execute the preprocessing pipeline by running code/pipeline.py in a "
-        "subprocess. If code/pipeline.py is missing, the tool generates the "
+        "Execute the preprocessing pipeline by running code/[preprocessing/]pipeline.py "
+        "(code/preprocessing/ when a decoder-guided search was confirmed) in a "
+        "subprocess. If pipeline.py is missing, the tool generates the "
         "full bundle from `steps` first; if an existing EASYBCI-versioned "
         "script's header doesn't match, the tool archives it and regenerates. "
         "User-provided scripts (no version marker) are preserved as-is. On "
@@ -1220,11 +1305,12 @@ PREPROCESS_NEURAL_SCHEMA = {
 QUALITY_CHECK_SCHEMA = {
     "name": "quality_check",
     "description": (
-        "Run code/qc.py in a subprocess to produce figures "
+        "Run code/[preprocessing/]qc.py (code/preprocessing/ when a decoder-guided "
+        "search was confirmed) in a subprocess to produce figures "
         "(preprocessed_output/figures/sub-{id}/{ses}/) and the QC report "
         "(preprocessed_output/QC_out/sub-{id}/{ses}/). The script must already be "
         "written by generate_code in Step 5 — quality_check returns a clear "
-        "error if code/qc.py is missing. On non-zero exit, returns a "
+        "error if qc.py is missing. On non-zero exit, returns a "
         "structured traceback so the agent can repair via write_file and re-invoke."
     ),
     "parameters": {
@@ -1292,7 +1378,7 @@ RESUME_PREPROCESSING_SCHEMA = {
                 "type": "string",
                 "description": (
                     "Absolute or relative path to the work_dir containing "
-                    "code/pipeline.py + middle_process/inputs_routing.json. "
+                    "code/[preprocessing/]pipeline.py + middle_process/inputs_routing.json. "
                     "The layout contract requires "
                     "preprocessed_output/preprocessed/sub-<id>/ses-<ses>/ to "
                     "hold NWB inputs and preprocessed_output/QC_out/sub-<id>/"
@@ -1332,8 +1418,9 @@ RESUME_PREPROCESSING_SCHEMA = {
 SAVE_PROCESSED_SCHEMA = {
     "name": "save_processed",
     "description": (
-        "Run code/build_ai_ready.py in a subprocess to write "
-        "AI_ready/{id}/{ses}/*_epochs.pkl. When code/build_ai_ready.py is "
+        "Run code/[preprocessing/]build_ai_ready.py (code/preprocessing/ when a "
+        "decoder-guided search was confirmed) in a subprocess to write "
+        "AI_ready/{id}/{ses}/*_epochs.pkl. When build_ai_ready.py is "
         "absent (ai_ready not in deliverables), the tool reports "
         "skipped=true. When events/labels exist, epochs are event-locked; "
         "otherwise fixed-length sliding windows are used (self-supervised "
@@ -1440,7 +1527,7 @@ PLAN_PIPELINE_SCHEMA = {
                     "It complements the abstract `operator` token by naming the "
                     "specific algorithm / variant used, and is written verbatim to "
                     "plan/proposal.json. param_evidence is keyed by param name and carries "
-                    "{source, value, confidence, rationale?, default_origin?}. "
+                    "{source, value, confidence (a number 0–1), rationale?, default_origin?}. "
                     "This form writes the full post-confirmation deliverable: "
                     "plan/proposal.json (with per-parameter evidence AND embedded "
                     "web_evidence), plan/goal.json, plan/web_evidence.json (raw web "
@@ -1459,7 +1546,7 @@ PLAN_PIPELINE_SCHEMA = {
             "rationale": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Per-step reasoning (same length as steps). Each entry MUST be 3+ sentences (80+ words) following observation/strategy/implementation structure. Short entries will be replaced by system defaults.",
+                "description": "Per-step reasoning (same length as steps). Each entry MUST be 3+ sentences (80+ words) following observation/strategy/implementation structure. Short entries will be replaced by system defaults. Cover only the steps you list; steps the system inserts (drop_nondata_channels, equalize_channels, drop_bads:auto) get their reason automatically.",
             },
             "methods": {
                 "type": "array",
@@ -1479,6 +1566,8 @@ PLAN_PIPELINE_SCHEMA = {
             "segment_method": {"type": "string", "enum": ["sliding", "event", "none"]},
             "segment_duration": {"type": "number"},
             "stride": {"type": "number"},
+            "trial_labels": {"type": "object", "additionalProperties": {"type": "string"},
+                             "description": "Which events are trials and their class: {event code or description: class name}, e.g. {\"769\": \"left_hand\", \"770\": \"right_hand\"}. Events not listed are not trials. Take it from the dataset documentation (event table / README); if the documentation does not say what the codes mean, ask the user. Omit only when every non-artifact event is a trial of its own class."},
             "epoch_window": {
                 "type": "array",
                 "items": {"type": "number"},
@@ -1520,6 +1609,10 @@ PLAN_PIPELINE_SCHEMA = {
                     }}},
                     "notes": {"type": "array", "items": {"type": "string"},
                               "description": "Bad/open channels, units, reference, files not to use, …"},
+                    "data_unit": {"type": "string",
+                                  "description": ("Signal unit the documentation states for the raw "
+                                                  "data (V, mV, uV, nV, T, pT, fT). Used when the file "
+                                                  "itself does not record it.")},
                 },
             },
             "epoch_window_basis": {
@@ -2814,6 +2907,16 @@ def _handle_mark_proposal_confirmed(args, **kw):
                     ),
                 }, ensure_ascii=False)
 
+        _ds = None
+        if envelope.get("decoder_search_defaults") is not None and _search_defaults is not None:
+            try:
+                _ds = _search_defaults.merge_settings(envelope["decoder_search_defaults"],
+                                                      args.get("decoder_search"))
+            except (TypeError, ValueError) as exc:
+                return json.dumps({"success": False, "field": "decoder_search", "error": str(exc),
+                                   "decoder_search_defaults": envelope["decoder_search_defaults"]},
+                                  ensure_ascii=False)
+
         materialized: list = []
 
         # Root-level files (pipeline.yaml for the legacy form).
@@ -2852,8 +2955,14 @@ def _handle_mark_proposal_confirmed(args, **kw):
                 "segment_duration": envelope.get("segment_duration"),
                 "stride": envelope.get("stride"),
                 "epoch_window": envelope.get("epoch_window"),
+                "trial_labels": envelope.get("trial_labels"),
                 "epoch_window_source": envelope.get("epoch_window_source"),
                 "epoch_window_evidence": envelope.get("epoch_window_evidence"),
+                "dataset_quality": envelope.get("dataset_quality"),
+                "algorithm": envelope.get("algorithm"),
+                "validation_scenario": envelope.get("validation_scenario"),
+                "deliverables_reason": envelope.get("deliverables_reason"),
+                "decoder_search": _ds,
                 "materialized": materialized,
             }, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -2862,12 +2971,19 @@ def _handle_mark_proposal_confirmed(args, **kw):
             autofix_state.unlink()
         global _PHASE1_COMPACT_REQUESTED
         _PHASE1_COMPACT_REQUESTED = True
+        _search_next = bool(_ds and _ds.get("enabled"))
         return json.dumps({
             "success": True,
             "marker_written": True,
             "materialized": materialized,
             "plan_dir": str(plan_dir),
-            "next_action": {
+            **({"decoder_search": _ds} if _ds else {}),
+            "next_action": ({
+                "next_tool": "optimize_pipeline_for_decoder",
+                "hint": ("Call optimize_pipeline_for_decoder(work_dir='" + str(work_dir) + "') and keep calling "
+                         "it while it returns in_progress. It runs the confirmed search settings to the end and "
+                         "adopts the result itself — do not ask the user about mode, budget or adoption."),
+            } if _search_next else {
                 "next_tool": "generate_code",
                 "hint": (
                     "Call generate_code(work_dir='" + str(work_dir) + "') to "
@@ -2875,8 +2991,8 @@ def _handle_mark_proposal_confirmed(args, **kw):
                     "already saved in proposal.confirmed — do NOT read source "
                     "code or inspect internal implementation."
                 ),
-            },
-        })
+            }),
+        }, ensure_ascii=False)
 
     if user_decision == "abort":
         if marker.exists():
@@ -2885,6 +3001,10 @@ def _handle_mark_proposal_confirmed(args, **kw):
         # later run is not surprised by a stale proposal from this session.
         if staged.exists():
             staged.unlink()
+        # The confirmed algorithm profile goes too: a new define_decoder → plan
+        # must not be served the aborted one.
+        if _decoder_profile is not None:
+            (work_dir_path / "plan" / _decoder_profile.PLAN_NAME).unlink(missing_ok=True)
         return json.dumps({
             "success": True, "marker_written": False, "aborted": True,
         })
@@ -2933,6 +3053,18 @@ def _handle_revise_proposal(args, **kw):
 
     marker = work_dir / "middle_process" / "proposal.confirmed"
     if not marker.is_file():
+        if (work_dir / "plan" / "pipeline_record.json").is_file():
+            # Exported before export_repo kept the run state in middle_process/.
+            return json.dumps({
+                "success": False,
+                "code": "run_state_removed",
+                "error": ("This work dir was exported by an older EasyBCI that deleted middle_process/ "
+                          "(confirm marker, routing table, inspection), so its plan cannot be revised in place."),
+                "fix_hint": ("Tell the user. To apply the change, start a new run on a NEW work dir "
+                             "(e.g. <name>_v2_preprocess_work_dir): scan_dataset_quality / deep_inspect → "
+                             "(define_decoder) → plan_pipeline with the revised steps → confirm. Do not "
+                             "re-run tools on this work dir — it is finished and would be archived."),
+            }, ensure_ascii=False)
         return json.dumps({
             "success": False,
             "error": (
@@ -2966,6 +3098,7 @@ def _handle_revise_proposal(args, **kw):
                 "error": f"epoch_window must be [tmin, tmax] with tmax > tmin, got {args.get('epoch_window')!r}",
             })
     _basis = args.get("epoch_window_basis") if isinstance(args.get("epoch_window_basis"), dict) else {}
+    _new_labels = normalize_trial_labels(args.get("trial_labels")) if "trial_labels" in args else None
 
     _bad = _check_runnable(new_steps)
     if _bad:
@@ -2996,8 +3129,25 @@ def _handle_revise_proposal(args, **kw):
             "error": f"Failed to read proposal.json: {exc!r}",
         })
 
+    # Same goal-driven cleanup as propose_pipeline, so a revised plan is
+    # delivered (and searched) with the steps the rules add.
+    _requested = list(normalized)
+    normalized = [_step_to_string(s) for s in _clean_output(
+        normalized, analysis_goal=proposal.get("analysis_goal"),
+        final_channels=_scan_final_channels(work_dir))]
+    _cleanup_applied = _cleanup_was_appended(_requested, normalized)
+
     old_steps = proposal.get("steps", [])
     old_window = proposal.get("epoch_window")
+    old_labels = proposal.get("trial_labels")
+    _alg = _algorithm_plan({}, work_dir, normalized, analysis_goal=proposal.get("analysis_goal"),
+                           modality=proposal.get("modality"),
+                           epoch_window=_new_window if _new_window is not None else old_window,
+                           tool="revise_proposal")
+    if _alg["rejection"]:
+        return json.dumps(_alg["rejection"], ensure_ascii=False)
+    if _alg["block"]:
+        proposal["algorithm_contract"] = _alg["block"]
 
     proposal["steps"] = [
         {
@@ -3012,6 +3162,8 @@ def _handle_revise_proposal(args, **kw):
         proposal["epoch_window"] = _new_window
         proposal["epoch_window_source"] = str(_basis.get("source") or "user")
         proposal["epoch_window_evidence"] = str(_basis.get("evidence") or revision_reason)
+    if "trial_labels" in args:
+        proposal["trial_labels"] = _new_labels
 
     proposal_path.write_text(
         json.dumps(proposal, ensure_ascii=False, indent=2),
@@ -3022,18 +3174,21 @@ def _handle_revise_proposal(args, **kw):
         marker_data = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         marker_data = {}
-    marker_data["revised_at"] = _dt.utcnow().isoformat(timespec="seconds")
+    marker_data["revised_at"] = _dt.utcnow().isoformat(timespec="microseconds")  # vs pipeline_record.exported_at
     marker_data["revision_reason"] = revision_reason
     if _new_window is not None:
         marker_data["epoch_window"] = _new_window
         marker_data["epoch_window_source"] = proposal["epoch_window_source"]
         marker_data["epoch_window_evidence"] = proposal["epoch_window_evidence"]
+    if "trial_labels" in args:
+        marker_data["trial_labels"] = _new_labels
+    _ds_preview = _recompute_search_settings(work_dir, marker_data, normalized, proposal)
     marker.write_text(
         json.dumps(marker_data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    code_dir = work_dir / "code"
+    code_dir = _layout_code_dir(work_dir)
     deleted_files: list = []
     if code_dir.is_dir():
         archive_dir = work_dir / "middle_process" / "code"
@@ -3062,6 +3217,8 @@ def _handle_revise_proposal(args, **kw):
         "new_steps": normalized,
         "old_epoch_window": old_window,
         "new_epoch_window": _new_window if _new_window is not None else old_window,
+        "old_trial_labels": old_labels,
+        "new_trial_labels": proposal.get("trial_labels"),
         "archived_code": deleted_files,
     }
     history_path = work_dir / "middle_process" / "revision_history.jsonl"
@@ -3081,11 +3238,63 @@ def _handle_revise_proposal(args, **kw):
     }
     if warnings:
         payload["step_warnings"] = warnings
+    if _cleanup_applied:
+        _asked = set(_requested)
+        payload["output_cleanup_applied"] = True
+        payload["system_inserted"] = [
+            {"step": s, "reason": _inserted_step_reason(s, analysis_goal=proposal.get("analysis_goal"))}
+            for s in normalized if s not in _asked]
     _oc = _ocular_block({}, work_dir, normalized, analysis_goal=proposal.get("analysis_goal"),
                         modality=proposal.get("modality"), paradigm=proposal.get("paradigm"))
     if _oc:
         payload["ocular_artifact"] = _oc
+    _dq = _dataset_quality_block(work_dir, normalized)
+    if _dq:
+        payload["dataset_quality"] = _dq
+    _attach_algorithm(payload, _alg)
+    if _ds_preview is not None:
+        payload["decoder_search_defaults"] = _ds_preview
+        payload["decoder_search"] = marker_data.get("decoder_search")
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _recompute_search_settings(work_dir: Path, marker_data: dict, steps: list, proposal: dict) -> Optional[dict]:
+    """Refresh the frozen search settings for revised steps / window, before the search starts.
+
+    Fields the user set themselves are kept (a dimension the new plan no
+    longer has is dropped from that override). Updates ``marker_data`` in
+    place; returns the new preview, or None when nothing was recomputed.
+    """
+    old = marker_data.get("decoder_search")
+    if not isinstance(old, dict) or _search_defaults is None or _decoder_profile is None:
+        return None
+    if (work_dir / "middle_process" / "search" / "config.json").is_file():
+        return None
+    prev = _search_defaults.preview(
+        work_dir=work_dir, steps=steps, epoch_window=marker_data.get("epoch_window"),
+        profile=_decoder_profile.load_profile(work_dir), report=_inspection_report_dict({}, work_dir),
+        modality=proposal.get("modality") or "", goal=proposal.get("analysis_goal") or "generic",
+        final_channels=_scan_final_channels(work_dir),
+        trial_labels=normalize_trial_labels(marker_data.get("trial_labels")))
+    keep = {k: old[k] for k in old.get("user_set") or [] if k in old}
+    if "enabled" in old and not old.get("enabled"):
+        keep["enabled"] = False
+    try:
+        marker_data["decoder_search"] = _search_defaults.merge_settings(prev, keep)
+    except ValueError:
+        keep.pop("dimensions", None)
+        marker_data["decoder_search"] = _search_defaults.merge_settings(prev, keep)
+    return prev
+
+
+def _directory_next_action(directory: str, n_files: int) -> dict:
+    if n_files < 2:
+        return {"next_tool": "deep_inspect",
+                "hint": "Call deep_inspect on the file, then plan_pipeline."}
+    return {"next_tool": "scan_dataset_quality", "data_dir": directory,
+            "hint": (f"Directory contains {n_files} signal files. Run scan_dataset_quality "
+                     "once (all files, LLM-free) — it judges channels and subjects across the "
+                     "dataset and returns the representative file for deep_inspect.")}
 
 
 def _handle_inspect_directory(directory: str, args: dict, kw: dict) -> str:
@@ -3156,15 +3365,10 @@ def _handle_inspect_directory(directory: str, args: dict, kw: dict) -> str:
             "inspections": inspections,
             "sidecar_files": sidecar_result.get("sidecar_files", []),
             "data_type": sidecar_result.get("data_type", "signal-only"),
-            "next_action": {
-                "next_tool": "deep_inspect",
-                "hint": (
-                    f"Directory contains {n_files} signal file(s). "
-                    "Call deep_inspect on each file to get full profiling."
-                ),
-            },
+            "next_action": _directory_next_action(directory, n_files),
         }
-        _attach_dataset_context(payload, directory, then="deep_inspect")
+        _attach_dataset_context(payload, directory,
+                                then="scan_dataset_quality" if n_files >= 2 else "deep_inspect")
         return cap_return(payload)
 
     # Large directory: sampling mode — inspect one representative
@@ -3249,15 +3453,10 @@ def _handle_inspect_directory(directory: str, args: dict, kw: dict) -> str:
             f"({dataset_fingerprint['format']}, {n_channels}ch, {freq}Hz). "
             f"Confirm this fingerprint applies to all files before proceeding with batch processing."
         ),
-        "next_action": {
-            "next_tool": "deep_inspect",
-            "hint": (
-                f"Sampled 1 of {n_files} files — dataset appears homogeneous. "
-                "Call deep_inspect on a representative file, then plan_pipeline."
-            ),
-        },
+        "next_action": _directory_next_action(directory, n_files),
     }
-    _attach_dataset_context(payload, directory, then="deep_inspect")
+    _attach_dataset_context(payload, directory,
+                            then="scan_dataset_quality" if n_files >= 2 else "deep_inspect")
     return cap_return(payload)
 
 
@@ -3491,6 +3690,108 @@ def _check_envelope_against_layout(envelope):
     return envelope
 
 
+SCAN_DATASET_QUALITY_SCHEMA = {
+    "name": "scan_dataset_quality",
+    "description": (
+        "Dataset-level quality scan for 2+ input files (subjects / sessions). "
+        "Reads a few excerpts of every file (no LLM, no full inspection), judges "
+        "each channel against its own file AND the same channel across the "
+        "dataset, excludes low-quality files, records per-file bad channels in "
+        "the routing table and decides the final shared channel set. Run it "
+        "once after reading the dataset docs and before deep_inspect; then "
+        "deep_inspect only the returned representative file and plan. To change "
+        "the result, re-run with force_include / force_exclude / "
+        "extra_bad_channels — the plan shows the dataset_quality block to the user."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "data_dir": {"type": "string",
+                         "description": "Dataset root; searched recursively for signal files."},
+            "data_paths": {"type": "array", "items": {"type": "string"},
+                           "description": "Explicit input files (instead of / in addition to data_dir)."},
+            "work_dir": {"type": "string",
+                         "description": "Absolute path to the {subject}_preprocess_work_dir/"},
+            "modality": {"type": "string", "description": "eeg / meg / ecog / seeg / spike …"},
+            "analysis_goal": {
+                "type": "string",
+                "enum": [
+                    "classification", "source_localization", "feature_extraction",
+                    "clinical_screening", "exploratory", "generic",
+                    "connectivity", "phase_amplitude_coupling", "online_inference",
+                ],
+            },
+            "min_duration_s": {"type": "number",
+                               "description": "Files shorter than this are excluded (default 60)."},
+            "z_thr": {"type": "number", "description": "Robust |z| for a bad channel (default 5)."},
+            "force_include": {"type": "array", "items": {"type": "string"},
+                              "description": "file_ids to keep even if judged low quality."},
+            "force_exclude": {"type": "array", "items": {"type": "string"},
+                              "description": "file_ids to exclude."},
+            "extra_bad_channels": {
+                "type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                "description": "file_id → channels to mark bad in addition to the scan."},
+        },
+        "required": ["work_dir", "modality", "analysis_goal"],
+    },
+}
+
+
+def _collect_dataset_files(args: dict) -> list:
+    """Input files for the dataset scan: explicit paths + recordings under data_dir."""
+    from easybci_lib.tools.neural_processing.io.dataset_scan import discover_recordings
+
+    found = [str(p) for p in args.get("data_paths") or []]
+    root = args.get("data_dir")
+    if root and Path(root).is_dir():
+        found.extend(discover_recordings(root))
+    return sorted(set(found))
+
+
+def _handle_scan_dataset_quality(args, **_kw):
+    from easybci_lib.tools.neural_processing.io.dataset_scan import scan_dataset
+
+    work_dir = args.get("work_dir")
+    if not work_dir:
+        return json.dumps({"success": False, "error": "work_dir is required"})
+    files = _collect_dataset_files(args)
+    if len(files) < 2:
+        return json.dumps({
+            "success": False, "error": f"found {len(files)} input file(s); the dataset scan "
+            "needs 2 or more — use deep_inspect for a single recording",
+            "files": files})
+    for f in files:
+        register_source_path(f)
+    thresholds = {k: float(args[k]) for k in ("min_duration_s", "z_thr") if args.get(k) is not None}
+    try:
+        out = scan_dataset(
+            files, work_dir, modality=str(args.get("modality") or "eeg"),
+            analysis_goal=str(args.get("analysis_goal") or "generic"), thresholds=thresholds,
+            force_include=args.get("force_include") or (),
+            force_exclude=args.get("force_exclude") or (),
+            extra_bad_channels=args.get("extra_bad_channels") or None)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})
+    j = out["judgment"]
+    result = {
+        "success": True,
+        "n_files": j["n_files"], "n_kept": j["n_kept"],
+        "dataset_quality": _dataset_quality_payload(j),
+        "failed": out["failed"],
+        "next_action": {
+            "next_tool": "deep_inspect", "data_path": out["representative"],
+            "then": "plan_pipeline",
+            "hint": ("deep_inspect ONLY this representative file (the other files are "
+                     "already routed with their bad channels), then plan_pipeline. The "
+                     "plan returns the dataset_quality block — show it to the user."),
+        },
+    }
+    if out["failed"]:
+        result["next_action"]["hint"] += (f" {len(out['failed'])} file(s) could not be read "
+                                          "(see failed) — tell the user, they are not routed.")
+    return cap_return(result)
+
+
 def _handle_repair_layout(args, **_kw):
     """Tool handler for repair_layout — always returns JSON string envelope.
 
@@ -3589,9 +3890,21 @@ def _do_handle_preprocess_neural(args, **kw):
 
     data_path = args["data_path"]
     register_source_path(data_path)
-    steps = args["steps"]
     modality = args.get("modality", "auto")
     output_path = args.get("output_path") or resolve_work_dir(data_path)
+    # After generate_code the confirmed steps (search-adopted ones included) are
+    # in plan/proposal.json; an agent that omits `steps` gets those.
+    steps = _recover_steps_from_proposal(output_path, args)
+    if not steps:
+        return json.dumps({
+            "success": False,
+            "error": "`steps` is missing and plan/proposal.json has no confirmed steps.",
+            "field": "steps",
+            "fix_hint": (
+                "Pass the confirmed steps, or confirm a proposal first "
+                "(plan_pipeline → mark_proposal_confirmed → generate_code)."
+            ),
+        })
     analysis_goal = (
         args.get("analysis_goal")
         or _resolve_analysis_goal_for_run(args, output_path)
@@ -3600,7 +3913,7 @@ def _do_handle_preprocess_neural(args, **kw):
 
     work_dir = Path(output_path) if output_path else Path.cwd()
     work_dir.mkdir(parents=True, exist_ok=True)
-    script_path = work_dir / "code" / "pipeline.py"
+    script_path = _layout_code_dir(work_dir) / "pipeline.py"
 
     # Guard: if pipeline already produced NWB output and the incoming steps
     # differ from the existing script, block — regenerating would archive
@@ -3619,7 +3932,8 @@ def _do_handle_preprocess_neural(args, **kw):
                 "Fix the specific failing downstream script directly."
             ),
             "fix_hint": (
-                "Edit code/build_ai_ready.py, code/qc.py, or code/vis.py via "
+                f"Edit {_layout_rel_code(work_dir, 'build_ai_ready.py')}, {_layout_rel_code(work_dir, 'qc.py')}, "
+                f"or {_layout_rel_code(work_dir, 'vis.py')} via "
                 "write_file, then call the appropriate stage tool (save_processed / "
                 "quality_check). If pipeline steps are genuinely wrong, use "
                 "revise_proposal to update them safely."
@@ -3960,7 +4274,7 @@ def _handle_resume_preprocessing(args, **kw):
     chunk_diagnostics: dict = {}
     try:
         for stage in ("pipeline", "qc", "vis", "build_ai_ready"):
-            script = wd / "code" / f"{stage}.py"
+            script = _layout_code_dir(wd) / f"{stage}.py"
             if not script.is_file():
                 stage_results[stage] = {"ok": False, "skipped_stage": True,
                                         "reason": f"{stage}.py missing"}
@@ -4098,12 +4412,12 @@ def _do_handle_quality_check(args, **kw):
     work_dir = Path(output_path) if output_path else Path.cwd()
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    script_path = work_dir / "code" / "qc.py"
+    script_path = _layout_code_dir(work_dir) / "qc.py"
     if not script_path.exists():
         return json.dumps({
             "success": False,
             "error": (
-                "code/qc.py is missing — call generate_code (Step 5) before "
+                f"{_layout_rel_code(work_dir, 'qc.py')} is missing — call generate_code (Step 5) before "
                 "quality_check, or pass enough data_info for the handler to "
                 "generate the bundle now."
             ),
@@ -4125,7 +4439,7 @@ def _do_handle_quality_check(args, **kw):
         # figures (REGISTRY[goal].produces_figures=False, e.g.
         # online_inference) — return the qc-only success payload.
         _qc_extra = _qc_quality_blocks(work_dir)
-        vis_script_path = work_dir / "code" / "vis.py"
+        vis_script_path = _layout_code_dir(work_dir) / "vis.py"
         if not vis_script_path.exists():
             return json.dumps({
                 "success": True,
@@ -4212,7 +4526,7 @@ def _do_handle_quality_check(args, **kw):
             "traceback": vis_result["traceback"],
             "archived_to": vis_result["archived_to"],
             "hint": (
-                "qc.py succeeded but vis.py failed — edit code/vis.py via write_file "
+                f"qc.py succeeded but vis.py failed — edit {_layout_rel_code(work_dir, 'vis.py')} via write_file "
                 "to fix the error, then re-invoke quality_check (qc.py will re-run "
                 f"idempotently). Attempts remaining: {MAX_AUTOFIX_ATTEMPTS - rec['attempts']}."
             ),
@@ -4233,7 +4547,7 @@ def _do_handle_quality_check(args, **kw):
         "traceback": result["traceback"],
         "archived_to": result["archived_to"],
         "hint": (
-            "Edit code/qc.py via write_file to fix the error, then re-invoke quality_check. "
+            f"Edit {_layout_rel_code(work_dir, 'qc.py')} via write_file to fix the error, then re-invoke quality_check. "
             f"Attempts remaining: {MAX_AUTOFIX_ATTEMPTS - rec['attempts']}."
         ),
     })
@@ -4352,7 +4666,7 @@ def _handle_save_processed(args, **kw):
     )
     modality = args.get("modality", "eeg")
 
-    script_path = work_dir / "code" / "build_ai_ready.py"
+    script_path = _layout_code_dir(work_dir) / "build_ai_ready.py"
     if not script_path.exists():
         data_info = args.get("data_info") or {}
         events = data_info.get("events") or []
@@ -4414,7 +4728,8 @@ def _handle_save_processed(args, **kw):
         return json.dumps({
             "success": False,
             "skipped": True,
-            "reason": "build_ai_ready.py not found in code/ — was ai_ready included in deliverables?",
+            "reason": (f"build_ai_ready.py not found in {_layout_rel_code(work_dir)}/ — was ai_ready included "
+                       "in deliverables?"),
         })
 
     result = run_script(
@@ -4449,7 +4764,7 @@ def _handle_save_processed(args, **kw):
         "traceback": result["traceback"],
         "archived_to": result["archived_to"],
         "hint": (
-            "Edit code/build_ai_ready.py via write_file to fix the error, then "
+            f"Edit {_layout_rel_code(work_dir, 'build_ai_ready.py')} via write_file to fix the error, then "
             "re-invoke save_processed with the same args. "
             f"Attempts remaining: {MAX_AUTOFIX_ATTEMPTS - rec['attempts']}."
         ),
@@ -4471,6 +4786,10 @@ def _handle_suggest_pipeline(args, **kw):
     inspection_report = args.get("inspection_report") or {}
 
     # --- Proven pipeline matching ---
+    # An algorithm run (define_decoder) only reuses pipelines proven for the same decoder.
+    _wd_proven = _resolve_work_dir_from_args(args)
+    _alg_name = ((_decoder_profile.load_profile(_wd_proven) or {}).get("name")
+                 if _wd_proven is not None and _decoder_profile is not None else None)
     proven_matches = []
     try:
         from easybci_lib.tools.neural_processing.proven_match import match_proven_pipelines
@@ -4494,6 +4813,7 @@ def _handle_suggest_pipeline(args, **kw):
             top_n=3,
             cohort_tag=_cohort,
             analysis_goal=(args.get("analysis_goal") or "generic"),
+            algorithm=_alg_name,
         )
     except Exception as exc:
         logger.debug("Proven pipeline matching failed: %s", exc)
@@ -4783,6 +5103,23 @@ def _handle_suggest_pipeline(args, **kw):
                 "reason": _reason,
             }
 
+    if _alg_name and result.get("proven_recommendation"):
+        # Algorithm runs always plan through new_pipeline: the proven steps are
+        # the starting proposal, checked against the input contract like any other.
+        _rec = result["proven_recommendation"]
+        _rec["reuse_contract"] = "propose_via_new_pipeline"
+        _rec["reuse_note"] = (
+            f"Proven for the same decoder ({_alg_name}). Propose these steps with plan_pipeline "
+            "(its epoch_window + epoch_window_basis={source:'proven_skill'}); the input contract and "
+            "the decoder-guided search apply as usual.")
+        result["next_action"] = {
+            "next_tool": "plan_pipeline",
+            "must_present": True,
+            "workflow": "new_pipeline",
+            "hint": ("Algorithm run: follow skill_view('pipeline/workflows/new_pipeline') and propose the "
+                     "proven steps with plan_pipeline — do NOT use batch_process_adaptive."),
+        }
+
     if web_evidence and web_evidence.get("confidence", 0) > 0.3:
         result["web_evidence"] = _compact_web_evidence_for_context(web_evidence)
         result["note"] = f"Web research confidence: {web_evidence['confidence']:.0%}."
@@ -4840,7 +5177,14 @@ def _handle_suggest_pipeline(args, **kw):
                         paradigm=paradigm)
     if _oc:
         result["ocular_artifact"] = _oc
+    _dq = _dataset_quality_block(_resolve_work_dir_from_args(args))
+    if _dq:
+        result["dataset_quality"] = _dq
 
+    _attach_algorithm(result, _algorithm_plan(
+        args, _resolve_work_dir_from_args(args), result.get("recommended_steps") or [],
+        analysis_goal=args.get("analysis_goal"), modality=modality,
+        epoch_window=args.get("epoch_window"), tool="propose_pipeline"))
     _attach_memory_footprint(result, args)
     return cap_return(result)
 
@@ -5058,7 +5402,16 @@ def _project_step_dict_to_str(s: dict) -> str:
     return _step_to_string(s)
 
 
-def _enforce_proposal_step_dicts(raw_steps: list, *, analysis_goal: str) -> list:
+def _scan_final_channels(work_dir) -> Optional[list]:
+    """Final dataset channel set from the current scan (propose time)."""
+    block = _dataset_quality_block(work_dir)
+    if block and (block.get("n_kept") or 0) >= 2:
+        return block.get("final_channels")
+    return None
+
+
+def _enforce_proposal_step_dicts(raw_steps: list, *, analysis_goal: str,
+                                 final_channels: Optional[list] = None) -> list:
     """Apply the goal-driven channel-cleanup injection ONCE, at proposal
     construction, to a structured (dict) step list.
 
@@ -5082,7 +5435,8 @@ def _enforce_proposal_step_dicts(raw_steps: list, *, analysis_goal: str) -> list
         return list(raw_steps)
     projected = [_project_step_dict_to_str(s) for s in raw_steps if isinstance(s, dict)]
     try:
-        enforced = _enforce_clean_output(projected, analysis_goal=analysis_goal)
+        enforced = _enforce_clean_output(projected, analysis_goal=analysis_goal,
+                                         final_channels=final_channels)
     except Exception:
         return list(raw_steps)
     by_str: dict = {}
@@ -5128,40 +5482,30 @@ def _proposal_data_info_from_args(args: dict) -> tuple:
         return {}, str(args.get("data_path") or "")
 
 
-def _align_rationale(raw_steps: list, final_steps: list, rationale: list) -> tuple:
+def _align_rationale(raw_steps: list, final_steps: list, rationale: list, *,
+                     analysis_goal: Optional[str] = None) -> tuple:
     """Re-key ``rationale`` (aligned with ``raw_steps``) onto ``final_steps``.
 
-    Steps injected by plan construction (``_enforce_clean_output``) get an
-    explicit system note instead of silently inheriting the next step's
-    rationale. Returns ``(aligned_rationale, warning_or_None)``.
+    Steps injected by plan construction (``_enforce_clean_output``) get the
+    reason they were added. Only a rationale count that does not match the
+    caller's own steps is a warning. Returns ``(aligned_rationale, warning_or_None)``.
     """
     rationale = list(rationale or [])
     keys = [_step_to_string(s) for s in raw_steps]
     warning = None
     if rationale and len(rationale) != len(raw_steps):
-        warning = (
-            f"rationale has {len(rationale)} entries for {len(raw_steps)} steps — "
-            "rationale[i] must describe steps[i]; unmatched steps are marked."
-        )
+        warning = (f"rationale has {len(rationale)} entries for the {len(raw_steps)} steps you wrote — "
+                   "rationale[i] must describe steps[i]; steps the system inserts need none.")
     pool: dict = {}
     for i, k in enumerate(keys):
         pool.setdefault(k, []).append(rationale[i] if i < len(rationale) else "")
-    out, injected = [], []
+    out = []
     for s in final_steps:
         k = _step_to_string(s)
         if pool.get(k):
             out.append(pool[k].pop(0))
         else:
-            injected.append(k)
-            out.append(
-                "[system-inserted] Added by the goal-driven output cleanup "
-                "(analysis_goal) — no user/LLM rationale."
-            )
-    if injected and warning is None and rationale:
-        warning = (
-            "steps inserted by the system received a placeholder rationale: "
-            + ", ".join(injected)
-        )
+            out.append("[system-inserted] " + _inserted_step_reason(k, analysis_goal=analysis_goal))
     return out, warning
 
 
@@ -5184,8 +5528,12 @@ def _epoch_window_plan(args: dict, work_dir) -> dict:
             _rp = str(Path(work_dir) / "middle_process" / "inspection_report.json")
         if _rp and Path(_rp).is_file():
             report = json.loads(Path(_rp).read_text(encoding="utf-8"))
+        fixed = None
+        if work_dir and _decoder_profile is not None:
+            fixed = _decoder_profile.fixed_window_s(_decoder_profile.load_profile(work_dir))
         decision = _decide_epoch_window(args.get("epoch_window"), du, args.get("epoch_window_basis"),
-                                        has_trial_events=_trial_events_present(report))
+                                        has_trial_events=_trial_events_present(report),
+                                        fixed_length_s=fixed)
         docs: list = []
         if work_dir:
             _sv = Path(work_dir) / "middle_process" / "dataset_survey.json"
@@ -5217,6 +5565,154 @@ def _attach_window_plan(result: dict, plan: dict) -> None:
         result["unread_dataset_docs"] = plan["unread"]
     if plan.get("hint"):
         result["dataset_understanding_hint"] = plan["hint"]
+
+
+_DQ_MAX_FILES = 40
+
+
+def _dataset_quality_payload(judgment: dict) -> dict:
+    """Plan-facing view of a dataset_qc judgment (no thresholds noise)."""
+    files = judgment.get("files") or []
+    flagged = (any(f.get("excluded") or f.get("bad_channels") for f in files)
+               or bool(judgment.get("dataset_bad_channels")))
+    out = {k: judgment.get(k) for k in ("n_files", "n_kept", "excluded_subjects",
+                                        "dataset_bad_channels", "handling", "positions",
+                                        "final_channels")}
+    # Only files with a finding, capped: the full table is middle_process/dataset_qc.json.
+    shown = [f for f in files if f.get("excluded") or f.get("bad_channels")][:_DQ_MAX_FILES]
+    out["files"] = [{k: f.get(k) for k in ("file_id", "subject_id", "session_id", "excluded",
+                                           "exclude_reasons", "bad_channel_reasons")}
+                    for f in shown]
+    out["files_clean"] = sum(1 for f in files if not (f.get("excluded") or f.get("bad_channels")))
+    out["files_omitted"] = len(files) - len(shown) - out["files_clean"]
+    out["must_present"] = bool(len(files) >= 2 and flagged)
+    hint = {"interpolate": "Plan interpolate_bads (set_montage:standard_1005 first when "
+                           "positions are standard_names) so every kept file keeps the final set.",
+            "drop": "No electrode positions: the final set already excludes every bad channel; "
+                    "drop_bads removes them per file.",
+            "per_subject_drop": "Invasive data: each file drops its own bad channels; "
+                                "channel sets differ across files."}.get(out.get("handling"), "")
+    out["hint"] = ("Show the excluded files, per-file bad channels and the final channel set "
+                   "to the user with the proposal. " + hint + " To change it, re-run "
+                   "scan_dataset_quality with force_include / force_exclude / extra_bad_channels.")
+    return out
+
+
+def _dataset_quality_block(work_dir, steps=None) -> Optional[dict]:
+    """dataset_quality block from middle_process/dataset_qc.json (None without a scan).
+
+    With ``steps``, warns when files keep bad channels the final set needs but
+    no ``interpolate_bads`` step is planned — equalize_channels would fail."""
+    if not work_dir:
+        return None
+    try:
+        from easybci_lib.tools.neural_processing.io.dataset_scan import load_dataset_qc
+        qc = load_dataset_qc(work_dir)
+        if not qc:
+            return None
+        block = _dataset_quality_payload(qc["judgment"])
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dataset quality block skipped: %s", exc)
+        return None
+    if steps is not None and block.get("handling") == "interpolate":
+        ops = {(s.get("operator") if isinstance(s, dict) else str(s).split(":", 1)[0]).strip()
+               for s in steps}
+        final = set(block.get("final_channels") or [])
+        needs = sorted({f["file_id"] for f in block["files"] if not f.get("excluded")
+                        and final & set(f.get("bad_channel_reasons") or {})})
+        if needs and "interpolate_bads" not in ops:
+            block["step_warning"] = (
+                "files {} have bad channels inside the final set but no interpolate_bads "
+                "step is planned — equalize_channels will fail on them. Add interpolate_bads "
+                "(after set_montage:standard_1005 when positions are standard_names) before "
+                "any re-reference / ICA.".format(needs))
+            block["must_present"] = True
+    return block
+
+
+def _inspection_report_dict(args: dict, work_dir) -> dict:
+    """The inspection report a plan call references (``{}`` when absent)."""
+    rp = args.get("inspection_report_path")
+    if not rp and work_dir:
+        rp = str(Path(work_dir) / "middle_process" / "inspection_report.json")
+    try:
+        if rp and Path(rp).is_file():
+            return json.loads(Path(rp).read_text(encoding="utf-8")) or {}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _declared_data_unit(args: dict, work_dir) -> Optional[str]:
+    """Signal unit the dataset documentation states (``dataset_understanding.data_unit``),
+    from the plan call or, after confirm, ``plan/dataset_understanding.json``."""
+    du = args.get("dataset_understanding")
+    if isinstance(du, dict):
+        return _normalize_unit(du["data_unit"]) if du.get("data_unit") else None
+    return _decoder_contract.declared_data_unit(work_dir) if work_dir else None
+
+
+def _algorithm_plan(args: dict, work_dir, steps, *, analysis_goal, modality, epoch_window,
+                    tool: str) -> dict:
+    """Algorithm-profile block, ``## Algorithm`` section and proposal fields for a plan.
+
+    Empty when no ``define_decoder`` profile exists. ``rejection`` is the
+    envelope to return when the steps violate the input contract.
+    """
+    empty = {"block": None, "section_md": "", "fields": {}, "plan_files": {}, "rejection": None,
+             "search_defaults": None}
+    if work_dir is None or _decoder_profile is None:
+        return empty
+    profile = _decoder_profile.load_profile(work_dir)
+    if not profile:
+        return empty
+    block = _decoder_contract.check_contract(
+        list(steps or []), profile, epoch_window=epoch_window, analysis_goal=analysis_goal,
+        **_decoder_contract.contract_inputs(_inspection_report_dict(args, work_dir), modality=modality,
+                                            declared_unit=_declared_data_unit(args, work_dir)))
+    scenario = profile.get("validation_scenario") or {}
+    search_defaults = None
+    if _search_defaults is not None:
+        try:
+            search_defaults = _search_defaults.preview(
+                work_dir=work_dir, steps=[_step_to_string(s) for s in steps or []], epoch_window=epoch_window,
+                profile=profile, report=_inspection_report_dict(args, work_dir), modality=modality,
+                goal=analysis_goal or "generic", final_channels=_scan_final_channels(work_dir),
+                trial_labels=normalize_trial_labels(args.get("trial_labels")))
+        except Exception as exc:  # noqa: BLE001 — a failing preview must not block the plan
+            logger.debug("decoder search preview skipped: %s", exc)
+    return {
+        "block": block,
+        "section_md": (_render_algorithm_section(profile, block, scenario)
+                       + (_search_defaults.render_section(search_defaults) if search_defaults else "")),
+        "search_defaults": search_defaults,
+        "fields": {
+            "algorithm": {"name": profile.get("name"), "kind": profile.get("kind"),
+                          "source": profile.get("source"),
+                          "profile_sha256": _decoder_profile.profile_sha256(profile)},
+            "algorithm_contract": block,
+            "validation_scenario": scenario,
+            "deliverables_reason": _ALGORITHM_CONTRACT_REASON,
+        },
+        "plan_files": {_decoder_profile.PLAN_NAME: json.dumps(profile, ensure_ascii=False, indent=2)},
+        "rejection": (_decoder_contract.contract_envelope(block, tool=tool)
+                      if block["violations"] else None),
+    }
+
+
+def _attach_algorithm(result: dict, plan: dict) -> None:
+    if plan["block"]:
+        result["algorithm_contract"] = plan["block"]
+        result["validation_scenario"] = plan["fields"]["validation_scenario"]
+    if plan.get("search_defaults"):
+        result["decoder_search_defaults"] = plan["search_defaults"]
+
+
+def _dataset_quality_md(block: Optional[dict]) -> str:
+    if not block:
+        return ""
+    from easybci_lib.tools.neural_processing.quality.dataset_qc import render_reasoning_section
+    return render_reasoning_section(block)
 
 
 def _ocular_block(args: dict, work_dir, steps, *, analysis_goal, modality,
@@ -5257,6 +5753,7 @@ def _handle_propose_pipeline_evidence(args, **kw):
 
     from pathlib import Path as _Path
     from easybci_lib.tools.neural_processing.research.parameter_evidence import ParameterEvidence
+    from easybci_lib.tools.neural_processing.research.parameter_evidence import coerce_confidence as _coerce_confidence
     from easybci_lib.tools.neural_processing.research import parameter_registry as pr
 
     output_path = args.get("output_path") or ""
@@ -5285,6 +5782,11 @@ def _handle_propose_pipeline_evidence(args, **kw):
                 "error": f"step {i}: expected mapping, got {type(step).__name__}",
             })
         params = step.get("params") or {}
+        _op_in = str(step.get("operator") or "").strip()
+        if _op_in.lower() in _OPERATOR_RENAMES:
+            # canonical name in proposal.json / presented steps, so the search and codegen see one operator
+            step["operator"] = _OPERATOR_RENAMES[_op_in.lower()]
+            warnings.append(f"step {i}: operator '{_op_in}' written as its canonical name '{step['operator']}'")
         ev_block = step.get("param_evidence")
         if ev_block is None:
             ev_block = {}
@@ -5303,6 +5805,26 @@ def _handle_propose_pipeline_evidence(args, **kw):
                         f"step {i}.{pname}: param_evidence entry missing required 'source'"
                     ),
                 })
+
+        # Values given only as evidence would otherwise be dropped below and the
+        # step would run with no parameters at all.
+        if not params and ev_block:
+            _from_ev = {k: v.get("value") for k, v in sorted(ev_block.items())}
+            return json.dumps({
+                "success": False,
+                "error": (
+                    f"step {i} ({step.get('operator', '')}): params is empty but "
+                    f"param_evidence names {sorted(ev_block)} — put the parameter "
+                    "values in params; param_evidence only justifies them"
+                ),
+                "fix_hint": (
+                    "If the operator takes no parameters (e.g. drop_bads acting on "
+                    "channels marked earlier), delete param_evidence and put the "
+                    "reason in `method`. Otherwise set params to "
+                    f"{json.dumps(_from_ev, ensure_ascii=False)} and keep "
+                    "param_evidence as its justification."
+                ),
+            })
 
         for pname in list(ev_block.keys()):
             if pname not in params:
@@ -5338,6 +5860,8 @@ def _handle_propose_pipeline_evidence(args, **kw):
         for pname, raw in ev_block.items():
             raw["registry_version"] = registry_version
             raw.setdefault("cache_key", "")
+            if "confidence" in raw:
+                raw["confidence"] = _coerce_confidence(raw["confidence"])
 
     work_dir_path = _Path(output_path)
     middle_dir = work_dir_path / "middle_process"
@@ -5381,14 +5905,21 @@ def _handle_propose_pipeline_evidence(args, **kw):
             for s in raw_steps
         ],
         analysis_goal=analysis_goal,
+        final_channels=_scan_final_channels(output_path),
     )
-    rationale, _rationale_warning = _align_rationale(raw_steps, _enforced_step_dicts, rationale)
+    rationale, _rationale_warning = _align_rationale(raw_steps, _enforced_step_dicts, rationale,
+                                                     analysis_goal=analysis_goal)
     _ev_data_info, _ev_input_path = _proposal_data_info_from_args(args)
     _wplan = _epoch_window_plan(args, output_path)
     _wdec = _wplan["decision"] or {}
     _epoch_window = _wdec.get("epoch_window", args.get("epoch_window"))
     _ocular = _ocular_block(args, output_path, _enforced_step_dicts,
                             analysis_goal=analysis_goal, modality=modality, paradigm=paradigm)
+    _dq = _dataset_quality_block(output_path, _enforced_step_dicts)
+    _alg = _algorithm_plan(args, output_path, _enforced_step_dicts, analysis_goal=analysis_goal,
+                           modality=modality, epoch_window=_epoch_window, tool="propose_pipeline")
+    if _alg["rejection"]:
+        return json.dumps(_alg["rejection"], ensure_ascii=False)
     proposal = {
         "modality": modality,
         "paradigm": paradigm,
@@ -5399,8 +5930,11 @@ def _handle_propose_pipeline_evidence(args, **kw):
         "segment_duration": args.get("segment_duration"),
         "stride": args.get("stride"),
         "epoch_window": _epoch_window,
+        "trial_labels": normalize_trial_labels(args.get("trial_labels")),
         "epoch_window_source": _wdec.get("source"),
         "epoch_window_evidence": _wdec.get("evidence"),
+        "dataset_quality": _dq,
+        **_alg["fields"],
         "steps": _enforced_step_dicts,
         "rationale": rationale,
         "web_evidence": _evidence_payload,
@@ -5447,7 +5981,8 @@ def _handle_propose_pipeline_evidence(args, **kw):
             rationales=rationale,
             evidence_per_step=evidence_per_step,
         )
-        _pre_steps_md = _wplan["sections_md"] + (_render_ocular_section(_ocular) if _ocular else "")
+        _pre_steps_md = (_alg["section_md"] + _dataset_quality_md(_dq) + _wplan["sections_md"]
+                         + (_render_ocular_section(_ocular) if _ocular else ""))
         if _pre_steps_md:
             _h1, _sep, _rest = md.partition("\n")
             md = _h1 + "\n\n" + _pre_steps_md + _rest.lstrip("\n")
@@ -5500,7 +6035,9 @@ def _handle_propose_pipeline_evidence(args, **kw):
         reasoning_md_text = md
     except Exception as exc:
         logger.error("reasoning_writer failed: %s", exc)
-        reasoning_md_text = "# Reasoning (degraded; renderer failed)\n"
+        # the reason goes into the stub itself: presentation_block is never shed by cap_return
+        reasoning_md_text = (f"# Reasoning (degraded; renderer failed: {type(exc).__name__}: {str(exc)[:200]})\n\n"
+                             "Present the steps from presented_steps_expected with their params.\n")
 
     # Stage everything in middle_process/proposal.staged.json — this envelope
     # is the single source of truth between propose and confirm. Each new
@@ -5519,8 +6056,12 @@ def _handle_propose_pipeline_evidence(args, **kw):
         "segment_duration": args.get("segment_duration"),
         "stride": args.get("stride"),
         "epoch_window": _epoch_window,
+        "trial_labels": normalize_trial_labels(args.get("trial_labels")),
         "epoch_window_source": _wdec.get("source"),
         "epoch_window_evidence": _wdec.get("evidence"),
+        "dataset_quality": _dq,
+        **_alg["fields"],
+        "decoder_search_defaults": _alg["search_defaults"],
         "web_evidence": _evidence_payload,
         "root_files": {},
         "plan_files": {
@@ -5528,6 +6069,7 @@ def _handle_propose_pipeline_evidence(args, **kw):
             "goal.json": goal_json_text,
             "web_evidence.json": web_evidence_json_text,
             "reasoning.md": reasoning_md_text,
+            **_alg["plan_files"],
             **({"dataset_understanding.json": json.dumps(_wplan["understanding"], ensure_ascii=False, indent=2)}
                if _wplan["understanding"] else {}),
         },
@@ -5592,6 +6134,9 @@ def _handle_propose_pipeline_evidence(args, **kw):
     _attach_window_plan(_evidence_propose_result, _wplan)
     if _ocular:
         _evidence_propose_result["ocular_artifact"] = _ocular
+    if _dq:
+        _evidence_propose_result["dataset_quality"] = _dq
+    _attach_algorithm(_evidence_propose_result, _alg)
     _attach_memory_footprint(_evidence_propose_result, args)
     return cap_return(_evidence_propose_result)
 
@@ -5609,6 +6154,16 @@ def _handle_propose_pipeline(args, **kw):
         return json.dumps(err)
 
     raw_steps = args.get("steps") or []
+    # An ``epoch`` step next to an epoch window / segment duration only repeats it (epoching is
+    # built in, not a step): drop it instead of a round trip through the runnability gate.
+    _epoch_notes = []
+    if args.get("epoch_window") or args.get("segment_duration"):
+        _kept = [s for s in raw_steps
+                 if _step_to_string(s).split(":", 1)[0].strip().lower() not in ("epoch", "epochs", "epoching")]
+        if len(_kept) != len(raw_steps):
+            _epoch_notes.append("removed the `epoch` step: epoching is built in and follows "
+                                "epoch_window / segment_duration")
+            raw_steps = args["steps"] = _kept
     # Plan-time runnability gate: never stage a proposal the user would be
     # asked to confirm when the generated pipeline.py cannot execute a step.
     _bad = _check_runnable(raw_steps)
@@ -5617,7 +6172,15 @@ def _handle_propose_pipeline(args, **kw):
             _non_runnable_envelope(_bad, tool="propose_pipeline"), ensure_ascii=False,
         )
     if raw_steps and isinstance(raw_steps[0], dict):
-        return _handle_propose_pipeline_evidence(args, **kw)
+        out = _handle_propose_pipeline_evidence(args, **kw)
+        if _epoch_notes:
+            try:
+                res = json.loads(out)
+                res.setdefault("warnings", []).extend(_epoch_notes)
+                out = json.dumps(res, ensure_ascii=False)
+            except (TypeError, ValueError):
+                pass
+        return out
 
     import yaml as _yaml
 
@@ -5662,13 +6225,15 @@ def _handle_propose_pipeline(args, **kw):
             cleanup_was_appended,
         )
         _orig_steps = list(steps)
-        steps = _enforce_clean_output(steps, analysis_goal=analysis_goal)
+        steps = _enforce_clean_output(
+            steps, analysis_goal=analysis_goal,
+            final_channels=_scan_final_channels(_resolve_work_dir_from_args(args)))
         _output_cleanup_applied = cleanup_was_appended(_orig_steps, steps)
     except Exception as exc:
         logger.debug("_enforce_clean_output skipped (%s); using raw steps", exc)
         _output_cleanup_applied = False
     rationale, _rationale_warning = _align_rationale(
-        raw_steps, steps, args.get("rationale", []) or [],
+        raw_steps, steps, args.get("rationale", []) or [], analysis_goal=analysis_goal,
     )
     methods = args.get("methods", []) or []
     output_path = args.get("output_path", "")
@@ -5814,8 +6379,14 @@ def _handle_propose_pipeline(args, **kw):
     _epoch_window = _wdec.get("epoch_window", args.get("epoch_window"))
     _ocular = _ocular_block(args, work_dir, steps, analysis_goal=analysis_goal, modality=modality,
                             paradigm=paradigm)
+    _dq = _dataset_quality_block(work_dir, steps)
+    _alg = _algorithm_plan(args, work_dir, steps, analysis_goal=analysis_goal, modality=modality,
+                           epoch_window=_epoch_window, tool="propose_pipeline")
+    if _alg["rejection"]:
+        return json.dumps(_alg["rejection"], ensure_ascii=False)
     # Sections shown before the steps at confirm time (_render_staged_pipeline).
-    _pre_steps_md = _wplan["sections_md"] + (_render_ocular_section(_ocular) if _ocular else "")
+    _pre_steps_md = (_alg["section_md"] + _dataset_quality_md(_dq) + _wplan["sections_md"]
+                     + (_render_ocular_section(_ocular) if _ocular else ""))
     _proposal_payload = {
         "modality": modality,
         "paradigm": paradigm,
@@ -5826,8 +6397,11 @@ def _handle_propose_pipeline(args, **kw):
         "segment_duration": segment_duration,
         "stride": stride,
         "epoch_window": _epoch_window,
+        "trial_labels": normalize_trial_labels(args.get("trial_labels")),
         "epoch_window_source": _wdec.get("source"),
         "epoch_window_evidence": _wdec.get("evidence"),
+        "dataset_quality": _dq,
+        **_alg["fields"],
         "steps": _proposal_steps,
         "rationale": rationale,
         "output_cleanup_applied": bool(_output_cleanup_applied),
@@ -5862,8 +6436,12 @@ def _handle_propose_pipeline(args, **kw):
         "segment_duration": segment_duration,
         "stride": stride,
         "epoch_window": _epoch_window,
+        "trial_labels": normalize_trial_labels(args.get("trial_labels")),
         "epoch_window_source": _wdec.get("source"),
         "epoch_window_evidence": _wdec.get("evidence"),
+        "dataset_quality": _dq,
+        **_alg["fields"],
+        "decoder_search_defaults": _alg["search_defaults"],
         "web_evidence": _evidence_payload,
         "root_files": {
             "pipeline.yaml": yaml_str,
@@ -5872,6 +6450,7 @@ def _handle_propose_pipeline(args, **kw):
             "proposal.json": proposal_json_text,
             "goal.json": goal_json_text,
             "web_evidence.json": web_evidence_json_text,
+            **_alg["plan_files"],
             **({"dataset_understanding.md": _pre_steps_md} if _pre_steps_md else {}),
             **({"dataset_understanding.json": json.dumps(_wplan["understanding"], ensure_ascii=False, indent=2)}
                if _wplan["understanding"] else {}),
@@ -5955,6 +6534,9 @@ def _handle_propose_pipeline(args, **kw):
     _attach_window_plan(_propose_result, _wplan)
     if _ocular:
         _propose_result["ocular_artifact"] = _ocular
+    if _dq:
+        _propose_result["dataset_quality"] = _dq
+    _attach_algorithm(_propose_result, _alg)
     _attach_memory_footprint(_propose_result, args)
     return cap_return(_propose_result)
 
@@ -6009,9 +6591,6 @@ def _do_handle_plan_pipeline(args, **kw):
                         "recovery_exhausted": True,
                     })
 
-    # Archive any previously-finalized run on this work_dir (same session).
-    _maybe_archive_prior_run(args, kw, phase="plan_pipeline")
-
     # Symmetric Phase-1 gate: refuse re-planning once the user has confirmed
     # a proposal on this work_dir. Mirrors the marker check in
     # _do_handle_generate_code. Without this, an LLM recovering from an API
@@ -6021,6 +6600,32 @@ def _do_handle_plan_pipeline(args, **kw):
     _rej = _reject_if_already_confirmed(_wd_gate, "plan_pipeline")
     if _rej is not None:
         return json.dumps(_rej)
+
+    # Both gates passed — this really is a new request, so a finished previous
+    # run may be moved aside. The ORDER matters: archiving renames the
+    # directory, so running it before the gates made them read a path that no
+    # longer existed (the symptom was "run deep_inspect first" for a report
+    # that was on disk, with the confirmed run already renamed to _run1).
+    if (_archived := _maybe_archive_prior_run(args, kw, phase="plan_pipeline")) is not None:
+        # The report just moved with the archived run; it describes the OLD
+        # request and must not be handed to this one. The caller has to
+        # re-inspect — the same answer deep_inspect gives a clean directory.
+        args.pop("inspection_report_path", None)
+        return json.dumps({
+            "success": False,
+            "error_kind": "work_dir_archived",
+            "error": (
+                "The previous run on this work_dir was finalized, so it was "
+                f"moved to {_archived} and this planning call's inspection "
+                "report went with it."
+            ),
+            "archived_to": str(_archived),
+            "fix_hint": (
+                "Re-run deep_inspect(data_path=<file>, work_dir=<work_dir>) on "
+                "the new run, then call plan_pipeline again. The archived run "
+                f"keeps its own report under {_archived}/."
+            ),
+        })
 
     # Contract: every plan call must reference a fresh inspection_report.
     insp_err = _require_inspection_report(args)
@@ -6104,6 +6709,10 @@ def _do_handle_plan_pipeline(args, **kw):
             "error": str(exc),
             "field": "deliverables",
         })
+    # An algorithm profile (define_decoder) makes AI_ready a required deliverable.
+    _wd_alg = _resolve_work_dir_from_args(args)
+    if _wd_alg is not None and _decoder_profile is not None and _decoder_profile.load_profile(_wd_alg):
+        args["deliverables"] = _require_ai_ready_for_algorithm(args["deliverables"])
 
     mode = args.get("mode")
     if mode is None:
@@ -6730,8 +7339,9 @@ def _do_handle_generate_code(args, **kw):
                 "Fix the specific failing script directly."
             ),
             "fix_hint": (
-                "Edit the relevant script (code/build_ai_ready.py, code/qc.py, "
-                "code/vis.py) and re-run that stage. If pipeline steps need "
+                f"Edit the relevant script ({_layout_rel_code(work_dir_check, 'build_ai_ready.py')}, "
+                f"{_layout_rel_code(work_dir_check, 'qc.py')}, {_layout_rel_code(work_dir_check, 'vis.py')}) "
+                "and re-run that stage. If pipeline steps need "
                 "changing, use revise_proposal first — it clears stale output "
                 "so generate_code can proceed safely."
             ),
@@ -6740,6 +7350,22 @@ def _do_handle_generate_code(args, **kw):
     insp_err = _require_inspection_report(args)
     if insp_err is not None:
         return json.dumps(insp_err)
+
+    _decoder_prof = (_decoder_profile.load_profile(work_dir_check)
+                     if _decoder_profile is not None else None)
+    if _decoder_prof:
+        _changed = _decoder_profile.verify_frozen_files(_decoder_prof)
+        if _changed:
+            return json.dumps({
+                "success": False,
+                "guard": "algorithm_files_changed",
+                "error": ("generate_code: the decoder files frozen at define_decoder changed: "
+                          + ", ".join(c["role"] for c in _changed)),
+                "changed": _changed,
+                "fix_hint": ("The user's model / train / eval files must not change after the "
+                             "plan is confirmed. Ask the user whether the change is intended; if "
+                             "so, start a new run (define_decoder → plan) for the new files."),
+            }, ensure_ascii=False)
 
     from datetime import datetime as _dt
     from easybci_lib.tools.neural_processing.codegen.generator import (
@@ -6898,7 +7524,7 @@ def _do_handle_generate_code(args, **kw):
             "error": (
                 "generate_code requires work_dir (or legacy output_dir). "
                 "Pass <your_preprocess_work_dir> so the bundle is written to "
-                "<work_dir>/code/."
+                "<work_dir>/code/ (code/preprocessing/ when a decoder-guided search was confirmed)."
             ),
         })
 
@@ -7008,16 +7634,7 @@ def _do_handle_generate_code(args, **kw):
     # the file is empty/malformed (e.g. the internal regen path passes a stub
     # path when no real inspection report exists — codegen still proceeds, just
     # without inspection-driven hints).
-    inspection_report = None
-    try:
-        from easybci_lib.tools.neural_processing.io.inspection_report import (
-            load_inspection_report,
-        )
-        insp_path = args.get("inspection_report_path")
-        if insp_path and Path(insp_path).exists():
-            inspection_report = load_inspection_report(Path(insp_path)).to_dict()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("inspection_report load skipped: %s", exc)
+    inspection_report = load_report_for_codegen(args.get("inspection_report_path"))
 
     files = {
         "pipeline.py": generate_pipeline_script(
@@ -7026,6 +7643,8 @@ def _do_handle_generate_code(args, **kw):
             inspection_report=inspection_report,
             epoch_window=epoch_window,
             fallback_segment_duration=segment_duration,
+            declared_data_unit=_declared_data_unit({}, work_dir),
+            trial_labels=confirmed_trial_labels(work_dir),
         ),
         "qc.py": generate_qc_script_v2(
             steps=steps, data_info=data_info, modality=modality,
@@ -7044,9 +7663,12 @@ def _do_handle_generate_code(args, **kw):
             modality=modality, analysis_goal=analysis_goal,
             events_present=has_events, label_config=label_config,
             segment_duration=segment_duration, stride=stride,
+            target_unit=_decoder_profile.contract_value(_decoder_prof, "unit") if _decoder_prof else None,
+            algorithm=(_decoder_prof or {}).get("name"),
+            expected_shape=_decoder_profile.expected_shape(_decoder_prof) if _decoder_prof else None,
         )
 
-    code_dir = Path(work_dir) / "code"
+    code_dir = _layout_code_dir(work_dir)
     code_dir.mkdir(parents=True, exist_ok=True)
     # Archive into <work_dir>/middle_process/code/ (root middle_process, per
     # the layout contract — code/middle_process/ is forbidden).
@@ -7067,74 +7689,15 @@ def _do_handle_generate_code(args, **kw):
         target.write_text(body, encoding="utf-8")
         written.append(name)
 
-    # Provision io_loader plugins at codegen time: sync all globally-registered
-    # loaders (~/.easybci/io_loaders/*.py) into code/io_loaders/ so the
-    # generated pipeline can discover custom formats at runtime without relying
-    # on the global directory (which may differ on another machine).
-    try:
-        from easybci_lib.tools.neural_processing.io.loader_registry import (
-            io_loaders_dir as _io_loaders_dir,
-            LOADER_MARKER as _LOADER_MARKER,
-        )
-        _global_loaders = _io_loaders_dir()
-        if _global_loaders.is_dir():
-            _repo_loaders = code_dir / "io_loaders"
-            for _lf in _global_loaders.glob("*.py"):
-                _src = _lf.read_text(encoding="utf-8")
-                if _LOADER_MARKER not in _src:
-                    continue
-                _dest = _repo_loaders / _lf.name
-                if _dest.is_file() and _dest.read_text(encoding="utf-8") == _src:
-                    continue
-                _repo_loaders.mkdir(parents=True, exist_ok=True)
-                _dest.write_text(_src, encoding="utf-8")
-                _rel = f"io_loaders/{_lf.name}"
-                if _rel not in written:
-                    written.append(_rel)
-    except Exception as _loader_prov_err:  # noqa: BLE001
-        logger.debug("io_loader provisioning at codegen time skipped: %s", _loader_prov_err)
-
-    # Also ensure built-in loaders are provisioned globally when the input
-    # needs them (Compumedics SLP, Nihon Kohden). This covers the case where
-    # the loader was never registered but the format is auto-detectable.
-    try:
-        from easybci_lib.tools.neural_processing.export.repo_builder import (
-            _input_is_compumedics,
-            _input_is_mat_struct,
-            _input_is_nihon_kohden,
-        )
-        _input_path = (data_info.get("meta") or {}).get("input_path", "")
-        _wd_path = Path(work_dir)
-        if _input_is_mat_struct(_input_path, data_info, _wd_path):
-            from easybci_lib.tools.neural_processing.io.mat_struct_loader_plugin import (
-                ensure_repo_plugin as _ms_ensure_repo,
-            )
-            _ms_ensure_repo(code_dir)
-            _rel = "io_loaders/mat_struct.py"
-            if _rel not in written:
-                written.append(_rel)
-        if _input_is_compumedics(_input_path, data_info, _wd_path):
-            from easybci_lib.tools.neural_processing.io.compumedics_loader_plugin import (
-                ensure_repo_plugin as _cm_ensure_repo,
-                ensure_global_plugin as _cm_ensure_global,
-            )
-            _cm_ensure_repo(code_dir)
-            _cm_ensure_global()
-            _rel = "io_loaders/compumedics_slp.py"
-            if _rel not in written:
-                written.append(_rel)
-        if _input_is_nihon_kohden(_input_path, data_info, _wd_path):
-            from easybci_lib.tools.neural_processing.io.nk_loader_plugin import (
-                ensure_repo_plugin as _nk_ensure_repo,
-                ensure_global_plugin as _nk_ensure_global,
-            )
-            _nk_ensure_repo(code_dir)
-            _nk_ensure_global()
-            _rel = "io_loaders/nk_loader.py"
-            if _rel not in written:
-                written.append(_rel)
-    except Exception as _builtin_prov_err:  # noqa: BLE001
-        logger.debug("built-in loader provisioning at codegen skipped: %s", _builtin_prov_err)
+    # Sync registered io_loader plugins and the built-in ones the input needs
+    # into code/io_loaders/ so the repo reads data the same way elsewhere.
+    for _rel in bundle_io_loaders(code_dir, input_path=(data_info.get("meta") or {}).get("input_path", ""),
+                                  data_info=data_info, work_dir=Path(work_dir)):
+        if _rel not in written:
+            written.append(_rel)
+    # A confirmed decoder-guided search also delivers code/decoder_validation/ (validate.py).
+    if _write_validation_bundle is not None:
+        written += _write_validation_bundle(work_dir)
 
     # Static routing-safety check on the freshly-written code/. Multi-input
     # mode is mandatory for safety: any stage script that still derives
@@ -7157,7 +7720,7 @@ def _do_handle_generate_code(args, **kw):
                 "is the single source of truth — generated code MUST consume it."
             ),
             "routing_violations": routing_violations,
-            "fix_hint": "Re-generate (delete code/pipeline.py and re-invoke).",
+            "fix_hint": f"Re-generate (delete {_layout_rel_code(work_dir, 'pipeline.py')} and re-invoke).",
         })
 
     # AST safety scan: catch generated scripts that write back into protected
@@ -7190,7 +7753,7 @@ def _do_handle_generate_code(args, **kw):
                         "reason": exc.reason,
                     },
                     "fix_hint": (
-                        f"Rewrite code/{_stage_name}.py so the listed write target "
+                        f"Rewrite {_layout_rel_code(work_dir, _stage_name + '.py')} so the listed write target "
                         "lands under preprocessed_output/ or middle_process/."
                     ),
                 })
@@ -7297,6 +7860,47 @@ def _lint_generated_pipeline(pipeline_path: Path) -> dict:
             violations, pipeline_path,
         )
     return payload
+
+
+def _crystallize_after_export(output_dir: str, result: dict) -> Optional[dict]:
+    """Save the run as a proven-pipeline skill once its export succeeded (both CLI and WebUI pass here)."""
+    if not result.get("success"):
+        return None
+    rp = result.get("decoder_reproduced")
+    if isinstance(rp, dict) and not rp.get("ok"):
+        # A score the delivered code does not reproduce must not become a proven pipeline.
+        return {"crystallized": False, "reason": "decoder_score_not_reproduced"}
+    try:
+        from datetime import datetime as _dt
+        from easybci_lib.tools.neural_processing.export import contract_check as _cc
+        return _cc.maybe_crystallize_proven(output_dir, _dt.now().strftime("%Y%m%d"))
+    except Exception as exc:  # noqa: BLE001 — the flywheel must never fail an export
+        logger.debug("proven crystallization skipped: %s", exc)
+        return None
+
+
+def _search_delivery_block(work_dir: Path, reproduced: Optional[dict] = None) -> dict:
+    """export_repo return fields that make the final answer show the search's before → after."""
+    from easybci_lib.tools.neural_processing.export.repo_builder import search_comparison
+
+    cmp = search_comparison(work_dir)
+    if not cmp:
+        return {}
+    hint = ("The final answer must show the decoder-guided search before → after from search_comparison: "
+            "the test score before (confirmed plan) and after (delivered) — the delivered row is the reported "
+            "performance, not the best candidate — with the metric, mean ± std over seeds when given, the "
+            "secondary accuracy, the majority-class accuracy, the split (training / test trials), the changed "
+            "steps, and the mode / seeds. If the search kept the plan, say so and give its best "
+            "candidate as not delivered. Say that `python code/decoder_validation/validate.py` reproduces it. "
+            "Use only these numbers; the README already has the same table.")
+    if (cmp.get("signal") or {}).get("no_signal"):
+        hint += (" signal.no_signal is set: say the decoder found no signal on this data, so the search could not "
+                 "tell the preprocessing options apart — never say the preprocessing does not matter — and that "
+                 "the pipeline was therefore not saved as a proven skill.")
+    if isinstance(reproduced, dict) and not reproduced.get("ok"):
+        hint += (f" decoder_reproduced.ok is false ({reproduced.get('reason')}): say the delivered code did not "
+                 "reproduce the reported score and show stderr_tail; do not present the score as final.")
+    return {"search_comparison": cmp, "next_action": {"must_present": True, "hint": hint}}
 
 
 def _handle_export_repo(args, **kw):
@@ -7429,6 +8033,15 @@ def _handle_export_repo(args, **kw):
         epoch_window=args.get("epoch_window"),
     )
 
+    # Crystallize the run into a proven-pipeline skill here — before the
+    # middle_process cleanup below removes inputs_routing.json — so both the
+    # CLI and the WebUI (which both pass through export_repo) sediment it.
+    _proven = _crystallize_after_export(output_dir, result)
+    if _proven is not None:
+        result["proven_skill"] = _proven
+    if result.get("success", True):
+        result.update(_search_delivery_block(Path(output_dir), result.get("decoder_reproduced")))
+
     # Fix A-2 — Drain any QC payloads still pending for this work_dir and
     # write their figures + per-session QC reports.  Defensive: when the
     # agent goes preprocess_neural → export_repo and skips quality_check,
@@ -7509,7 +8122,8 @@ def _handle_export_repo(args, **kw):
             _mp = _wd_path / "middle_process"
             _existed = _mp.is_dir()
             _cleanup_middle_process(_wd_path, "ok")  # honors env-pin internally too
-            _cleaned = _existed and not _mp.exists()
+            # The run's state stays (layout_spec.is_middle_process_state); everything else goes.
+            _cleaned = _existed and all(_is_mp_state(p.name) for p in _mp.iterdir())
             if not _cleaned and _existed:
                 _cleanup_reason = "cleanup_failed"
     except Exception:
@@ -8618,15 +9232,15 @@ def _execute_research_searches(
       every query that returned at least one result that passed the relevance
       gate. Empty when every query failed or every result was filtered out.
     - ``per_query_errors``: per-provider/per-query diagnostic strings.
-    - ``provider_name``: active search provider name, or None when no provider
-      was usable.
+    - ``provider_name``: the provider(s) that answered (comma-joined), or None
+      when no provider was usable.
     - ``discarded``: items dropped by :func:`relevance_filter.filter_results`,
       each carrying ``"reason"`` (``"blacklisted_domain"`` | ``"low_score"``)
       and, for low-score drops, the computed ``"score"``. ``modality`` /
       ``paradigm`` flow into the keyword-hit scorer; pass empty strings to
       fall back to whitelist/blacklist-only filtering.
     """
-    if diagnose_active_provider is None:
+    if diagnose_active_provider is None or search_with_failover is None:
         logger.warning("web_search_registry not available")
         return [], ["web_search_registry not importable"], None, []
 
@@ -8646,20 +9260,18 @@ def _execute_research_searches(
     discarded: list[dict] = []
 
     def _run_one_query(sq):
-        """Execute + filter a single query. Returns (result_set|None, dropped, error|None).
+        """Execute + filter one query → (result_set|None, dropped, error|None, provider|None).
 
         Runs in a worker thread; never mutates shared state — the caller
-        merges the returned pieces on the main thread.
+        merges the returned pieces on the main thread. ``search_with_failover``
+        moves to the next provider when one fails, so ``error`` is set only
+        when every provider failed.
         """
-        try:
-            response = provider.search(sq.query, limit=_sources_per_query())
-        except Exception as exc:
-            logger.debug("Search failed for query '%s': %s", sq.query, exc)
-            return None, [], f"{provider.name}.search raised {exc!r}"
-        if not (response and response.get("success")):
-            err_msg = (response or {}).get("error") or "unknown error"
+        response = search_with_failover(sq.query, limit=_sources_per_query())
+        if not response.get("success"):
+            err_msg = response.get("error") or "unknown error"
             logger.debug("Search returned error for '%s': %s", sq.query, err_msg)
-            return None, [], f"{provider.name}: {err_msg}"
+            return None, [], err_msg, None
 
         raw_items = response.get("data", {}).get("web", []) or []
         kept, dropped = filter_results(
@@ -8675,7 +9287,7 @@ def _execute_research_searches(
                 "purpose": sq.purpose,
                 "results": kept,
             }
-        return result_set, dropped, None
+        return result_set, dropped, None, response.get("provider")
 
     # Queries are independent HTTP round-trips; run them concurrently. The
     # provider's search() is a stateless HTTP call (Exa/Tavily hold no shared
@@ -8683,12 +9295,15 @@ def _execute_research_searches(
     # synthesize_evidence re-dedupes and re-ranks.
     from concurrent.futures import ThreadPoolExecutor
 
+    answered: set[str] = set()
     query_list = list(queries)
     if query_list:
         with ThreadPoolExecutor(max_workers=min(6, len(query_list))) as ex:
-            for result_set, dropped, error in ex.map(_run_one_query, query_list):
+            for result_set, dropped, error, answered_by in ex.map(_run_one_query, query_list):
                 if error:
                     per_query_errors.append(error)
+                if answered_by:
+                    answered.add(answered_by)
                 discarded.extend(dropped)
                 if result_set is not None:
                     results.append(result_set)
@@ -8700,31 +9315,19 @@ def _execute_research_searches(
     # the behavior is byte-for-byte identical to snippet-only synthesis.
     _enrich_with_extracted_content(results)
 
-    return results, per_query_errors, provider.name, discarded
+    return results, per_query_errors, ", ".join(sorted(answered)) or provider.name, discarded
 
 
 def _enrich_with_extracted_content(results: list) -> None:
     """Best-effort: populate each result set's "extracted_content" in place.
 
     Fully guarded — any absence/failure leaves the results untouched so the
-    no-web and no-extract paths are unaffected. Only synchronous extract
-    providers are used here (this is a sync function); async-only providers
-    such as Firecrawl/Parallel are skipped to avoid event-loop juggling.
+    no-web and no-extract paths are unaffected. Extraction goes through
+    ``extract_with_failover`` on a worker thread, so async providers work too.
     """
-    if not results:
+    if not results or extract_with_failover is None:
         return
     try:
-        import inspect
-
-        from easybci_agent.web_search_registry import get_active_extract_provider
-
-        extract_provider = get_active_extract_provider()
-        if extract_provider is None or not extract_provider.supports_extract():
-            return
-        if inspect.iscoroutinefunction(extract_provider.extract):
-            # Async-only extract provider — skip to keep this path sync-safe.
-            return
-
         # Collect the single top URL per query (cap total to 2 to bound latency).
         top_urls: list[str] = []
         for result_set in results:
@@ -8747,9 +9350,9 @@ def _enrich_with_extracted_content(results: list) -> None:
         _enrich_budget = _research_config_seconds("search_timeout_seconds", 15.0)
         _ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="enrich")
         try:
-            documents = _ex.submit(extract_provider.extract, top_urls).result(
+            documents = _ex.submit(extract_with_failover, top_urls).result(
                 timeout=_enrich_budget if _enrich_budget > 0 else None
-            )
+            )["results"]
         except _FutureTimeout:
             raise TimeoutError(f"extract enrichment exceeded {_enrich_budget:.0f}s")
         finally:
@@ -8865,12 +9468,7 @@ def _handle_research_parameter(args, **kw):
     if cached:
         return json.dumps(cached, default=str)
 
-    try:
-        from easybci_agent.web_search_registry import get_active_search_provider
-    except ImportError:
-        get_active_search_provider = lambda: None  # noqa: E731
-    provider = get_active_search_provider()
-    if provider is None:
+    if failover_providers is None or not failover_providers("search"):
         d = entry.get_default(modality=modality, paradigm=paradigm)
         return ParameterEvidence(
             operator=operator, parameter=parameter, value=d.value,
@@ -8893,15 +9491,14 @@ def _handle_research_parameter(args, **kw):
             fallback_reason="empty_question",
         ).to_dict_json()
 
-    try:
-        resp = provider.search(question, limit=_sources_per_query())
-    except Exception as exc:  # noqa: BLE001 — contract: never raise
+    resp = search_with_failover(question, limit=_sources_per_query())
+    if not resp.get("success"):
         d = entry.get_default(modality=modality, paradigm=paradigm)
         return ParameterEvidence(
             operator=operator, parameter=parameter, value=d.value,
             source="empirical_default", confidence=1.0,
             default_origin=d.origin, registry_version=registry_version,
-            fallback_reason=f"search_error:{type(exc).__name__}:{str(exc)[:80]}",
+            fallback_reason=f"search_error:{str(resp.get('error') or '')[:120]}",
         ).to_dict_json()
 
     web = ((resp or {}).get("data") or {}).get("web") or []
@@ -8974,6 +9571,16 @@ registry.register(
 # repair_layout — LLM-facing hook into layout_repair.verify_and_repair.
 # Registered without a check_fn so it's always available (no MNE / signal-lib
 # imports needed to fix layout drift).
+registry.register(
+    name="scan_dataset_quality",
+    toolset="neural",
+    schema=SCAN_DATASET_QUALITY_SCHEMA,
+    handler=_handle_scan_dataset_quality,
+    check_fn=_check_neural_requirements,
+    emoji="\U0001f9ee",
+    dynamic_schema_overrides=_goal_enum_schema_override(SCAN_DATASET_QUALITY_SCHEMA),
+)
+
 registry.register(
     name="repair_layout",
     toolset="neural",

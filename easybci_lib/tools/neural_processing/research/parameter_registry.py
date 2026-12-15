@@ -9,9 +9,11 @@ import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import yaml
+
+from easybci_lib.tools.neural_processing.preprocess.operator_vocab import OPERATOR_RENAMES, _POSITIONAL_SLOTS
 
 logger = logging.getLogger(__name__)
 
@@ -181,12 +183,26 @@ def load_registry(force: bool = False) -> Dict[str, OperatorSchema]:
     return out
 
 
+def _registry_names(operator: str, parameter: str) -> List[Tuple[str, str]]:
+    """``(operator, parameter)`` pairs to try: as given, then the YAML's own names for a
+    canonical operator (``bandpass`` → ``bandpass_filter``) and its positional slot aliases
+    (``low`` → ``l_freq``)."""
+    op, par = str(operator or "").strip(), str(parameter or "").strip()
+    ops = [op] + [old for old, new in OPERATOR_RENAMES.items() if new == op.lower()]
+    pars = [par]
+    for slot in _POSITIONAL_SLOTS.get(OPERATOR_RENAMES.get(op.lower(), op.lower()), ()):
+        if par.lower() in slot:
+            pars += [a for a in slot if a != par]
+    return [(o, p) for o in ops for p in pars]
+
+
 def lookup(operator: str, parameter: str) -> Optional[ParamEntry]:
     reg = load_registry()
-    schema = reg.get(operator)
-    if schema is None:
-        return None
-    return schema.parameters.get(parameter)
+    for op, par in _registry_names(operator, parameter):
+        schema = reg.get(op)
+        if schema is not None and par in schema.parameters:
+            return schema.parameters[par]
+    return None
 
 
 def get_default(

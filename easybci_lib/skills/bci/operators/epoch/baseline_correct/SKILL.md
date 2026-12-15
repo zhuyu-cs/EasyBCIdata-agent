@@ -16,21 +16,19 @@ metadata:
 
 Subtract (or z-score against) a per-epoch statistic computed over a baseline window, per channel.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`baseline_correct:{mode},{tmin},{tmax}`
+`baseline_correct:{mode},{tmin},{tmax}` — e.g. `baseline_correct:mean,-0.2,0`
 
-Examples:
-- `baseline_correct:mean,-0.2,0` — Subtract mean of -200ms to 0ms
-- `baseline_correct:zscore,null,0` — Z-score against epoch start to 0ms
+| Parameter | Default | Description |
+|---|---|---|
+| `mode` | mean | `mean` \| `median` \| `zscore` \| `ratio` \| `percent`. |
+| `tmin` | epoch start | Baseline start (s, relative to the event); `null` = epoch start. |
+| `tmax` | 0 | Baseline end (s). |
 
-## Parameters
+Epoch stage: applied to the AI_ready epochs only (the NWB keeps the continuous signal); the status is stored with the epochs.
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `window` | varies | — | [tmin, tmax] of the baseline in seconds; null start = epoch start |
-| `mode` | varies | — | mean | median | zscore | ratio | percent |
-| `level` | varies | — | epoch | condition_average |
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["baseline_correct"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

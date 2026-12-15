@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchJSON, fileServeUrl } from "@/lib/api";
+import { IMAGE_EXTS } from "@/lib/conversationImages";
 import { useDialog } from "@/hooks/useDialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -31,8 +32,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "svg", "webp"]);
 
 function isImageFile(path: string): boolean {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
@@ -119,6 +118,7 @@ function ImagePreview({ filePath, onClose, nav }: { filePath: string; onClose: (
   const [zoom, setZoom] = useState(1);
   const fileName = filePath.split("/").pop() ?? filePath;
   const src = fileServeUrl(filePath);
+  const [failed, setFailed] = useState(false);
 
   const dialogRef = usePreviewKeys(onClose, nav);
 
@@ -128,6 +128,7 @@ function ImagePreview({ filePath, onClose, nav }: { filePath: string; onClose: (
   if (filePath !== prevPath) {
     setPrevPath(filePath);
     setZoom(1);
+    setFailed(false);
   }
 
   return (
@@ -173,13 +174,20 @@ function ImagePreview({ filePath, onClose, nav }: { filePath: string; onClose: (
 
         {/* Image */}
         <div className="overflow-auto max-w-[92vw] max-h-[82vh] rounded-lg">
-          <img
-            src={src}
-            alt={fileName}
-            className="transition-transform duration-200 rounded-lg shadow-2xl"
-            style={{ transform: `scale(${zoom})`, transformOrigin: "center center" }}
-            draggable={false}
-          />
+          {failed ? (
+            <div className="px-6 py-10 rounded-lg bg-black/50 text-white/80 text-[12px] font-mono text-center">
+              {t("image unavailable: {f}", { f: fileName })}
+            </div>
+          ) : (
+            <img
+              src={src}
+              alt={fileName}
+              className="transition-transform duration-200 rounded-lg shadow-2xl"
+              style={{ transform: `scale(${zoom})`, transformOrigin: "center center" }}
+              draggable={false}
+              onError={() => setFailed(true)}
+            />
+          )}
         </div>
 
         {/* Filename + position */}

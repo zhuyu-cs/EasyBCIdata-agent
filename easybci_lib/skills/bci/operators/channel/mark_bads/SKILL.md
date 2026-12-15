@@ -16,19 +16,17 @@ metadata:
 
 Write an explicit, externally supplied channel list into bad-channel metadata — or merge several such lists — without removing or altering any data.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`mark_bads:{bads},{action},{scope}`
+`mark_bads:{ch1},{ch2}` — e.g. `mark_bads:Cz`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `channels` | required | Channel names (case-insensitive). |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `bads` | varies | — | channel names to mark |
-| `action` | varies | — | mark | merge | review |
-| `scope` | varies | — | subject / session / run the list applies to |
-| `detection` | varies | — | how the list was produced (manual visual inspection, prior QC table) |
-| `source_file` | varies | — | external file the list is read from (e.g. a per-subject CSV shipped with the dataset) |
+Names not in the recording are reported as `unmatched`. Follow with `interpolate_bads` or `drop_bads`.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["mark_bads"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

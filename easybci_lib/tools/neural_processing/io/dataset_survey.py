@@ -206,6 +206,11 @@ def _timing_hints(files: list[Path], root: Path) -> list[dict[str, Any]]:
     return hints
 
 
+def is_derived_signal(name: str) -> bool:
+    """True for an already-processed copy (``*_filtered.mat``, ``*_epo.fif`` …)."""
+    return bool(_DERIVED_RE.search(name))
+
+
 def survey_dataset_dir(path: str) -> dict[str, Any]:
     """Survey the directory holding ``path`` (or ``path`` itself if a dir).
 
@@ -285,8 +290,10 @@ def survey_next_action(ctx: dict[str, Any], *, then: str) -> dict[str, Any] | No
                 "BEFORE planning (read_file is allowed for them) and note: the trial "
                 "timeline (which phases exist, their start/end in seconds relative to "
                 "the event, which phases differ between classes), bad/open channels, "
-                "units, reference, and files that must NOT be used (e.g. already "
-                "filtered copies). Pass these as plan_pipeline(dataset_understanding=...)."
+                "units, reference, what each event code means, and files that must NOT be "
+                "used (e.g. already filtered copies). Pass these as "
+                "plan_pipeline(dataset_understanding=...); for classification also pass "
+                "trial_labels={event: class} listing only the trial events."
                 + (" For PDFs without a text twin run: " + "; ".join(extra) if extra else "")
             ),
         }

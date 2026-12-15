@@ -30,13 +30,17 @@ subspace; orthogonal projector `P = I − UU^T`.
 
 ## Parameter Format & Defaults
 
-`ssp_ecg:{n_proj},{ecg_ch}`
+`ssp_ecg:{n_eeg}` — e.g. `ssp_ecg`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `n_proj` | int | 2 | Projection components. |
-| `ecg_ch` | str | "ECG" | ECG channel substring. |
-| `tmin`, `tmax` (kw) | float, float | -0.1, 0.4 | QRS epoch in seconds. |
+| Parameter | Default | Description |
+|---|---|---|
+| `n_eeg` | 1 | Projectors for EEG channels. |
+| `n_grad` | 1 | Projectors for gradiometers (MEG). |
+| `n_mag` | 1 | Projectors for magnetometers (MEG). |
+
+Needs an ECG channel (MEG can synthesise one); EEG without ECG -> not applied. The projectors lower the data rank by their number.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["ssp_ecg"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

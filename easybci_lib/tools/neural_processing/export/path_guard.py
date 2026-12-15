@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 from typing import Tuple, Union
 
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
+
 # Filenames in this set (and matching the version regex) all collapse to
 # ``pipeline.py``. They are common scatter targets we have seen LLMs invent.
 _PIPELINE_VERSION_RE = re.compile(
@@ -114,24 +116,24 @@ def normalize_target_path(
         new_basename = "pipeline.py"
         # If the file was at work_dir root, also move it into code/.
         if at_root:
-            target = work_dir / "code" / new_basename
+            target = _code_dir(work_dir) / new_basename
         else:
             target = parent / new_basename
         warning = (
             f"path_guard: '{basename}' is a version-numbered pipeline filename; "
             f"normalised to '{target}'. Always use a single canonical "
-            f"'<work_dir>/code/pipeline.py' — the tool layer archives prior "
-            f"versions to code/middle_process/ automatically."
+            f"'{_code_dir(work_dir) / 'pipeline.py'}' — "
+            f"the tool layer archives prior versions to middle_process/code/ automatically."
         )
         return target, warning
 
     # 2) Top-level .py → code/
     if at_root and basename_lower.endswith(".py"):
-        target = work_dir / "code" / basename
+        target = _code_dir(work_dir) / basename
         warning = (
             f"path_guard: '{basename}' was about to be written at the "
             f"work_dir root; redirected to '{target}'. All scripts belong in "
-            f"'<work_dir>/code/'."
+            f"'{_code_dir(work_dir)}/'."
         )
         return target, warning
 

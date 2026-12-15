@@ -1,0 +1,18 @@
+name: CSP+LDA
+aliases: [csp, csp lda, csp-lda, common spatial patterns]
+kind: classical
+task: classification
+compatible_modalities: [eeg, meg, ecog]
+compatible_goals: [classification, online_inference]
+input_contract:
+  band_hz: {value: [8, 30], confidence: high, citation: "Ramoser et al. 2000; Blankertz et al. 2008 — mu/beta 8–30 Hz"}
+  requires_full_rank: {value: true, confidence: high, citation: "CSP solves a generalized eigenproblem on channel covariances; rank-deficient data needs the rank passed explicitly"}
+  causal: {value: false, confidence: high}
+recipe: ["csp:n=4", "lda"]
+reference_preprocessing:
+  - {step: "bandpass:8,30", citation: "Blankertz et al. 2008", confidence: high}
+notes:
+  - "Epochs typically 0.5–2.5 s after the cue (Blankertz et al. 2008)."
+citations:
+  - "Ramoser H et al. Optimal spatial filtering of single trial EEG during imagined hand movement. IEEE Trans Rehabil Eng 2000;8:441–446."
+  - "Blankertz B et al. Optimizing spatial filters for robust EEG single-trial analysis. IEEE Signal Process Mag 2008;25(1):41–56."

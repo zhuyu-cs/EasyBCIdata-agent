@@ -995,6 +995,7 @@ class APIServerAdapter(BasePlatformAdapter):
         /proc access.  No authentication required.
         """
         from services.gateway.status import read_runtime_status
+        from easybci_lib.constants import get_easybci_home
 
         runtime = read_runtime_status() or {}
         return web.json_response({
@@ -1006,6 +1007,12 @@ class APIServerAdapter(BasePlatformAdapter):
             "exit_reason": runtime.get("exit_reason"),
             "updated_at": runtime.get("updated_at"),
             "pid": os.getpid(),
+            # Which home this instance actually serves. A dashboard deciding
+            # whether it may share this Gateway cannot infer that from the
+            # process environment: an unset EASYBCI_HOME means the default
+            # home, but a Gateway started from a temporary home that has since
+            # been deleted looks identical from /proc. It states it here.
+            "easybci_home": str(get_easybci_home()),
         })
 
     async def _handle_models(self, request: "web.Request") -> "web.Response":
@@ -2833,6 +2840,8 @@ class APIServerAdapter(BasePlatformAdapter):
             ``preprocessed_output/AI_ready/*/``   — real data already produced
         """
         from pathlib import Path as _Path
+
+        from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
         wd = _Path(work_dir)
         if not wd.is_dir():
             return False
@@ -2847,7 +2856,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     return True
             except OSError:
                 pass
-        if (wd / "code" / "pipeline.py").is_file():
+        if (_code_dir(wd) / "pipeline.py").is_file():
             return True
         for half in ("preprocessed", "AI_ready"):
             d = wd / "preprocessed_output" / half

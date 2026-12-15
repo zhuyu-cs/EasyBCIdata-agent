@@ -8,7 +8,7 @@ metadata:
   modalities: [eeg, meg, seeg, ecog]
   step_string: "zapline"
   analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, phase_amplitude_coupling]
-  analysis_goal_forbidden: []
+  analysis_goal_forbidden: [online_inference]
 ---
 # Zapline
 
@@ -26,8 +26,9 @@ Input / Output: `(n_channels, n_times)` → same shape.
 
 1. Split data into spectral domain via STFT (1 s window default).
 2. Compute spatial PCA at the line frequency `f_line`.
-3. The top `n_remove` components (default 1–4) carry the line-noise; the
-   residual is the line-free signal.
+3. The top `n_remove` components carry the line-noise (default `auto`: every
+   component whose score is an outlier, at most n_channels / 5); the residual
+   is the line-free signal.
 4. Inverse transform → time domain.
 
 Mathematically: at frequency `f_line`, decompose the cross-channel
@@ -41,22 +42,25 @@ notch's collateral); the spatial filter is selective.
 
 ## Parameter Format & Defaults
 
-`zapline:{f_line},{n_remove}`
+`zapline:{f_line},{n_remove}` — e.g. `zapline:auto`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `f_line` | float | 50.0 | Line frequency (Hz). |
-| `n_remove` | int | 1 | Components to subtract; 2–4 for very noisy data. |
-| `n_keep` (kw) | int | None | Optional rank cap on PCA. |
+| Parameter | Default | Description |
+|---|---|---|
+| `f_line` | auto | Line frequency (Hz); `auto` detects 48-62 Hz from the PSD. |
+| `n_remove` | auto | Line components removed; `auto` = outlier DSS scores (ZapLine-plus), capped at n_ch / 5. A fixed number (e.g. 1) can leave a residual peak. |
+| `n_harmonics` | 0 | Harmonics in the bias filter; 0 = all below Nyquist. |
+
+No detectable line with `auto` -> not applied (pass `f_line`). The status reports `residual_peak_db` (line peak above the 2-6 Hz flanks after cleaning); above 3 dB a warning asks for a larger `n_remove`. Uses whole-recording statistics, so it is forbidden for `online_inference`.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["zapline"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 
 | Modality | n_remove | Notes |
 |---|---|---|
-| EEG (high-density, > 64 ch) | 1 | Rank-1 typically suffices. |
-| EEG (low-density, ≤ 32 ch) | 2 | Spatial filter less selective; need more components. |
-| MEG | 2–4 | Multiple gradient channels → line noise has higher spatial rank. |
-| sEEG | 1 | Implanted electrodes; line noise common-mode. |
+| EEG | auto | On a 63-channel recording n_remove=1 left a 6.5 dB peak; auto removed it. |
+| MEG | auto | Line noise has higher spatial rank across sensor types. |
+| sEEG | auto | Mostly common-mode; auto usually stops at 1-2. |
 
 Hard exclusion: `fNIRS` (no electrical line noise in hemodynamic band).
 

@@ -90,7 +90,7 @@ class SourceDataViolation(Exception):
         super().__init__(msg)
 
 
-def register_source_path(path: str) -> None:
+def register_source_path(path: str, *, protect_parent: bool = True) -> None:
     """Register a file path as protected source data.
 
     Once registered, the path cannot be written to, deleted, moved, or
@@ -98,6 +98,8 @@ def register_source_path(path: str) -> None:
     of the process — there is no unregister.
 
     Resolves the path through symlinks to prevent bypass via indirection.
+    ``protect_parent=False`` protects the file only — for user files that are
+    not recordings (decoder code) and live next to the user's own work.
     """
     if not path:
         return
@@ -112,7 +114,7 @@ def register_source_path(path: str) -> None:
             logger.info("Source data registered as immutable: %s", resolved)
 
     parent = os.path.dirname(resolved)
-    if parent:
+    if parent and protect_parent:
         register_source_directory(parent)
 
 

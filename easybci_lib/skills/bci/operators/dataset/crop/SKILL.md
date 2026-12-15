@@ -16,20 +16,19 @@ metadata:
 
 Keep only a time range of a recording or of each epoch, anchored to absolute time, to an event, to the last event plus a pad, or to the centre of a block.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`crop:{tmin},{tmax},{anchor}`
+`crop:{tmin},{tmax}` — e.g. `crop:0,300`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `tmin` | 0 | Start (s) relative to the anchor. |
+| `tmax` | end | End (s) relative to the anchor. |
+| `anchor` | recording_start | `recording_start` \| `first_event` \| `last_event`. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `tmin` | varies | — | start of the retained range |
-| `tmax` | varies | — | end of the retained range |
-| `anchor` | varies | — | recording_start | first_event | last_event | block_center |
-| `duration_s` | varies | — | length to retain when the range is given as a duration around the anchor |
-| `pad_s` | varies | — | padding added beyond the anchor |
-| `level` | varies | — | raw | epochs |
+Continuous recording only: the cut head and tail are recorded as excisions so events are remapped. `level=epochs` is rejected — the epoch window is a plan decision (`revise_proposal(epoch_window=...)`).
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["crop"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

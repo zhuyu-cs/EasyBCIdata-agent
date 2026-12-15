@@ -16,22 +16,17 @@ metadata:
 
 Creates bipolar montage by subtracting adjacent electrode contacts on the same probe/shaft. Standard for sEEG and depth electrode recordings — improves spatial specificity and reduces volume conduction.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`bipolar_ref` or `bipolar_ref:auto` or `bipolar_ref:{pairs}`
+`bipolar_ref:{pairs}` — e.g. `bipolar_ref:auto`
 
-Examples:
-- `bipolar_ref` — Auto-detect adjacent pairs from channel naming convention
-- `bipolar_ref:auto` — Same as above
-- `bipolar_ref:A1-A2,A2-A3,B1-B2` — Explicit pairs
+| Parameter | Default | Description |
+|---|---|---|
+| `pairs` | auto | `a-b,c-d,...` \| `auto` (adjacent contacts of each sEEG / ECoG shank by trailing contact number). |
 
-## Parameters
+New channels come first; every channel used in a pair is replaced, others are kept. `auto` without invasive numbered contacts -> not applied.
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| mode | string | auto | `auto` or explicit pairs `A1-A2,A2-A3,...` |
-
-Auto-detection parses channel names (e.g., `LA1, LA2, LA3` → pairs `LA1-LA2, LA2-LA3`) by grouping channels with the same prefix and consecutive numbering.
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["bipolar_ref"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

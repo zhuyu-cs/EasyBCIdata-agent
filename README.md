@@ -163,6 +163,36 @@ DataAgent
 
 ---
 
+## 5. Preprocessing for a Specific Decoder
+
+Tell the agent which decoder the data is for, and it plans the preprocessing around that decoder's input requirements and always delivers `AI_ready/` shaped for it.
+
+What to provide:
+
+| | Classical decoder (CSP+LDA, FBCSP, Riemannian, xDAWN, Kalman, ridge …) | Deep-learning decoder |
+|---|---|---|
+| Name | required | required |
+| Code | not needed — EasyBCI implements it | **model file required**; train / eval scripts optional now (needed for pipeline optimization later) |
+| Input shape | not needed | channels, samples per epoch, sampling rate (read from the model file when it states them) |
+| Signal unit | optional | required (V / mV / µV …) |
+| Validation scenario | recommended | recommended |
+
+Validation scenario — say which one applies:
+- **cross-subject**: train on some subjects, test on unseen subjects
+- **cross-session**: train on earlier sessions, test on later sessions of the same subjects
+- **pooled**: all subjects and sessions trained and tested together
+
+If you do not say it, the agent proposes one from the dataset structure and asks you to confirm.
+
+Example:
+
+    Researcher  Preprocess /data/mi/ for my EEGNet (model at /code/eegnet.py, 22 channels,
+                2 s epochs at 128 Hz, input in µV), cross-subject validation
+
+The plan then shows an `## Algorithm` section (input contract with sources, validation scenario, differences from the original paper's preprocessing). Steps that break the contract (wrong sampling rate, a per-file channel count, a wrong epoch length) are rejected before you confirm. Uploaded files are frozen: if they change after confirmation, code generation stops and asks.
+
+---
+
 ## Acknowledgements
 
 Parts of the agent-management design in EasyBCI-Data Agent are inherited from [**Hermes-Agent**](https://github.com/nousresearch/hermes-agent). Thanks for the open-source groundwork.

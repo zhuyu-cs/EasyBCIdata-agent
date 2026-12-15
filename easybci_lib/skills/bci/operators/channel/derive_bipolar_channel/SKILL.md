@@ -16,18 +16,15 @@ metadata:
 
 Create additional bipolar channels from named electrode pairs (HEOG, VEOG, EMG) while keeping the original channels in place.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`derive_bipolar_channel:{pairs},{names},{ch_type}`
+`derive_bipolar_channel:{NAME}={a}-{b}` — e.g. `derive_bipolar_channel:VEOG=Fp1-Fz`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `NAME=a-b` | required | One or more comma-separated definitions; the new channel is appended, the originals are kept. Type from the name: EOG / ECG / EMG, else misc. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pairs` | varies | — | [[anode, cathode], ...] |
-| `names` | varies | — | names of the new channels |
-| `ch_type` | varies | — | type assigned to the derived channels |
-| `keep_originals` | varies | — | true keeps the source channels |
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["derive_bipolar_channel"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

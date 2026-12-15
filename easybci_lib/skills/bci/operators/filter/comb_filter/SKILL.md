@@ -6,7 +6,7 @@ group: filter
 metadata:
   tags: [operator, filter, comb, powerline, harmonics]
   modalities: [eeg, meg, seeg, ecog, fnirs]
-  step_string: "comb"
+  step_string: "comb_filter"
   analysis_goal_allowed: [classification, feature_extraction, clinical_screening, exploratory, generic, online_inference]
   analysis_goal_forbidden: [phase_amplitude_coupling]
 ---
@@ -38,13 +38,16 @@ Zero-phase is enforced via `filtfilt`.
 
 ## Parameter Format & Defaults
 
-`comb:{f0},{Q}`
+`comb_filter:{f0},{n_harmonics}` — e.g. `comb_filter:50,3`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `f0` | float | 50.0 | Fundamental frequency (50 EU / 60 US). |
-| `Q` | float | 30.0 | Notch sharpness; 20 = wider, 50 = tighter. |
-| `max_harmonics` (kw) | int | None | Stop after N harmonics; default = up to Nyquist. |
+| Parameter | Default | Description |
+|---|---|---|
+| `f0` | 50 | Fundamental (Hz). |
+| `n_harmonics` | 3 | Notches at f0, 2 f0, ... (only below 0.95 x Nyquist). |
+| `q` | 30 | Quality factor of each notch. |
+| `causal` | 0 | `1` = forward-only filtering (set automatically for `online_inference`). |
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["comb_filter"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

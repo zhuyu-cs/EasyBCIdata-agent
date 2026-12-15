@@ -10,6 +10,8 @@ metadata:
 
 Use when a **proven-pipeline skill exists** — from `import_reference`, previous crystallization, or manual install. The proven skill locks the step skeleton; `batch_process_adaptive` adapts per-file parameters from each recording's deep_inspect.
 
+**Algorithm runs (`define_decoder` was called):** do not use this workflow — `batch_process_adaptive` does not check the decoder's input contract. Use **new_pipeline** and propose the proven skill's steps through `plan_pipeline`, so the contract is checked and AI_ready is shaped for the decoder.
+
 ---
 
 ## Step 1 — IMPORT REFERENCE (conditional)

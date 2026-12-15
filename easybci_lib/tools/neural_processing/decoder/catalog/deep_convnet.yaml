@@ -1,0 +1,17 @@
+name: DeepConvNet
+aliases: [deep convnet, deep4net, deep4]
+kind: deep
+task: classification
+compatible_modalities: [eeg]
+compatible_goals: [classification]
+input_contract:
+  sfreq_hz: {value: 250, confidence: medium, citation: "Schirrmeister et al. 2017 — BCI IV 2a used at 250 Hz"}
+  band_hz: {value: [4, 38], confidence: low, citation: "Schirrmeister et al. 2017 — 4–38 Hz variant (a 0–38 Hz variant was also reported)"}
+  causal: {value: false, confidence: high}
+reference_preprocessing:
+  - {step: "bandpass:4,38", citation: "Schirrmeister et al. 2017", confidence: low}
+  - {step: "resample:250", citation: "Schirrmeister et al. 2017", confidence: medium}
+notes:
+  - "The paper applies electrode-wise exponential moving standardization (decay 0.999); there is no runnable EasyBCI operator for it — do it in the training code."
+citations:
+  - "Schirrmeister RT et al. Deep learning with convolutional neural networks for EEG decoding and visualization. Hum Brain Mapp 2017;38:5391–5420."

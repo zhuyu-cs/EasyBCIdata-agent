@@ -32,7 +32,9 @@ def _load_t() -> Optional[Callable[..., str]]:
 
 _t = _load_t()
 
-WINDOW_SOURCES = ("dataset_doc", "metadata", "paradigm_default", "event_duration", "user", "proven_skill")
+ALGORITHM_SOURCE = "algorithm_profile"
+WINDOW_SOURCES = ("dataset_doc", "metadata", "paradigm_default", "event_duration", "user",
+                  "proven_skill", ALGORITHM_SOURCE)
 NOT_APPLICABLE = "not_applicable"
 _DATA_BASIS = {"dataset_doc", "metadata", "user", "proven_skill"}
 LABEL_INDEPENDENT_WARN_S = 1.0
@@ -114,13 +116,16 @@ def _label_independent_overlap(window: list[float], tl: list[dict[str, Any]]) ->
 
 
 def decide_epoch_window(explicit: Any, dataset_understanding: Any, basis: Any, *,
-                        has_trial_events: bool | None = None) -> dict[str, Any]:
+                        has_trial_events: bool | None = None,
+                        fixed_length_s: float | None = None) -> dict[str, Any]:
     """Return ``{epoch_window, source, evidence, timeline, warnings}``.
 
     Precedence: explicit window → single contiguous label-dependent span of the
-    stated timeline → ``None`` (runtime: event duration → fallback). With
-    ``has_trial_events=False`` and neither of the first two, the window is
-    ``not_applicable`` (continuous recording) and nothing is warned.
+    stated timeline → ``None`` (runtime: event duration → fallback). A decoder
+    with a fixed input length (``fixed_length_s`` = n_times / sfreq) fixes the
+    length: the window starts at the label-dependent span, else at the event
+    onset (warned). With ``has_trial_events=False`` and no explicit window the
+    window is ``not_applicable`` (continuous recording) and nothing is warned.
     """
     du = dataset_understanding if isinstance(dataset_understanding, dict) else {}
     basis = basis if isinstance(basis, dict) else {}
@@ -128,6 +133,8 @@ def decide_epoch_window(explicit: Any, dataset_understanding: Any, basis: Any, *
     window = normalize_epoch_window(explicit)
     source = str(basis.get("source") or "").strip()
     evidence = str(basis.get("evidence") or "").strip()
+    warnings: list[dict[str, Any]] = []
+    length = float(fixed_length_s) if fixed_length_s else None
 
     if window is None:
         span = _label_dependent_span(tl)
@@ -138,17 +145,32 @@ def decide_epoch_window(explicit: Any, dataset_understanding: Any, basis: Any, *
             refs = [str(s.get("path")) for s in du.get("sources") or [] if isinstance(s, dict) and s.get("path")]
             evidence = evidence or "label-dependent phase(s) {} {}–{} s from {}".format(
                 "/".join(phases), span[0], span[1], ", ".join(refs) or "dataset_understanding")
+            if length:
+                window = [span[0], round(span[0] + length, 6)]
+                evidence += "; length {:g} s fixed by the algorithm input".format(length)
+                source = ALGORITHM_SOURCE
         elif has_trial_events is False:
             return {"epoch_window": None, "source": NOT_APPLICABLE,
                     "evidence": evidence or "no trial events in the recording (continuous data)",
                     "timeline": tl, "warnings": []}
+        elif length:
+            window = [0.0, round(length, 6)]
+            source = ALGORITHM_SOURCE
+            evidence = evidence or "length {:g} s fixed by the algorithm input".format(length)
+            warnings.append({"code": "window_start_assumed",
+                             "message": "The window starts at the event onset (0 s) by assumption — "
+                                        "the dataset does not say when the class-dependent phase "
+                                        "begins; confirm it with the user."})
         else:
             source = "event_duration"
+    elif length and abs((window[1] - window[0]) - length) > 1e-3:
+        warnings.append({"code": "algorithm_length_differs",
+                         "message": "The window is {:g} s long but the algorithm input needs {:g} s."
+                                    .format(window[1] - window[0], length)})
     if source not in WINDOW_SOURCES:
         source = "user" if window is not None else "event_duration"
 
-    warnings: list[dict[str, Any]] = []
-    if source not in _DATA_BASIS:
+    if source not in _DATA_BASIS and source != ALGORITHM_SOURCE:
         warnings.append({"code": "no_data_basis",
                          "message": "The epoch window has no basis in this dataset's documentation "
                                     "or metadata — confirm it with the user."})
@@ -203,6 +225,8 @@ def render_reasoning_sections(dataset_understanding: Any, decision: dict[str, An
         lines.append("")
     for n in du.get("notes") or []:
         lines.append(f"- {n}")
+    if du.get("data_unit"):
+        lines.append(f"- Data unit (documentation): `{du['data_unit']}`")
     if unread_docs:
         lines += ["", "> ⚠ " + _tr("epoch_window.unread_docs", paths=", ".join(unread_docs))]
 

@@ -8,7 +8,7 @@ metadata:
   modalities: [eeg, meg]
   step_string: "overlap_regression"
   analysis_goal_allowed: [source_localization, feature_extraction, exploratory, generic]
-  analysis_goal_forbidden: []
+  analysis_goal_forbidden: [online_inference]
 ---
 # Overlapping-response regression (rERP / deconvolution)
 
@@ -16,18 +16,19 @@ metadata:
 
 Fit a linear model with one regressor per event type over the continuous data and subtract the modelled contribution of the unwanted events, deconvolving overlapping responses.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`overlap_regression:{regressors},{subtract},{window}`
+`overlap_regression:{regressors},{subtract},{window}` — e.g. `overlap_regression:regressors=stim`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `regressors` | required | Event labels entering the FIR design matrix, `a\|b`. |
+| `subtract` | = regressors | Labels whose modelled response is removed, `a\|b`. |
+| `window` | -0.1~0.6 | Modelled response window (s), `a~b`. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `regressors` | varies | — | event types entering the design matrix |
-| `subtract` | varies | — | which modelled responses are removed |
-| `window` | varies | — | response window modelled per regressor |
-| `exclude` | varies | — | spans withheld from the fit (e.g. chunks over the rejection threshold) |
+Least squares over all signal channels. No matching events -> not applied.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["overlap_regression"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

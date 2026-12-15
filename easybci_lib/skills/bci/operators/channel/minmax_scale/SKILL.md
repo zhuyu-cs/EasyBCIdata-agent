@@ -16,18 +16,18 @@ metadata:
 
 Rescale values to a fixed range (typically 0-1), with a selectable axis including across-channels-within-window.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`minmax_scale:{feature_range},{axis},{clip}`
+`minmax_scale:{lo},{hi}` — e.g. `minmax_scale:0,1`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `lo` | 0 | Lower bound. |
+| `hi` | 1 | Upper bound. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `feature_range` | varies | — | [min, max] of the output |
-| `axis` | varies | — | across_channels_within_window | across_time | global |
-| `clip` | varies | — | clamp values outside the fitted range |
-| `method` | varies | — | which scaling formula is applied - min-max onto the feature range, or a variant such as dividing by the maximum only |
+Per signal channel over the whole recording; constant channels are set to `lo`.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["minmax_scale"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

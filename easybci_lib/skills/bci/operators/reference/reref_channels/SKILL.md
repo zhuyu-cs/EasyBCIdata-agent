@@ -16,22 +16,17 @@ metadata:
 
 Re-reference to one named electrode or to the average of an arbitrary named set (vertex, nose, a white-matter depth contact, external EXG pair), optionally restoring the old reference as a data channel.
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`reref_channels:{channels},{mode},{restore_channel}`
+`reref_channels:{channels}` — e.g. `reref_channels:Cz`
 
-## Parameters
+| Parameter | Default | Description |
+|---|---|---|
+| `channels` | required | Reference channel name(s) (their mean is subtracted) or `average`. |
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `channels` | varies | — | reference channel name(s) |
-| `mode` | varies | — | single | average_of |
-| `restore_channel` | varies | — | name of the previous reference to add back as data |
-| `drop_reference` | varies | — | whether the reference channels stay in the output |
-| `applies_to` | varies | — | which channels the rereferencing is applied to, for recordings that carry several channel types receiving different schemes |
-| `block_size` | varies | — | number of channels in the block over which the reference is computed, when the reference is local to a block rather than global |
-| `exclude` | varies | — | channels excluded from the computation of the reference but still rereferenced by it |
-| `variance_window` | varies | — | time window over which per-channel variance is measured, when the channels forming the reference are chosen by variance |
+Missing reference channels -> not applied. Lowers the data rank by one.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["reref_channels"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## When to Use
 

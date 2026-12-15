@@ -32,13 +32,17 @@ Input / Output: `(n_channels, n_times)` → same shape, ocular subspace projecte
 
 ## Parameter Format & Defaults
 
-`ssp_eog:{n_proj},{eog_ch}`
+`ssp_eog:{n_eeg}` — e.g. `ssp_eog`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `n_proj` | int | 2 | Projection components (1–2 typically). |
-| `eog_ch` | str | "EOG" | EOG channel name (substring match). |
-| `tmin`, `tmax` (kw) | float, float | -0.2, 0.4 | Epoch around blink. |
+| Parameter | Default | Description |
+|---|---|---|
+| `n_eeg` | 1 | Projectors for EEG channels. |
+| `n_grad` | 1 | Projectors for gradiometers (MEG). |
+| `n_mag` | 1 | Projectors for magnetometers (MEG). |
+
+The blink reference comes from the shared ocular resolver (EOG channel, else Fp/AF); none -> not applied. Counts as ocular handling; the projectors lower the data rank by their number.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["ssp_eog"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

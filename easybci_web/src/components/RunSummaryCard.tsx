@@ -25,6 +25,31 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
+/** A figure the record lists. Vanishes when the file can't be served — a
+ *  stale record (files moved, work dir archived) must not leave a broken tile. */
+function FigureTile({ path, onOpen }: { path: string; onOpen: (path: string) => void }) {
+  const [failed, setFailed] = useState(false);
+  const name = path.split("/").pop();
+  if (failed) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(path)}
+      title={name}
+      className="aspect-square rounded overflow-hidden border hover:opacity-80 transition-opacity"
+      style={{ borderColor: "var(--border-primary)" }}
+    >
+      <img
+        src={fileServeUrl(path)}
+        alt={name}
+        loading="lazy"
+        className="w-full h-full object-cover"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
+}
+
 interface Props {
   artifacts: SessionArtifacts;
   onOpenFile: (path: string) => void;
@@ -84,16 +109,7 @@ export const RunSummaryCard = memo(function RunSummaryCard({ artifacts, onOpenFi
             <div className="pt-1">
               <div className="grid grid-cols-4 gap-1">
                 {figures.map((path) => (
-                  <button
-                    key={path}
-                    type="button"
-                    onClick={() => onOpenFile(path)}
-                    title={path.split("/").pop()}
-                    className="aspect-square rounded overflow-hidden border hover:opacity-80 transition-opacity"
-                    style={{ borderColor: "var(--border-primary)" }}
-                  >
-                    <img src={fileServeUrl(path)} alt={path.split("/").pop()} loading="lazy" className="w-full h-full object-cover" />
-                  </button>
+                  <FigureTile key={path} path={path} onOpen={onOpenFile} />
                 ))}
               </div>
               {(figureCount ?? 0) > figures.length && (

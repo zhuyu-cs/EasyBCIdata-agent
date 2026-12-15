@@ -17,12 +17,25 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from easybci_lib.resource_budget import blas_lock_source as _blas_lock_source
 from easybci_lib.tools.neural_processing._seed import EASYBCI_SEED
+from easybci_lib.tools.neural_processing.export.layout_spec import work_dir_of as _work_dir_of
 from easybci_lib.tools.neural_processing.output.format_policy import is_invasive
+from easybci_lib.tools.neural_processing.io import raw_input as _raw_input
 from easybci_lib.tools.neural_processing.preprocess import amplitude_units as _amplitude_units
 from easybci_lib.tools.neural_processing.preprocess import eog_reference as _eog_reference
+from easybci_lib.tools.neural_processing.preprocess import ops as _ops
+from easybci_lib.tools.neural_processing.preprocess.ops import baseline as _baseline
 from easybci_lib.tools.neural_processing.preprocess.operator_vocab import (
     canonical_step_key as _canonical_step_key,
+)
+from easybci_lib.tools.neural_processing.preprocess.operator_vocab import (
+    BAD_CHANNEL_HANDLERS,
+    CAUSAL_CAPABLE_OPS,
+    REFERENCE_OPS,
+    consumes_aux_channels,
+    step_to_string,
+    trial_stage_operators,
 )
 from easybci_lib.tools.neural_processing.preprocess.operator_vocab import (
     normalize_steps as _normalize_steps,
@@ -91,7 +104,9 @@ def _step_op(step) -> str:
 
 
 def _step_param(step) -> str:
-    """Return the post-colon param string for a string-form step (else "")."""
+    """Return the post-colon param string of a string-form OR object-form step."""
+    if isinstance(step, dict):
+        step = step_to_string(step)
     if isinstance(step, str):
         if ":" in step:
             return step.split(":", 1)[1].strip()
@@ -99,7 +114,81 @@ def _step_param(step) -> str:
     return ""
 
 
+def _force_causal(step):
+    """``smooth`` / ``comb_filter`` string steps with ``causal=1`` appended."""
+    if not isinstance(step, str) or _step_op(step) not in CAUSAL_CAPABLE_OPS:
+        return step
+    param = _step_param(step)
+    if "causal=" in param:
+        return step
+    return f"{step},causal=1" if param else f"{_step_op(step)}:causal=1"
+
+
 def _enforce_clean_output(
+    steps: List[Any],
+    *,
+    analysis_goal: Optional[str] = None,
+    final_channels: Optional[List[str]] = None,
+) -> List[Any]:
+    """Goal-driven clean-output injections, then the dataset channel set.
+
+    ``final_channels`` (from scan_dataset_quality) appends
+    ``equalize_channels:<set>`` after the last continuous-signal step,
+    replacing any earlier one, so every file ends with the same channels.
+    """
+    out = _goal_clean_output(steps, analysis_goal=analysis_goal)
+    out = [s for s in out if _step_op(s) != "equalize_channels"]
+    if final_channels:
+        trial = set(trial_stage_operators())
+        at = max((i + 1 for i, s in enumerate(out) if _step_op(s) not in trial), default=0)
+        out.insert(at, "equalize_channels:" + ",".join(final_channels))
+    return out
+
+
+try:
+    from easybci_agent.i18n import t as _t
+except Exception:  # noqa: BLE001 — codegen must not depend on the agent package
+    _t = None
+
+_INSERTED_FALLBACK = {
+    "plan.inserted.cleanup": ("analysis_goal={goal} delivers data channels only: marker / status / physiological "
+                              "channels are dropped after the last step that uses them."),
+    "plan.inserted.equalize": ("Every file ends with the same {n} channels — the final channel set of the "
+                               "dataset_quality scan."),
+    "plan.inserted.drop_bads": ("No bad-channel step was planned; analysis_goal={goal} adds drop_bads:auto before "
+                                "the first re-reference / ICA."),
+    "plan.inserted.causal": "online_inference: the step runs causally (causal=1).",
+    "plan.inserted.other": "Added by the goal-driven output cleanup (analysis_goal={goal}).",
+}
+
+
+def _tr(key: str, **kw: Any) -> str:
+    if _t is not None:
+        try:
+            s = _t(key, **kw)
+            if s and s != key:
+                return s
+        except Exception:  # noqa: BLE001
+            pass
+    return _INSERTED_FALLBACK[key].format(**kw)
+
+
+def inserted_step_reason(step: Any, *, analysis_goal: Optional[str]) -> str:
+    """Why plan construction added ``step`` (shown in place of an LLM rationale)."""
+    op, param = _step_op(step), _step_param(step)
+    goal = (analysis_goal or "generic").strip()
+    if op == _CLEANUP_OP:
+        return _tr("plan.inserted.cleanup", goal=goal)
+    if op == "equalize_channels":
+        return _tr("plan.inserted.equalize", n=len([c for c in param.split(",") if c.strip()]))
+    if op == "drop_bads":
+        return _tr("plan.inserted.drop_bads", goal=goal)
+    if op in CAUSAL_CAPABLE_OPS:
+        return _tr("plan.inserted.causal")
+    return _tr("plan.inserted.other", goal=goal)
+
+
+def _goal_clean_output(
     steps: List[Any],
     *,
     analysis_goal: Optional[str] = None,
@@ -118,8 +207,8 @@ def _enforce_clean_output(
 
     Rules within an opted-in goal (idempotent):
       1. If the last drop_nondata_channels:data_only step already sits AFTER
-         the last EOG-consuming step (ica / regression_eog), or there is none,
-         no-op.
+         the last auxiliary-channel consumer
+         (``operator_vocab.consumes_aux_channels``), or there is none, no-op.
       2. Otherwise, if such a step is present, move (or insert)
          ``drop_nondata_channels:data_only`` immediately after the LAST one,
          so the EOG channels it needs are still there when it runs.
@@ -127,6 +216,11 @@ def _enforce_clean_output(
          ``drop_nondata_channels:markers_only`` step exists, replace its
          param with ``data_only``. If neither variant exists, prepend a new
          ``drop_nondata_channels:data_only`` step.
+
+    ``drop_bads:auto`` is injected (before the first re-reference / ICA)
+    only when no bad-channel step (``BAD_CHANNEL_HANDLERS``) is planned, so a
+    ``detect_bads -> interpolate_bads`` plan keeps its channels. For
+    ``online_inference`` the steps in ``CAUSAL_CAPABLE_OPS`` get ``causal=1``.
 
     Raises
     ------
@@ -156,13 +250,16 @@ def _enforce_clean_output(
 
     out = list(steps)
 
+    if goal_key == "online_inference":
+        out = [_force_causal(s) for s in out]
+
     # --- Injection 1: drop_bads:auto ----------------------------------------
     if triggers_drop_bads:
-        has_drop_bads = any(_step_op(s) == "drop_bads" for s in out)
+        has_drop_bads = any(_step_op(s) in BAD_CHANNEL_HANDLERS for s in out)
         if not has_drop_bads:
             insert_at = None
             for i, s in enumerate(out):
-                if _step_op(s) in ("ica", "car", "bipolar_ref"):
+                if _step_op(s) in REFERENCE_OPS or _step_op(s) == "ica":
                     insert_at = i
                     break
             if insert_at is None:
@@ -191,9 +288,9 @@ def _enforce_clean_output(
     data_only_idx = -1
     for i, s in enumerate(out):
         op = _step_op(s)
-        # EOG-consuming steps (ica / regression_eog) need the EOG channels,
-        # so the cleanup must come after the last of them.
-        if op in ("ica", "regression_eog"):
+        # Auxiliary-channel consumers need the EOG / ECG / EMG channels, so
+        # the cleanup must come after the last of them.
+        if consumes_aux_channels(s):
             ica_idx = i
         if op == _CLEANUP_OP and _step_param(s) == "data_only":
             data_only_idx = i
@@ -304,6 +401,7 @@ import re as _re
 import sys
 from pathlib import Path
 
+{blas_lock}
 import numpy as np
 
 EASYBCI_SEED = 42
@@ -312,214 +410,7 @@ _random.seed(EASYBCI_SEED)
 np.random.seed(EASYBCI_SEED)
 
 
-# --------------------------------------------------------------------------
-# Loader — wraps mne.io.read_raw for MNE-supported formats; falls back to
-# numpy / scipy / pickle for CSV / NPZ / MAT / PKL.
-# --------------------------------------------------------------------------
-_MNE_EXTS = {{
-    ".fif", ".edf", ".bdf", ".set", ".ds", ".cnt", ".gdf",
-    ".vhdr", ".vmrk", ".eeg", ".cdt", ".mff", ".sqd", ".con",
-}}
-
-
-def _easybci_home():
-    """Locate EASYBCI_HOME the same way the app does, WITHOUT importing easybci
-    (CODE_STANDARD Rule 15 — generated scripts stay self-contained). Env var
-    wins (set by the batch orchestrator / CLI); falls back to ~/.easybci."""
-    import os
-    h = os.environ.get("EASYBCI_HOME")
-    return Path(h) if h else (Path.home() / ".easybci")
-
-
-def _discover_io_plugin(path):
-    """Return (load_callable, name) for the first registered io_loader plugin
-    whose matches(path) is True, else (None, None).
-
-    Mirrors easybci's loader_registry.find(): the agent may have written a
-    loader for a format the built-ins can't read (e.g. Nihon Kohden .EEG). The
-    generated pipeline MUST prefer it over a partial built-in reader, so the
-    reproducible repo reads data the same way the interactive session did.
-    A repo-local ``code/io_loaders/`` (bundled at export) is scanned FIRST so
-    the repo is portable, then the machine-global ``~/.easybci/io_loaders/``.
-    Each plugin file is imported in isolation; a broken one is skipped."""
-    import importlib.util as _ilu
-    _dirs = []
-    _self = globals().get("__file__")
-    if _self:
-        _dirs.append(Path(_self).resolve().parent / "io_loaders")
-    _dirs.append(_easybci_home() / "io_loaders")
-    for d in _dirs:
-        if not d.is_dir():
-            continue
-        for py in sorted(d.glob("*.py")):
-            if py.name.startswith("_"):
-                continue
-            _mod_name = "_ebci_io_" + py.stem
-            try:
-                spec = _ilu.spec_from_file_location(_mod_name, str(py))
-                mod = _ilu.module_from_spec(spec)
-                # Register BEFORE exec so decorators that resolve the owning
-                # module (e.g. @dataclass -> sys.modules[cls.__module__]) work.
-                sys.modules[_mod_name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                    matches = getattr(mod, "matches", None)
-                    load = getattr(mod, "load", None)
-                    if callable(matches) and callable(load) and bool(matches(str(path))):
-                        return load, py.stem
-                finally:
-                    sys.modules.pop(_mod_name, None)
-            except Exception:
-                continue
-    return None, None
-
-
-def _call_plugin_load(load, path, target_hz):
-    """Call a plugin's load(), passing target_hz only if its signature accepts
-    it (v1 plugins are load(path, inspect_only=False))."""
-    import inspect as _insp
-    kwargs = {{}}
-    if target_hz is not None:
-        try:
-            params = _insp.signature(load).parameters
-            if "target_hz" in params or any(
-                pp.kind == _insp.Parameter.VAR_KEYWORD for pp in params.values()):
-                kwargs["target_hz"] = target_hz
-        except (ValueError, TypeError):
-            pass
-    return load(str(path), **kwargs)
-
-
-def _load_input(path, target_hz=None):
-    """Return a dict with keys: data (n_ch, n_samples float32), frequency, channels, meta.
-
-    A registered io_loader plugin that matches `path` is tried FIRST (so custom
-    formats read correctly and load-time decimation to `target_hz` applies);
-    built-in MNE/npz/csv/pkl/nwb branches are the fallback."""
-    p = Path(path)
-    ext = p.suffix.lower()
-
-    _plugin_load, _plugin_name = _discover_io_plugin(p)
-    if _plugin_load is not None:
-        _res = _call_plugin_load(_plugin_load, p, target_hz)
-        if isinstance(_res, dict) and "data" in _res:
-            _res.setdefault("meta", {{}}).setdefault("loaded_by_plugin", _plugin_name)
-            return _res
-        # Plugin returned something unusable — fall through to built-ins.
-
-    if ext in _MNE_EXTS or (p.is_dir() and p.suffix == ".ds"):
-        import mne
-        raw = mne.io.read_raw(str(p), preload=True, verbose="ERROR")
-        _meta = {{"format": "mne", "source_file": str(p)}}
-        # Carry channel types (drop_bads scaling / QC) and annotations
-        # (event markers) so per-file operators like reject_by_labels can
-        # act on them at runtime — mirrors io/loader.py.
-        try:
-            _meta["ch_types"] = list(raw.get_channel_types())
-        except Exception:
-            pass
-        # MNE gives SI base units: V for electrical, T for magnetic channels
-        # (amplitude thresholds with a unit suffix are converted to these).
-        _ct_set = {{str(t).lower() for t in _meta.get("ch_types") or []}}
-        if _ct_set & {{"eeg", "eog", "ecg", "seeg", "ecog", "emg", "bio", "stim", "misc", "dbs"}}:
-            _meta["data_unit"] = "V"
-        elif _ct_set & {{"mag", "grad"}}:
-            _meta["data_unit"] = "T"
-        else:
-            _meta["data_unit"] = "unknown"
-        if raw.annotations is not None and len(raw.annotations) > 0:
-            _meta["annotations"] = {{
-                "onset": raw.annotations.onset.tolist(),
-                "duration": raw.annotations.duration.tolist(),
-                "description": list(raw.annotations.description),
-            }}
-        return {{
-            "data": raw.get_data().astype(np.float32),
-            "frequency": float(raw.info["sfreq"]),
-            "channels": list(raw.ch_names),
-            "meta": _meta,
-            "_mne_info": raw.info,
-        }}
-    if ext in (".npz", ".npy"):
-        npz = np.load(str(p), allow_pickle=True)
-        if ext == ".npy":
-            arr = np.asarray(npz, dtype=np.float32)
-            if arr.ndim == 1:
-                arr = arr[None, :]
-            fs = 1.0
-            ch = ["Ch{{}}".format(i) for i in range(arr.shape[0])]
-        else:
-            arr = np.asarray(npz["data"] if "data" in npz.files else npz[npz.files[0]], dtype=np.float32)
-            fs = float(npz["frequency"]) if "frequency" in npz.files else 1.0
-            ch = list(npz["channels"]) if "channels" in npz.files else ["Ch{{}}".format(i) for i in range(arr.shape[0])]
-        return {{"data": arr, "frequency": fs, "channels": ch, "meta": {{"format": "npz", "source_file": str(p)}}}}
-    if ext in (".csv", ".tsv"):
-        import csv as _csv
-        delim = "\\t" if ext == ".tsv" else ","
-        with open(str(p), "r", encoding="utf-8", errors="replace") as f:
-            reader = _csv.reader(f, delimiter=delim)
-            rows = list(reader)
-        if not rows:
-            raise ValueError("CSV empty: {{}}".format(p))
-        header = rows[0]
-        try:
-            [float(x) for x in header]
-            data_rows = rows
-            channels = ["Ch{{}}".format(i) for i in range(len(header))]
-        except ValueError:
-            channels = [h.strip() for h in header]
-            data_rows = rows[1:]
-        arr = np.array(
-            [[float(x) if x.strip() not in ("", "nan", "NaN") else np.nan for x in r] for r in data_rows],
-            dtype=np.float32,
-        )
-        # CSV layout: rows=samples, cols=channels → transpose to (n_ch, n_samples)
-        arr = arr.T if arr.ndim == 2 else arr[None, :]
-        return {{"data": arr, "frequency": 1.0, "channels": channels[: arr.shape[0]], "meta": {{"format": "csv", "source_file": str(p)}}}}
-    if ext in (".pkl", ".pickle"):
-        with open(str(p), "rb") as f:
-            d = pickle.load(f)
-        return {{
-            "data": np.asarray(d["data"], dtype=np.float32),
-            "frequency": float(d.get("frequency", 1.0)),
-            "channels": list(d.get("channels", ["Ch{{}}".format(i) for i in range(np.asarray(d["data"]).shape[0])])),
-            "meta": d.get("meta", {{"format": "pkl", "source_file": str(p)}}),
-        }}
-    if ext == ".nwb":
-        try:
-            from pynwb import NWBHDF5IO
-        except ImportError:
-            import subprocess as _sp_nwb, sys as _sys_nwb, os as _os_nwb
-            if _os_nwb.environ.get("EASYBCI_DISABLE_LAZY_INSTALLS") == "1":
-                raise
-            _sp_nwb.check_call([_sys_nwb.executable, "-m", "pip", "install", "pynwb==3.1.3", "hdmf==4.3.1"])
-            from pynwb import NWBHDF5IO
-        with NWBHDF5IO(str(p), "r") as _io_nwb:
-            _nwb = _io_nwb.read()
-            _es_name = "preprocessed" if "preprocessed" in _nwb.acquisition else next(iter(_nwb.acquisition))
-            _es = _nwb.acquisition[_es_name]
-            _dset_v = _es.data
-            _fs = float(_es.rate)
-            # Zero-copy memmap onto the contiguous HDF5 region (chunks/compression
-            # None, float32); falls back to a full read for older chunked files.
-            _mm_v = None
-            try:
-                _off_v = _dset_v.id.get_offset()
-                if (_off_v is not None and _dset_v.chunks is None
-                        and _dset_v.compression is None
-                        and _dset_v.dtype == np.dtype("float32")):
-                    _mm_v = np.memmap(str(p), dtype=np.float32, mode="r",
-                                      offset=int(_off_v), shape=tuple(_dset_v.shape))
-            except Exception:
-                _mm_v = None
-            _data_arr = _mm_v.T if _mm_v is not None else np.asarray(_dset_v[:]).T.astype(np.float32)
-            try:
-                _df = _nwb.electrodes.to_dataframe()
-                _ch_names_v = list(_df["channel_name"]) if "channel_name" in _df.columns else ["Ch{{}}".format(i) for i in range(_data_arr.shape[0])]
-            except Exception:
-                _ch_names_v = ["Ch{{}}".format(i) for i in range(_data_arr.shape[0])]
-        return {{"data": _data_arr, "frequency": _fs, "channels": _ch_names_v, "meta": {{"format": "nwb", "source_file": str(p)}}}}
-    raise ValueError("Unsupported input format: {{}}".format(p))
+{raw_input_block}
 
 
 # --------------------------------------------------------------------------
@@ -653,74 +544,6 @@ def _apply_chunked_filter_inplace(data, sfreq, kind, params, budget_mb=None,
     return data
 
 
-def _to_mne_raw(d):
-    """Build an in-memory mne.io.RawArray from a data_dict."""
-    import mne
-    info = d.get("_mne_info")
-    if info is None:
-        ch_names = list(d["channels"])
-        _meta_types = (d.get("meta") or {{}}).get("ch_types")
-        if isinstance(_meta_types, list) and len(_meta_types) == len(ch_names):
-            ch_types = _meta_types
-        else:
-            ch_types = "eeg"
-        info = mne.create_info(ch_names=ch_names, sfreq=float(d["frequency"]), ch_types=ch_types)
-    raw = mne.io.RawArray(np.asarray(d["data"], dtype=np.float64), info, verbose="ERROR")
-    return raw
-
-
-def _from_mne_raw(raw, prev_meta):
-    meta = dict(prev_meta)
-    # Refresh ch_types from the raw so it always matches raw.ch_names — an MNE
-    # op that drops/reorders channels would otherwise leave a stale ch_types
-    # and trip the NWB writer's length check.
-    try:
-        meta["ch_types"] = list(raw.get_channel_types())
-    except Exception:
-        meta.pop("ch_types", None)
-    return {{
-        "data": raw.get_data().astype(np.float32),
-        "frequency": float(raw.info["sfreq"]),
-        "channels": list(raw.ch_names),
-        "meta": meta,
-        "_mne_info": raw.info,
-    }}
-
-
-def _detect_powerline_hz(data, fs):
-    """Detect mains frequency + harmonics from this file's PSD.
-
-    Mirrors easybci deep_inspect._psd_summary: 48-62 Hz band, peak must be
-    >6 dB above the median floor; harmonics ×2/3/4 under Nyquist. Returns a
-    list of notch frequencies (base + harmonics) or [] when none detected.
-    """
-    from scipy.signal import welch
-    arr = np.asarray(data, dtype=np.float64)
-    if arr.ndim != 2 or fs <= 0 or arr.shape[1] < int(fs * 4):
-        return []
-    nperseg = max(64, int(fs / 0.5))
-    avg = arr.mean(axis=0)
-    freqs, pxx = welch(avg, fs=fs, nperseg=min(nperseg, len(avg)))
-    pxx_db = 10 * np.log10(pxx + 1e-20)
-    median_db = float(np.median(pxx_db))
-    band = (freqs >= 48) & (freqs <= 62)
-    if not band.any():
-        return []
-    idx = int(np.argmax(pxx_db[band]))
-    peak_hz = float(freqs[band][idx])
-    if float(pxx_db[band][idx] - median_db) <= 6.0:
-        return []
-    out = [peak_hz]
-    for k in (2, 3, 4):
-        h = peak_hz * k
-        if h >= freqs[-1]:
-            break
-        i = int(np.argmin(np.abs(freqs - h)))
-        if pxx_db[i] - median_db > 6.0:
-            out.append(round(float(freqs[i]), 1))
-    return out
-
-
 def op_notch(d, param):
     """Notch filter. param='auto' detects this file's mains freq + harmonics
     at runtime (per-file power-line detection); a numeric param notches that
@@ -803,6 +626,11 @@ def op_bandpass(d, param):
     sfreq = d["frequency"]
     if hi is not None and hi >= sfreq / 2:
         hi = None
+    if lo is not None and lo <= 0:
+        lo = None                       # a 0 Hz lower edge is no high-pass, not "skip the filter"
+    if lo is not None and hi is not None and lo >= hi:
+        raise ValueError(f"bandpass:{{param}}: the lower edge {{lo}} Hz is not below the upper edge "
+                         f"{{hi}} Hz (upper edges at or above Nyquist {{sfreq / 2}} Hz are dropped)")
     if lo is None and hi is None:
         return d
     force_mne = (_os.environ.get("EASYBCI_FILTER_MODE") or "").lower() == "mne"
@@ -892,11 +720,12 @@ def op_car(d):
 
 
 def op_ica(d, param):
-    """FastICA artifact removal (``ica`` / ``ica:eog`` / ``ica:eog,ecg`` /
-    ``ica:eog,<ch>,...``).
+    """ICA artifact removal (``ica`` / ``ica:eog`` / ``ica:eog,ecg`` /
+    ``ica:eog,<ch>,...`` / ``ica:infomax,eog``).
 
-    Tokens other than ``eog`` / ``ecg`` name the ocular reference channels
-    explicitly. n_components is bounded by the effective data rank (car /
+    A token in ``_ICA_METHODS`` picks the decomposition (default fastica;
+    picard falls back to fastica when python-picard is missing). Other tokens
+    than ``eog`` / ``ecg`` name the ocular reference channels explicitly. n_components is bounded by the effective data rank (car /
     earlier ICA remove dimensions). The EOG reference is resolved by
     ``resolve_eog_reference``: explicit names → EOG channels → frontal-pole
     / AF proxy (correlation ≥ ``_ICA_PROXY_CORR``; frontal EEG shared with
@@ -906,9 +735,21 @@ def op_ica(d, param):
     """
     import mne
     tokens = [s.strip() for s in (param or "").split(",") if s.strip()]
+    methods = [t.lower() for t in tokens if t.lower() in _ICA_METHODS]
+    tokens = [t for t in tokens if t.lower() not in _ICA_METHODS]
     target_labels = [t.lower() for t in tokens if t.lower() in ("eog", "ecg")] or ["eog"]
     explicit_refs = [t for t in tokens if t.lower() not in ("eog", "ecg")]
     meta_in = d.get("meta") or {{}}
+    warn_meta = dict(meta_in)
+    method = methods[0] if methods else "fastica"
+    if len(set(methods)) > 1:
+        _warn_meta(warn_meta, "[ica] several methods requested {{}}; using {{}}".format(methods, method))
+    if method == "picard":
+        try:
+            import picard  # noqa: F401
+        except ImportError:
+            _warn_meta(warn_meta, "[ica] picard requested but python-picard is not installed; fastica used")
+            method = "fastica"
     channels = [str(c) for c in d.get("channels") or []]
     ch_types = meta_in.get("ch_types")
     if not isinstance(ch_types, list) or len(ch_types) != len(channels):
@@ -923,14 +764,15 @@ def op_ica(d, param):
     rank = int(rk["rank"]) if rk.get("status") == "ok" else len(_fit)
     n_components = max(1, min(rank, 20))
     ica = mne.preprocessing.ICA(
-        n_components=n_components, method="fastica", random_state=EASYBCI_SEED,
+        n_components=n_components, method=method, random_state=EASYBCI_SEED,
         max_iter=500, verbose="ERROR",
+        # infomax as EEGLAB runs it (extended: sub-Gaussian sources too)
+        fit_params={{"extended": True}} if method == "infomax" else None,
     )
     ica.fit(raw, verbose="ERROR")
-    info = {{"applied": False, "n_components": int(n_components), "rank_before": rank,
+    info = {{"applied": False, "method": "extended_infomax" if method == "infomax" else method, "n_components": int(n_components), "rank_before": rank,
              "targets": target_labels, "excluded": [], "eog_reference": None,
              "eog_reference_source": None}}
-    warn_meta = dict(meta_in)
     bad = []
     if "eog" in target_labels:
         _ref = resolve_eog_reference(channels, ch_types, explicit=explicit_refs)
@@ -994,8 +836,8 @@ def op_ica(d, param):
     out["meta"]["ica_excluded"] = list(ica.exclude)
     if ica.exclude:
         note_rank_reducer(out, "ica", len(ica.exclude), channels=[channels[i] for i in _fit])
-    print("[ica] {{}} component(s), excluded {{}} (reference: {{}})".format(
-        n_components, ica.exclude, info["eog_reference_source"]))
+    print("[ica] {{}} {{}} component(s), excluded {{}} (reference: {{}})".format(
+        n_components, method, ica.exclude, info["eog_reference_source"]))
     return out
 
 
@@ -1020,9 +862,6 @@ def op_drop_bads(d, param):
     channels = list(d["channels"])
     if data.ndim != 2 or data.shape[0] == 0:
         return dict(d)
-    std = np.nanstd(data, axis=1)
-    nan_frac = np.isnan(data).mean(axis=1)
-
     _meta_in = d.get("meta") or {{}}
     _declared = {{}}
     _decl_reasons = _meta_in.get("bad_channel_reasons") or {{}}
@@ -1042,48 +881,14 @@ def op_drop_bads(d, param):
     if _unknown_param:
         print("[drop_bads] WARNING: requested channel(s) not present: {{}}".format(
             _unknown_param), file=sys.stderr)
-    reasons = {{}}
-
     ch_types = (d.get("meta") or {{}}).get("ch_types")
     if not isinstance(ch_types, list) or len(ch_types) != len(channels):
         ch_types = None
-
-    # Build per-group median std for variance-outlier thresholds. Declared-bad
-    # channels are excluded so an open electrode cannot skew the reference.
-    _ok_ref = [i for i, c in enumerate(channels) if c not in _declared]
-    if ch_types is not None:
-        groups = {{}}
-        for i in _ok_ref:
-            groups.setdefault(ch_types[i], []).append(i)
-        group_median = {{}}
-        for ct, indices in groups.items():
-            finite = [std[i] for i in indices if np.isfinite(std[i]) and std[i] > 0]
-            group_median[ct] = float(np.median(finite)) if finite else 0.0
-    else:
-        group_median = None
-    _ref_std = std[_ok_ref] if _ok_ref else std
-    _ref_std = _ref_std[np.isfinite(_ref_std) & (_ref_std > 0)]
-    _global_med = float(np.median(_ref_std)) if _ref_std.size else 0.0
-
-    keep = []
-    dropped = []
-    for i, ch in enumerate(channels):
-        if ch in _declared:
-            dropped.append(ch); reasons[ch] = _declared[ch]; continue
-        if nan_frac[i] > 0.5 or not np.isfinite(std[i]) or std[i] == 0:
-            dropped.append(ch)
-            reasons[ch] = "nan_or_flat"
-            continue
-        if group_median is not None:
-            ct = ch_types[i]
-            med = group_median.get(ct, 0.0)
-        else:
-            med = _global_med
-        if med > 0 and (std[i] < med * 0.1 or std[i] > med * 10):
-            dropped.append(ch)
-            reasons[ch] = "variance_outlier:{{:.1f}}x_median".format(std[i] / med)
-            continue
-        keep.append(i)
+    # The dataset scan already judged these channels across all files; a second
+    # per-file statistical pass would drop channels the dataset set keeps.
+    _from_scan = bool(_meta_in.get("bads_from_dataset_qc"))
+    keep, dropped, reasons = _find_bad_channels(data, channels, ch_types, _declared,
+                                                stats=not _from_scan)
     if not keep:
         return dict(d)
     kept_data = data[keep, :].astype(np.float32)
@@ -1120,7 +925,7 @@ def op_drop_bads(d, param):
         out["meta"]["nan_interpolated_channels"] = list(
             out["meta"].get("nan_interpolated_channels", [])
         ) + nan_cleaned
-    out.pop("_mne_info", None)  # channel set changed; rebuild on next op
+    out = _carry_info(d, out)  # channel set changed; keep positions of the kept ones
     return out
 
 
@@ -1136,25 +941,13 @@ def op_drop_nondata_channels(d, param):
     mode = (param or "data_only").strip().lower()
     channels = list(d["channels"])
     data = np.asarray(d["data"])
-    marker_pat = _re.compile(r"^(trig|trigger|marker|markers|status|stim|stimulus|event|events)$", _re.IGNORECASE)
-    physio_pat = _re.compile(r"^(eog|veog|heog|ecg|ekg|emg|emg\\d*|gsr|edr|temp|temperature|resp|respiration|pulse|spo2)\\b", _re.IGNORECASE)
     _ct_in = (d.get("meta") or {{}}).get("ch_types")
-    types = ([str(t).lower() for t in _ct_in]
-             if isinstance(_ct_in, list) and len(_ct_in) == len(channels) else [None] * len(channels))
-    e_num = _er_e_numbered([electrode_label(c) for c in channels])
     keep = []
     dropped = []
     reasons = {{}}
-    for i, ch in enumerate(channels):
-        if marker_pat.match(ch):
-            dropped.append(ch); reasons[ch] = "marker_channel"; continue
-        if mode == "data_only":
-            if physio_pat.match(ch):
-                dropped.append(ch); reasons[ch] = "physio_name"; continue
-            if is_eog_channel(ch, types[i], e_num):
-                dropped.append(ch); reasons[ch] = "eog_channel"; continue
-            if types[i] in ("eog", "ecg", "emg", "stim", "resp"):
-                dropped.append(ch); reasons[ch] = "channel_type:" + types[i]; continue
+    for i, (ch, why) in enumerate(zip(channels, nondata_reasons(channels, _ct_in, mode))):
+        if why:
+            dropped.append(ch); reasons[ch] = why; continue
         keep.append(i)
     if not keep:
         return dict(d)
@@ -1169,7 +962,7 @@ def op_drop_nondata_channels(d, param):
     _ct = out["meta"].get("ch_types")
     if isinstance(_ct, list) and len(_ct) == len(channels):
         out["meta"]["ch_types"] = [_ct[i] for i in keep]
-    out.pop("_mne_info", None)
+    out = _carry_info(d, out)
     return out
 
 
@@ -1312,18 +1105,13 @@ def op_fill_nan(d, param):
     return out
 
 
-def _warn_meta(meta, msg):
-    """Record a warning that pipeline_status / the QC report surface."""
-    meta["pipeline_warnings"] = list(meta.get("pipeline_warnings") or []) + [msg]
-    print("WARN " + msg, file=sys.stderr)
-
-
-_REGRESS_TARGET_TYPES = {{"eeg", "mag", "grad", "seeg", "ecog"}}
 # EOG detection against a frontal proxy or explicitly named scalp channels:
 # correlation with the reference, not the default z-score — such channels
 # carry real EEG, so the z criterion is unstable (0 or 2 components on the
 # same recording).
 _ICA_PROXY_CORR = 0.6
+# Decompositions op_ica accepts as a step token (``ica:infomax,eog``).
+_ICA_METHODS = ("fastica", "infomax", "picard")
 
 
 def op_regression_eog(d, param):
@@ -1481,16 +1269,6 @@ def _parse_bad_segments_param(param):
     return cfg
 
 
-def _to_original_seconds(t, prior):
-    """Map a time on the current (excised) timeline back to the original one."""
-    for a, b in prior:
-        if a <= t:
-            t += b - a
-        else:
-            break
-    return t
-
-
 def op_reject_bad_segments(d, param):
     """Detect gross-artifact spans of the continuous signal.
 
@@ -1544,7 +1322,7 @@ def op_reject_bad_segments(d, param):
     pad = max(int(round(float(cfg["pad"]) * fs)), 0)
     spans = []
     if bad.any():
-        flip = np.diff(np.concatenate(([0], bad.astype(np.int8), [0])))
+        flip = np.diff(np.concatenate(([0], bad.astype(np.int32), [0])))
         starts = np.flatnonzero(flip == 1)
         stops = np.flatnonzero(flip == -1)
         for a, b in zip(starts, stops):
@@ -1578,21 +1356,7 @@ def op_reject_bad_segments(d, param):
             [round(_to_original_seconds(a / fs, prior), 6),
              round(_to_original_seconds(b / fs, prior), 6)] for a, b in spans]
         return out
-    keep = np.ones(n, dtype=bool)
-    for a, b in spans:
-        keep[a:b] = False
-    new_ivs = [[round(_to_original_seconds(a / fs, prior), 6),
-                round(_to_original_seconds(b / fs, prior), 6)] for a, b in spans]
-    merged = []
-    for a, b in sorted([list(iv) for iv in prior] + new_ivs):
-        if merged and a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    out["data"] = data[:, keep]
-    meta["rejected_intervals"] = merged
-    meta["rejected_samples"] = int(meta.get("rejected_samples") or 0) + n_bad
-    meta["rejected_seconds"] = round(float(meta.get("rejected_seconds") or 0.0) + n_bad / fs, 3)
+    _excise_spans(out, data, spans, fs)
     out.pop("_mne_info", None)  # sample count changed; rebuild on next op
     return out
 
@@ -1778,6 +1542,8 @@ def op_mua_binning(d, param):
     return out
 
 
+{ops_block}
+
 _OPS = {{
     "notch": op_notch,
     "bandpass": op_bandpass,
@@ -1794,6 +1560,34 @@ _OPS = {{
     "reject_by_labels": op_reject_by_labels,
     "threshold_spike": op_threshold_spike,
     "mua_binning": op_mua_binning,
+    "detect_bads": op_detect_bads,
+    "mark_bads": op_mark_bads,
+    "set_montage": op_set_montage,
+    "interpolate_bads": op_interpolate_bads,
+    "pick_channels": op_pick_channels,
+    "equalize_channels": op_equalize_channels,
+    "minmax_scale": op_minmax_scale,
+    "detect_artifact_spans": op_detect_artifact_spans,
+    "interpolate_artifact": op_interpolate_artifact,
+    "asr": op_asr,
+    "ssp_eog": op_ssp_eog,
+    "ssp_ecg": op_ssp_ecg,
+    "overlap_regression": op_overlap_regression,
+    "zapline": op_zapline,
+    "comb_filter": op_comb_filter,
+    "detrend": op_detrend,
+    "smooth": op_smooth,
+    "bipolar_ref": op_bipolar_ref,
+    "derive_bipolar_channel": op_derive_bipolar_channel,
+    "reref_channels": op_reref_channels,
+    "mastoid_reference": op_mastoid_reference,
+    "laplacian_ref": op_laplacian_ref,
+    "maxwell_filter": op_maxwell_filter,
+    "ctf_grad_comp": op_ctf_grad_comp,
+    "optical_density": op_optical_density,
+    "modified_beer_lambert": op_modified_beer_lambert,
+    "short_separation_regression": op_short_separation_regression,
+    "crop": op_crop,
 }}
 
 _NO_PARAM_OPS = {{"car"}}
@@ -1818,6 +1612,27 @@ def _apply_step(d, step):
     if op_name in _NO_PARAM_OPS:
         return fn(d)
     return fn(d, param)
+
+
+# Steps that clean NaN themselves; when one runs first the guard stays out.
+_NAN_HANDLERS = {{"fill_nan", "drop_bads"}}
+
+
+def _guard_non_finite(d, steps):
+    """Interpolate NaN / Inf before the first step unless the plan does it first.
+
+    Filters and ICA spread a single non-finite sample to every channel, so a
+    plan whose NaN handling comes later (or never) would fail mid-chain."""
+    first = steps[0].split(":", 1)[0].strip() if steps else ""
+    if first in _NAN_HANDLERS:
+        return d
+    n_bad = int((~np.isfinite(np.asarray(d["data"]))).sum())
+    if not n_bad:
+        return d
+    out = op_fill_nan(d, "linear")
+    _warn_meta(out["meta"], "[pipeline] {{}} non-finite sample(s) and no fill_nan / drop_bads "
+               "runs first — interpolated linearly before the first step".format(n_bad))
+    return out
 
 
 def _resample_target_from_steps(steps):
@@ -1856,8 +1671,8 @@ def _load_inputs(work_dir, argv):
 
     Multi-input mode: ``<work_dir>/middle_process/inputs_routing.json`` exists
     → return its ``inputs`` array verbatim. Each entry carries
-    ``(data_path, stem_safe, subject_id, session_id, file_id,
-    override_script)`` — downstream code uses these directly, NEVER re-deriving
+    ``(data_path, stem_safe, subject_id, session_id, file_id, bad_channels,
+    bad_channel_reasons)`` — downstream code uses these directly, NEVER re-deriving
     identity from the file stem.
 
     Legacy single-input mode: routing table absent → build one entry from the
@@ -1887,7 +1702,6 @@ def _load_inputs(work_dir, argv):
         "subject_id": stem,
         "session_id": _session_id_from_path(legacy_input),
         "file_id": "legacy",
-        "override_script": None,
     }}]
 
 
@@ -2081,33 +1895,32 @@ def _gate_release(token):
 {eog_reference_block}
 
 TRIAL_REJECT = {trial_reject_repr}
+BASELINE = {baseline_repr}
 EPOCH_WINDOW = {epoch_window_repr}
 FALLBACK_EPOCH_WINDOW = {fallback_epoch_window_repr}
+# Which events are trials and their class ({{event: class}}); None = every non-artifact event.
+TRIAL_LABELS = {trial_labels_repr}
+# Signal unit stated by the dataset documentation; used when the loader cannot tell.
+DECLARED_DATA_UNIT = {declared_data_unit_repr}
 
 
-def _read_sidecar_events(path):
-    """Sidecar events (BIDS events.tsv or legacy csv) -> annotations dict."""
-    import csv as _csv
-    delim = "\\t" if str(path).lower().endswith((".tsv", ".tab")) else ","
-    onset, duration, desc = [], [], []
-    with open(path, "r", encoding="utf-8") as f:
-        for row in _csv.DictReader(f, delimiter=delim):
-            t = row.get("onset") or row.get("time_s")
-            if t in (None, "", "n/a"):
-                continue
-            try:
-                onset.append(float(t))
-            except ValueError:
-                continue
-            try:
-                duration.append(float(row.get("duration") or 0.0))
-            except ValueError:
-                duration.append(0.0)
-            lab = row.get("trial_type")
-            if lab in (None, "", "n/a"):
-                lab = row.get("value") or row.get("event_code") or "event"
-            desc.append(str(lab).strip())
-    return {{"onset": onset, "duration": duration, "description": desc}}
+def _write_raw_trial_scan(work_dir, file_id, d, inp, hull):
+    """Decoder-guided search: trial identity and candidate-independent hard
+    flags on the raw recording (window = the search's window hull)."""
+    meta = d.get("meta") or {{}}
+    fs = float(d.get("frequency") or 0.0)
+    data = d.get("data")
+    annotations, source = trial_annotations(meta, inp)
+    events, _n_excl = collect_trial_events(annotations, fs, int(data.shape[1]), TRIAL_LABELS)
+    window = [float(x) for x in str(hull).split(",")]
+    channels = list(d.get("channels") or [])
+    # Non-data channels (trigger, EOG, …) by the shared drop_nondata_channels rule.
+    nondata = [c for c, why in zip(channels, nondata_reasons(channels, meta.get("ch_types"))) if why]
+    trials = raw_trial_scan(data, fs, events, window, channels, meta.get("bad_channels") or [],
+                            ignore_channels=nondata)
+    out = Path(work_dir) / "middle_process" / "raw_trials__{{}}.json".format(file_id)
+    out.write_text(json.dumps({{"file_id": file_id, "events_source": source, "window": window,
+                               "frequency": fs, "trials": trials}}), encoding="utf-8")
 
 
 def _trial_qc(d, inp):
@@ -2122,17 +1935,8 @@ def _trial_qc(d, inp):
     if fs <= 0 or data is None or getattr(data, "ndim", 0) != 2:
         return None
     n_samples = int(data.shape[1])
-    source = "recording"
-    annotations = meta.get("annotations")
-    ev_path = inp.get("events_path")
-    if ev_path and Path(ev_path).is_file():
-        try:
-            annotations = _read_sidecar_events(ev_path)
-            source = "sidecar:" + Path(ev_path).name
-        except Exception as exc:
-            print("[trials] sidecar events unreadable ({{}}); using recording annotations".format(exc),
-                  file=sys.stderr)
-    events, n_excluded = collect_trial_events(annotations, fs, n_samples)
+    annotations, source = trial_annotations(meta, inp)
+    events, n_excluded = collect_trial_events(annotations, fs, n_samples, TRIAL_LABELS)
     if not events:
         return None
     events, n_in_excised = remap_after_excision(events, meta.get("rejected_intervals"))
@@ -2150,6 +1954,8 @@ def _trial_qc(d, inp):
         "frequency": fs,
         "channels": list(d.get("channels") or []),
     }}
+    if BASELINE is not None:
+        result["baseline"] = BASELINE
     if oob:
         print("[trials] WARNING: {{}} trial(s) fall outside the recording for window {{}}: {{}}".format(
             len(oob), window, oob[:20]), file=sys.stderr)
@@ -2355,6 +2161,25 @@ def _process_one(work_dir, inp, steps):
                 "write a misread output).".format(n_ch_in, _exp_nch, data_path))
 
         print("Steps: {{}}".format(steps))
+        # The plan's modality lets executors interpret loader channel types
+        # (e.g. an EDF ECoG recording typed as eeg).
+        data_dict.setdefault("meta", {{}}).setdefault("modality", "{modality}")
+        if DECLARED_DATA_UNIT and normalize_unit(data_dict["meta"].get("data_unit")) is None:
+            data_dict["meta"]["data_unit"] = DECLARED_DATA_UNIT
+            print("  data unit: {{}} (stated by the dataset documentation)".format(DECLARED_DATA_UNIT))
+        # Per-file bad channels decided by scan_dataset_quality (routing table).
+        _rb = inp.get("bad_channels") or []
+        if _rb:
+            _m = data_dict.setdefault("meta", {{}})
+            _m["bad_channels"] = sorted(set(_m.get("bad_channels") or []) | set(_rb))
+            _rr = dict(_m.get("bad_channel_reasons") or {{}})
+            _rr.update(inp.get("bad_channel_reasons") or {{}})
+            _m["bad_channel_reasons"] = _rr
+            _m["bads_from_dataset_qc"] = True
+        _scan_hull = _os.environ.get("EASYBCI_RAW_TRIAL_SCAN")
+        if _scan_hull:
+            _write_raw_trial_scan(work_dir, file_id, data_dict, inp, _scan_hull)
+        data_dict = _guard_non_finite(data_dict, steps)
         for step in steps:
             data_dict = _apply_step(data_dict, step)
 
@@ -2417,7 +2242,8 @@ def _process_one(work_dir, inp, steps):
             "success": True,
         }}
         _m_out = data_dict.get("meta", {{}})
-        for _k in ("regression_eog", "bad_segments", "clip", "ica", "pipeline_warnings"):
+        for _k in ("regression_eog", "bad_segments", "clip", "ica", "op_decisions",
+                   "pipeline_warnings"):
             if _m_out.get(_k):
                 status[_k] = _m_out[_k]
         if trial_result is not None:
@@ -2904,6 +2730,16 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
             )
         except Exception as _rk_exc:
             print("[nwb] WARNING: data rank not written: {}".format(_rk_exc), file=sys.stderr)
+    _unit_d = meta_d.get("data_unit") if isinstance(meta_d, _Mapping_nwb) else None
+    if _unit_d:
+        try:
+            nwb.add_scratch(
+                str(_unit_d),
+                name="easybci_data_unit",
+                description="EasyBCIdata signal unit of the preprocessed series",
+            )
+        except Exception as _un_exc:
+            print("[nwb] WARNING: data unit not written: {}".format(_un_exc), file=sys.stderr)
     if _bad_spans_s:
         try:
             nwb.add_scratch(
@@ -3026,6 +2862,11 @@ def _load_preprocessed_nwb(pre_nwb):
             _rank_d = _json_rk.loads(str(_nwb.get_scratch("easybci_data_rank")))
         except Exception:
             _rank_d = None
+        _unit_s = None
+        try:
+            _unit_s = str(_nwb.get_scratch("easybci_data_unit"))
+        except Exception:
+            _unit_s = None
         # Zero-copy memmap onto the contiguous HDF5 data region. get_offset()
         # returns None for chunked/compressed datasets → fall back to full read.
         try:
@@ -3054,6 +2895,8 @@ def _load_preprocessed_nwb(pre_nwb):
         _meta["bad_spans_s"] = _bad_sp
     if _rank_d:
         _meta["easybci_data_rank"] = _rank_d
+    if _unit_s:
+        _meta["data_unit"] = _unit_s
     return _data, _fs, _meta, _channels
 # --- end Preprocessed NWB loader ---
 '''
@@ -3078,11 +2921,10 @@ def canonicalize_steps_for_header(
       - notch-frequency override to the inspection-detected power-line peak
 
     It deliberately does NOT run :func:`_enforce_clean_output`. Goal-driven
-    channel-cleanup injection is a PLAN-CONSTRUCTION decision, applied exactly
-    once where the step list is authored (propose / batch), and thereafter the
+    channel-cleanup injection is a PLAN-CONSTRUCTION decision, applied where
+    the step list is authored (propose / revise / batch), and thereafter the
     stored step list is authoritative — codegen and the comparator render it
-    verbatim. Re-injecting here would (a) override a step the user removed via
-    ``revise_proposal`` and (b) reintroduce recompute drift.
+    verbatim. Re-injecting here would reintroduce recompute drift.
     """
     out = list(steps)
     out, _norm_notes = _normalize_steps(out)
@@ -3127,7 +2969,7 @@ def script_header_matches(script_path: Path, *, steps: List[Any], analysis_goal:
         from easybci_lib.tools.neural_processing.io.inspection_report import (
             load_inspection_report,
         )
-        _insp = script_path.parent.parent / "middle_process" / "inspection_report.json"
+        _insp = _work_dir_of(script_path) / "middle_process" / "inspection_report.json"
         if _insp.is_file():
             inspection_report = load_inspection_report(_insp).to_dict()
     except Exception:  # noqa: BLE001 — absent/unreadable report = no notch override
@@ -3203,8 +3045,19 @@ def split_epoch_stage_steps(
         if isinstance(s, str) and _step_op(s) == "reject_epochs":
             cfg = _trial_reject.parse_trial_reject_param(_step_param(s), warnings)
             continue
+        if isinstance(s, str) and _step_op(s) == "baseline_correct":
+            continue
         cont.append(s)
     return cont, cfg
+
+
+def baseline_config_from_steps(steps: List[Any]) -> Optional[Dict[str, Any]]:
+    """Config of the first ``baseline_correct`` step (applied to the AI_ready
+    epochs by build_ai_ready.py), or None."""
+    for s in steps:
+        if isinstance(s, str) and _step_op(s) == "baseline_correct":
+            return _baseline.parse_baseline_param(_step_param(s))
+    return None
 
 
 def generate_pipeline_script(
@@ -3216,6 +3069,8 @@ def generate_pipeline_script(
     inspection_report: Dict[str, Any] | None = None,
     epoch_window: Optional[List[float]] = None,
     fallback_segment_duration: float = 2.0,
+    declared_data_unit: Optional[str] = None,
+    trial_labels: Optional[Dict[str, str]] = None,
 ) -> str:
     """Generate the canonical pipeline.py script.
 
@@ -3258,6 +3113,7 @@ def generate_pipeline_script(
         except (TypeError, ValueError, IndexError):
             _ew = None
     body = _PIPELINE_SCRIPT_TEMPLATE.format(
+        blas_lock=_blas_lock_source("_os"),
         steps_repr=repr(steps_list),
         run_steps_repr=repr(run_steps),
         analysis_goal=analysis_goal,
@@ -3266,12 +3122,17 @@ def generate_pipeline_script(
         already_done_helper=_ALREADY_DONE_HELPER_SRC,
         trial_reject_block=_trial_reject.inline_source(),
         data_rank_block=_data_rank.inline_source(),
+        ops_block=_ops.inline_all(),
+        raw_input_block=_raw_input.inline_source(),
         amplitude_units_block=_amplitude_units.inline_source(),
         eog_reference_block=_eog_reference.inline_source(),
         rank_ch_type=_data_rank.default_ch_type(modality),
         trial_reject_repr=repr(trial_reject_cfg),
+        baseline_repr=repr(baseline_config_from_steps(steps_list)),
         epoch_window_repr=repr(_ew),
         fallback_epoch_window_repr=repr((-0.2, float(fallback_segment_duration))),
+        declared_data_unit_repr=repr(declared_data_unit),
+        trial_labels_repr=repr(dict(trial_labels) if trial_labels else None),
     )
     hints = _format_inspection_hints(inspection_report)
     if hints:
@@ -3305,6 +3166,7 @@ import random as _random
 import sys
 from pathlib import Path
 
+{blas_lock}
 import numpy as np
 
 EASYBCI_SEED = 42
@@ -3325,120 +3187,7 @@ _QC_THRESHOLDS = {{
 }}
 _THR = _QC_THRESHOLDS.get(_SCENARIO, _QC_THRESHOLDS["research"])
 
-_MNE_EXTS = {{
-    ".fif", ".edf", ".bdf", ".set", ".ds", ".cnt", ".gdf",
-    ".vhdr", ".vmrk", ".eeg", ".cdt", ".mff", ".sqd", ".con",
-}}
-
-
-def _qc_easybci_home():
-    import os
-    h = os.environ.get("EASYBCI_HOME")
-    return Path(h) if h else (Path.home() / ".easybci")
-
-
-def _qc_discover_io_plugin(path):
-    """First registered io_loader plugin whose matches(path) is True (see
-    pipeline.py _discover_io_plugin). Ensures qc.py reads the raw side the same
-    way pipeline.py did — same custom loader, same load-time decimation.
-    Scans repo-local ``code/io_loaders/`` first, then the machine-global dir."""
-    import importlib.util as _ilu
-    _dirs = []
-    _self = globals().get("__file__")
-    if _self:
-        _dirs.append(Path(_self).resolve().parent / "io_loaders")
-    _dirs.append(_qc_easybci_home() / "io_loaders")
-    for d in _dirs:
-        if not d.is_dir():
-            continue
-        for py in sorted(d.glob("*.py")):
-            if py.name.startswith("_"):
-                continue
-            _mod_name = "_ebci_qcio_" + py.stem
-            try:
-                spec = _ilu.spec_from_file_location(_mod_name, str(py))
-                mod = _ilu.module_from_spec(spec)
-                sys.modules[_mod_name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                    matches = getattr(mod, "matches", None)
-                    load = getattr(mod, "load", None)
-                    if callable(matches) and callable(load) and bool(matches(str(path))):
-                        return load, py.stem
-                finally:
-                    sys.modules.pop(_mod_name, None)
-            except Exception:
-                continue
-    return None, None
-
-
-def _load_input(path, target_hz=None):
-    p = Path(path)
-    ext = p.suffix.lower()
-
-    _pl, _pn = _qc_discover_io_plugin(p)
-    if _pl is not None:
-        import inspect as _insp
-        _kw = {{}}
-        if target_hz is not None:
-            try:
-                _pp = _insp.signature(_pl).parameters
-                if "target_hz" in _pp or any(
-                    x.kind == _insp.Parameter.VAR_KEYWORD for x in _pp.values()):
-                    _kw["target_hz"] = target_hz
-            except (ValueError, TypeError):
-                pass
-        _res = _pl(str(p), **_kw)
-        if isinstance(_res, dict) and "data" in _res:
-            return _res
-
-    if ext in _MNE_EXTS or (p.is_dir() and p.suffix == ".ds"):
-        import mne
-        raw = mne.io.read_raw(str(p), preload=True, verbose="ERROR")
-        return {{
-            "data": raw.get_data().astype(np.float32),
-            "frequency": float(raw.info["sfreq"]),
-            "channels": list(raw.ch_names),
-        }}
-    if ext in (".npz", ".npy"):
-        npz = np.load(str(p), allow_pickle=True)
-        if ext == ".npy":
-            arr = np.asarray(npz, dtype=np.float32)
-            if arr.ndim == 1:
-                arr = arr[None, :]
-            return {{"data": arr, "frequency": 1.0, "channels": ["Ch{{}}".format(i) for i in range(arr.shape[0])]}}
-        arr = np.asarray(npz["data"] if "data" in npz.files else npz[npz.files[0]], dtype=np.float32)
-        fs = float(npz["frequency"]) if "frequency" in npz.files else 1.0
-        ch = list(npz["channels"]) if "channels" in npz.files else ["Ch{{}}".format(i) for i in range(arr.shape[0])]
-        return {{"data": arr, "frequency": fs, "channels": ch}}
-    if ext in (".csv", ".tsv"):
-        import csv as _csv
-        delim = "\\t" if ext == ".tsv" else ","
-        with open(str(p), "r", encoding="utf-8", errors="replace") as f:
-            rows = list(_csv.reader(f, delimiter=delim))
-        header = rows[0]
-        try:
-            [float(x) for x in header]
-            data_rows = rows
-            channels = ["Ch{{}}".format(i) for i in range(len(header))]
-        except ValueError:
-            channels = [h.strip() for h in header]
-            data_rows = rows[1:]
-        arr = np.array(
-            [[float(x) if x.strip() not in ("", "nan", "NaN") else np.nan for x in r] for r in data_rows],
-            dtype=np.float32,
-        )
-        arr = arr.T if arr.ndim == 2 else arr[None, :]
-        return {{"data": arr, "frequency": 1.0, "channels": channels[: arr.shape[0]]}}
-    if ext in (".pkl", ".pickle"):
-        with open(str(p), "rb") as f:
-            d = pickle.load(f)
-        return {{
-            "data": np.asarray(d["data"], dtype=np.float32),
-            "frequency": float(d.get("frequency", 1.0)),
-            "channels": list(d.get("channels", [])),
-        }}
-    raise ValueError("Unsupported input format: {{}}".format(p))
+{raw_input_block}
 
 
 def _read_identity(work_dir):
@@ -3635,7 +3384,8 @@ def _write_report(qc_dir, session_id, subject_id, data_path, steps, metrics, ste
         payload["trial_rejection"] = trials
     if time_sep:
         payload["time_separability"] = time_sep
-    _notes = {{k: status[k] for k in ("regression_eog", "bad_segments", "clip", "ica", "pipeline_warnings")
+    _notes = {{k: status[k] for k in ("regression_eog", "bad_segments", "clip", "ica", "op_decisions",
+                                      "pipeline_warnings")
               if status.get(k)}}
     if _notes:
         payload["pipeline_notes"] = _notes
@@ -3717,6 +3467,13 @@ def _write_report(qc_dir, session_id, subject_id, data_path, steps, metrics, ste
             md.append("- ica: {{}} component(s), excluded {{}}; blink reference {{}} ({{}})".format(
                 _ica.get("n_components"), _ica.get("excluded"), _ica.get("eog_reference"),
                 _ica.get("eog_reference_source")))
+        for _op, _rec in sorted((_notes.get("op_decisions") or {{}}).items()):
+            if _rec.get("status") == "not_applied":
+                md.append("- {{}}: **not applied** ({{}}) — {{}}".format(
+                    _op, _rec.get("reason"), _rec.get("fix_hint")))
+            else:
+                md.append("- {{}}: {{}}".format(_op, ", ".join(
+                    "{{}}={{}}".format(k, v) for k, v in _rec.items() if k != "status") or "applied"))
         for w in _notes.get("pipeline_warnings") or []:
             md.append("- WARN: {{}}".format(w))
         md.append("")
@@ -4060,6 +3817,7 @@ def generate_qc_script_v2(
             steps_list = _override_notch_freq(steps_list, line_freq)
     band, notch = _consistency_band_from_steps(steps_list)
     body = _QC_SCRIPT_TEMPLATE.format(
+        blas_lock=_blas_lock_source("_os"),
         steps_repr=repr(steps_list),
         analysis_goal=analysis_goal,
         modality=modality,
@@ -4068,6 +3826,7 @@ def generate_qc_script_v2(
         already_done_helper=_ALREADY_DONE_HELPER_SRC,
         session_consistency_block=_session_consistency.inline_source(),
         time_separability_block=_time_separability.inline_source(),
+        raw_input_block=_raw_input.inline_source(),
         consistency_band_repr=repr(band),
         notch_hz_repr=repr(notch),
     )
@@ -4481,83 +4240,7 @@ _random.seed(EASYBCI_SEED)
 np.random.seed(EASYBCI_SEED)
 
 
-_MNE_EXTS = {{
-    ".fif", ".edf", ".bdf", ".set", ".ds", ".cnt", ".gdf",
-    ".vhdr", ".vmrk", ".eeg", ".cdt", ".mff", ".sqd", ".con",
-}}
-
-
-def _vis_easybci_home():
-    import os
-    h = os.environ.get("EASYBCI_HOME")
-    return Path(h) if h else (Path.home() / ".easybci")
-
-
-def _vis_discover_io_plugin(path):
-    """First registered io_loader plugin whose matches(path) is True."""
-    import importlib.util as _ilu
-    _dirs = []
-    _self = globals().get("__file__")
-    if _self:
-        _dirs.append(Path(_self).resolve().parent / "io_loaders")
-    _dirs.append(_vis_easybci_home() / "io_loaders")
-    for d in _dirs:
-        if not d.is_dir():
-            continue
-        for py in sorted(d.glob("*.py")):
-            if py.name.startswith("_"):
-                continue
-            _mod_name = "_ebci_visio_" + py.stem
-            try:
-                spec = _ilu.spec_from_file_location(_mod_name, str(py))
-                mod = _ilu.module_from_spec(spec)
-                sys.modules[_mod_name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                    matches = getattr(mod, "matches", None)
-                    load = getattr(mod, "load", None)
-                    if callable(matches) and callable(load) and bool(matches(str(path))):
-                        return load, py.stem
-                finally:
-                    sys.modules.pop(_mod_name, None)
-            except Exception:
-                continue
-    return None, None
-
-
-def _load_raw(path):
-    p = Path(path)
-    ext = p.suffix.lower()
-    _pl, _pn = _vis_discover_io_plugin(p)
-    if _pl is not None:
-        _res = _pl(str(p))
-        if isinstance(_res, dict) and "data" in _res:
-            return _res
-    if ext in _MNE_EXTS or (p.is_dir() and p.suffix == ".ds"):
-        import mne
-        raw = mne.io.read_raw(str(p), preload=True, verbose="ERROR")
-        return {{"data": raw.get_data().astype(np.float32),
-                 "frequency": float(raw.info["sfreq"]),
-                 "channels": list(raw.ch_names)}}
-    if ext in (".npz", ".npy"):
-        if ext == ".npy":
-            arr = np.asarray(np.load(str(p)), dtype=np.float32)
-            if arr.ndim == 1:
-                arr = arr[None, :]
-            return {{"data": arr, "frequency": 1.0,
-                     "channels": ["Ch{{}}".format(i) for i in range(arr.shape[0])]}}
-        npz = np.load(str(p), allow_pickle=True)
-        arr = np.asarray(npz["data"] if "data" in npz.files else npz[npz.files[0]], dtype=np.float32)
-        fs = float(npz["frequency"]) if "frequency" in npz.files else 1.0
-        ch = list(npz["channels"]) if "channels" in npz.files else ["Ch{{}}".format(i) for i in range(arr.shape[0])]
-        return {{"data": arr, "frequency": fs, "channels": ch}}
-    if ext in (".pkl", ".pickle"):
-        with open(str(p), "rb") as f:
-            d = pickle.load(f)
-        return {{"data": np.asarray(d["data"], dtype=np.float32),
-                 "frequency": float(d.get("frequency", 1.0)),
-                 "channels": list(d.get("channels", []))}}
-    raise ValueError("Unsupported raw format: {{}}".format(p))
+{raw_input_block}
 
 
 _QC_DPI = 300
@@ -4792,7 +4475,7 @@ def _vis_one(work_dir, inp):
     try:
         if not raw_path:
             raise ValueError("routing entry has no data_path; before/after skipped")
-        raw_d = _load_raw(raw_path)
+        raw_d = _load_input(raw_path)
         proc_d = {{"data": data, "frequency": fs, "channels": channels}}
         _plot_timeseries_before_after(raw_d, proc_d, ba_out)
         saved.append(ba_out.name)
@@ -4955,6 +4638,7 @@ def generate_vis_script(
         nwb_loader_block=_NWB_PREPROCESSED_LOADER_BLOCK,
         already_done_helper=_ALREADY_DONE_HELPER_SRC,
         session_consistency_fig_block=_SESSION_CONSISTENCY_FIG_BLOCK,
+        raw_input_block=_raw_input.inline_source(),
     )
     hints = _format_inspection_hints(inspection_report) if inspection_report else ""
     if hints:
@@ -4982,6 +4666,7 @@ import random as _random
 import sys
 from pathlib import Path
 
+{blas_lock}
 import numpy as np
 
 EASYBCI_SEED = 42
@@ -4995,6 +4680,59 @@ EVENTS_PRESENT = {events_present}
 LABEL_CONFIG = {label_config_repr}
 
 {data_rank_block}
+{baseline_block}
+{amplitude_units_block}
+
+TARGET_UNIT = {target_unit_repr}
+ALGORITHM = {algorithm_repr}
+# Input shape a deep decoder fixes (n_channels / n_times / sfreq_hz); None otherwise.
+EXPECTED_SHAPE = {expected_shape_repr}
+_UNIT_LABEL = {{"v": "V", "mv": "mV", "uv": "uV", "nv": "nV", "t": "T", "mt": "mT", "ut": "uT",
+               "nt": "nT", "pt": "pT", "ft": "fT"}}
+
+
+def _unit_fields(epochs, meta):
+    """Scale ``epochs`` to TARGET_UNIT (the decoder's input unit) when both units
+    are known; returns ``(epochs, payload_fields)``."""
+    raw_unit = (meta or {{}}).get("data_unit")
+    src = normalize_unit(raw_unit)
+    # Normalised data (e.g. after scale) has no physical unit — say so instead of "unknown".
+    unitless = str(raw_unit or "").strip().lower() == "unitless"
+    label = "unitless" if unitless else _UNIT_LABEL.get(src, "unknown")
+    if not TARGET_UNIT:
+        return epochs, {{"unit": label}}
+    if src is None:
+        factor, status = 1.0, "unitless" if unitless else "unit_unknown"
+    else:
+        factor, status = to_data_units(1.0, src, TARGET_UNIT)
+    if status != "converted":
+        print("[ai_ready] WARNING: data unit {{!r}} not converted to {{}} ({{}})".format(
+            raw_unit, TARGET_UNIT, status), file=sys.stderr)
+        return epochs, {{"unit": label, "unit_status": status}}
+    scaled = (np.asarray(epochs, dtype=np.float32) * np.float32(factor)).astype(np.float32, copy=False)
+    return scaled, {{"unit": _UNIT_LABEL.get(TARGET_UNIT, TARGET_UNIT), "unit_status": status}}
+
+
+def _check_shape(epochs, fs, channels):
+    """Refuse to deliver epochs that do not fit the decoder's fixed input."""
+    if not EXPECTED_SHAPE:
+        return
+    got = {{"n_channels": int(epochs.shape[1]) if epochs.ndim == 3 else None,
+           "n_times": int(epochs.shape[2]) if epochs.ndim == 3 else None,
+           "sfreq_hz": float(fs) if fs else None}}
+    bad = []
+    for key, want in EXPECTED_SHAPE.items():
+        if want is None:
+            continue
+        have = got.get(key)
+        tol = 1 if key == "n_times" else 1e-6
+        if have is None or abs(float(have) - float(want)) > tol:
+            bad.append("{{}}={{}} (decoder expects {{}})".format(key, have, want))
+    if bad:
+        raise ValueError("AI_ready does not fit {{}}: {{}}; channels delivered: {{}}. See "
+                         "dropped_channels in middle_process/pipeline_status*.json and revise the "
+                         "plan (revise_proposal).".format(ALGORITHM, "; ".join(bad), list(channels)))
+
 
 def _epochs_rank_fields(epochs, channels, meta):
     """``rank`` / ``rank_reason`` / ``rank_info`` for the pickle payload: the
@@ -5133,9 +4871,24 @@ def _remap_events_after_reject(events, rejected_intervals, fs):
     return out
 
 
+def _routing_path(work_dir):
+    env = _os.environ.get("EASYBCI_ROUTING_PATH")
+    return Path(env) if env else work_dir / "middle_process" / "inputs_routing.json"
+
+
+def _ai_ready_root(work_dir):
+    env = _os.environ.get("EASYBCI_AI_READY_OUT")
+    return Path(env) if env else work_dir / "preprocessed_output" / "AI_ready"
+
+
+def _status_dir(work_dir):
+    env = _os.environ.get("EASYBCI_AI_READY_OUT")
+    return Path(env) if env else work_dir / "middle_process"
+
+
 def _load_inputs(work_dir, argv):
     """Multi-input: read inputs_routing.json. Legacy: single argv-driven entry."""
-    routing = work_dir / "middle_process" / "inputs_routing.json"
+    routing = _routing_path(work_dir)
     if routing.is_file():
         try:
             data = json.loads(routing.read_text(encoding="utf-8"))
@@ -5223,7 +4976,7 @@ def _ai_ready_one(work_dir, inp):
 
     # AI_ready uses bare subject_id (no "sub-" prefix) — ML convention.
     epochs_path = (
-        work_dir / "preprocessed_output" / "AI_ready"
+        _ai_ready_root(work_dir)
         / sub_id / "ses-{{}}".format(ses) / "{{}}_epochs.pkl".format(stem)
     )
     if _already_done(epochs_path, __file__):
@@ -5256,17 +5009,29 @@ def _ai_ready_one(work_dir, inp):
     trials_d = meta.get("easybci_trials") if isinstance(meta, dict) else None
     if trials_d and trials_d.get("kept") is not None:
         kept = trials_d.get("kept") or []
-        win = [int(t["stop"]) - int(t["start"]) for t in kept]
+        emit_all = _os.environ.get("EASYBCI_EMIT_ALL_TRIALS") == "1"
+        # Decoder-guided search scores a fixed trial set whatever this
+        # candidate's trial rejection decided; ``kept`` records the decision.
+        trials = (sorted(kept + list(trials_d.get("rejected") or []), key=lambda t: int(t["trial_index"]))
+                  if emit_all else kept)
+        win = [int(t["stop"]) - int(t["start"]) for t in trials]
         n_win = min(win) if win else 0
         epochs = np.asarray(
-            [np.asarray(data[:, int(t["start"]):int(t["start"]) + n_win], dtype=np.float32) for t in kept],
+            [np.asarray(data[:, int(t["start"]):int(t["start"]) + n_win], dtype=np.float32) for t in trials],
             dtype=np.float32,
-        ).reshape(len(kept), data.shape[0], n_win)
-        labels = np.asarray([t["label"] for t in kept])
-        trial_index = np.asarray([int(t["trial_index"]) for t in kept], dtype=np.int64)
-        out_dir = work_dir / "preprocessed_output" / "AI_ready" / sub_id / "ses-{{}}".format(ses)
+        ).reshape(len(trials), data.shape[0], n_win)
+        labels = np.asarray([t["label"] for t in trials])
+        trial_index = np.asarray([int(t["trial_index"]) for t in trials], dtype=np.int64)
+        baseline_status = None
+        if trials_d.get("baseline") and trials_d.get("epoch_window"):
+            epochs, baseline_status = apply_baseline(
+                epochs, fs, float(trials_d["epoch_window"][0]), trials_d["baseline"])
+            print("[ai_ready] baseline_correct: {{}}".format(baseline_status))
+        out_dir = _ai_ready_root(work_dir) / sub_id / "ses-{{}}".format(ses)
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / "{{}}_epochs.pkl".format(stem)
+        epochs, _uf = _unit_fields(epochs, meta)
+        _check_shape(epochs, fs, channels)
         _rk = _epochs_rank_fields(epochs, channels, meta)
         payload = {{
             "epochs": epochs,
@@ -5276,7 +5041,16 @@ def _ai_ready_one(work_dir, inp):
             "trial_index": trial_index,
             "epoch_window": trials_d.get("epoch_window"),
             **_rk,
+            **_uf,
         }}
+        if baseline_status is not None:
+            payload["baseline"] = baseline_status
+        if ALGORITHM:
+            payload["algorithm"] = ALGORITHM
+        if emit_all:
+            kept_ids = {{int(t["trial_index"]) for t in kept}}
+            payload["kept"] = np.asarray([int(t) in kept_ids for t in trial_index.tolist()], dtype=bool)
+            payload["file_id"] = file_id
         with open(out_file, "wb") as f:
             pickle.dump(payload, f)
         rej = trials_d.get("rejection") or {{}}
@@ -5351,10 +5125,12 @@ def _ai_ready_one(work_dir, inp):
                     labels = np.asarray(labels)[_ok]
 
     # AI_ready uses bare subject_id (no "sub-" prefix) — ML convention.
-    out_dir = work_dir / "preprocessed_output" / "AI_ready" / sub_id / "ses-{{}}".format(ses)
+    out_dir = _ai_ready_root(work_dir) / sub_id / "ses-{{}}".format(ses)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / "{{}}_epochs.pkl".format(stem)
 
+    epochs, _uf = _unit_fields(epochs, meta)
+    _check_shape(epochs, fs, channels)
     _rk = _epochs_rank_fields(epochs, channels, meta)
     payload = {{
         "epochs": epochs,
@@ -5362,7 +5138,10 @@ def _ai_ready_one(work_dir, inp):
         "frequency": fs,
         "channels": channels,
         **_rk,
+        **_uf,
     }}
+    if ALGORITHM:
+        payload["algorithm"] = ALGORITHM
     with open(out_file, "wb") as f:
         pickle.dump(payload, f)
 
@@ -5468,7 +5247,7 @@ def main():
             status = _ai_ready_one(work_dir, inp)
             aggregate["inputs"].append(status)
             aggregate["n_success"] += 1
-            mp = work_dir / "middle_process"
+            mp = _status_dir(work_dir)
             mp.mkdir(parents=True, exist_ok=True)
             (mp / "build_ai_ready_status__{{}}.json".format(status["file_id"])).write_text(
                 json.dumps(status, indent=2, default=str), encoding="utf-8"
@@ -5485,7 +5264,7 @@ def main():
             aggregate["n_failed"] += 1
             print("[ai_ready] FAILED for file_id={{}}: {{}}".format(file_id, exc), file=sys.stderr)
 
-    mp = work_dir / "middle_process"
+    mp = _status_dir(work_dir)
     mp.mkdir(parents=True, exist_ok=True)
     (mp / "build_ai_ready_status.json").write_text(json.dumps(aggregate, indent=2, default=str), encoding="utf-8")
     # Compatibility alias — older readers look for ai_ready_status.json
@@ -5510,9 +5289,19 @@ def generate_build_ai_ready_script(
     label_config: Optional[Dict[str, Any]] = None,
     segment_duration: float = 2.0,
     stride: float = 1.0,
+    target_unit: Optional[str] = None,
+    algorithm: Optional[str] = None,
+    expected_shape: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Generate the canonical build_ai_ready.py script."""
+    """Generate the canonical build_ai_ready.py script.
+
+    ``target_unit`` (normalized, e.g. ``"uv"``) scales the epochs to the
+    decoder's input unit; ``algorithm`` is recorded in every pickle;
+    ``expected_shape`` (``n_channels`` / ``n_times`` / ``sfreq_hz``) makes a
+    file whose epochs do not fit the decoder fail instead of being delivered.
+    """
     return _AI_READY_TEMPLATE.format(
+        blas_lock=_blas_lock_source("_os"),
         analysis_goal=analysis_goal,
         segment_duration=segment_duration,
         stride=stride,
@@ -5521,6 +5310,11 @@ def generate_build_ai_ready_script(
         nwb_loader_block=_NWB_PREPROCESSED_LOADER_BLOCK,
         already_done_helper=_ALREADY_DONE_HELPER_SRC,
         data_rank_block=_data_rank.inline_source(),
+        baseline_block=_baseline.inline_source(),
+        amplitude_units_block=_amplitude_units.inline_source(),
+        target_unit_repr=repr(target_unit),
+        algorithm_repr=repr(algorithm),
+        expected_shape_repr=repr(expected_shape or None),
     )
 
 
@@ -5532,7 +5326,8 @@ def generate_run_script_v2(*, has_build_ai_ready: bool, has_vis: bool = True) ->
     vis.py level (the script exits 0 unless ALL figures failed), but if it
     does return non-zero we still surface the retcode.
 
-    Usage: python run.py [<work_dir>]   — defaults to parent of code/.
+    Usage: python run.py [<work_dir>]   — defaults to the work dir this script
+    lives in (code/run.py or code/preprocessing/run.py).
 
     Multi-input runs: each stage reads ``middle_process/inputs_routing.json``
     and loops internally; this wrapper invokes each stage script ONCE with
@@ -5566,6 +5361,13 @@ STAGES = {stages_repr}
 SCRIPTS = {scripts_repr}
 
 
+def _work_dir_of_here():
+    here = Path(__file__).resolve().parent
+    if here.name == "preprocessing" and here.parent.name == "code":
+        return here.parent.parent
+    return here.parent
+
+
 def main():
     args = sys.argv[1:]
     raw = None
@@ -5573,16 +5375,16 @@ def main():
 
     # Detect form: `run.py <work_dir>` (multi) vs `run.py <raw> [<work_dir>]` (legacy)
     if len(args) == 0:
-        # Default: parent of code/
-        work_dir = str(Path(__file__).resolve().parent.parent)
+        # Default: the work dir this script lives in
+        work_dir = str(_work_dir_of_here())
     elif len(args) == 1:
         # Either work_dir (multi) or raw_path (legacy with implicit work_dir).
         candidate = Path(args[0])
-        if candidate.is_dir() and (candidate / "code").is_dir():
+        if candidate.is_dir() and ((candidate / "code").is_dir() or (candidate / "plan").is_dir()):
             work_dir = str(candidate)
         else:
             raw = args[0]
-            work_dir = str(Path(__file__).resolve().parent.parent)
+            work_dir = str(_work_dir_of_here())
     else:
         raw = args[0]
         work_dir = args[1]

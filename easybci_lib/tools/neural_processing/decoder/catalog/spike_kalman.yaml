@@ -1,0 +1,15 @@
+name: Kalman filter (spikes)
+aliases: [kalman, kalman filter, kf]
+kind: classical
+task: regression
+compatible_modalities: [spike]
+compatible_goals: [feature_extraction, online_inference]
+input_contract:
+  requires_full_rank: {value: false, confidence: high}
+  causal: {value: false, confidence: high}
+reference_preprocessing: []
+notes:
+  - "Spikes are binned (70 ms bins in Wu et al. 2006); the bin width is chosen at binning."
+  - "Decoder-guided search: no trial-level recipe (sequential state-space decoder)."
+citations:
+  - "Wu W et al. Bayesian population decoding of motor cortical activity using a Kalman filter. Neural Comput 2006;18:80–118."

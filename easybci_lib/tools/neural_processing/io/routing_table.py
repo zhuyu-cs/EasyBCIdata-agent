@@ -18,13 +18,13 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 
 ROUTING_TABLE_FILENAME = "inputs_routing.json"
-ROUTING_TABLE_SCHEMA_VERSION = "1"
+ROUTING_TABLE_SCHEMA_VERSION = "2"
 
 
 class RoutingConflictError(ValueError):
@@ -55,7 +55,6 @@ class RoutingEntry:
     identity_confidence: float
     inspection_report_path: str
     events_path: Optional[str] = None
-    override_script: Optional[str] = None
     # Estimated peak-processing footprint (MB) from the recipe-aware model in
     # memory_strategy.estimate_peak_mb. Recorded once at routing time so the
     # batch scheduler and the cross-instance memory gate reuse it without
@@ -69,6 +68,10 @@ class RoutingEntry:
     # decimated loading, and by the dispatch-layer XL exclusive lease.
     peak_mb: Optional[float] = None
     peak_native_mb: Optional[float] = None
+    # Written by scan_dataset_quality (dataset-level judgment); the pipeline
+    # merges them into meta["bad_channels"]. deep_inspect keeps them on upsert.
+    bad_channels: List[str] = field(default_factory=list)
+    bad_channel_reasons: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -86,12 +89,12 @@ class RoutingEntry:
             identity_confidence=float(d.get("identity_confidence") or 0.0),
             inspection_report_path=str(d.get("inspection_report_path") or ""),
             events_path=(str(d["events_path"]) if d.get("events_path") else None),
-            override_script=(
-                str(d["override_script"]) if d.get("override_script") else None
-            ),
             peak_mb=(float(d["peak_mb"]) if d.get("peak_mb") is not None else None),
             peak_native_mb=(float(d["peak_native_mb"])
                             if d.get("peak_native_mb") is not None else None),
+            bad_channels=[str(c) for c in d.get("bad_channels") or []],
+            bad_channel_reasons={str(k): str(v)
+                                 for k, v in (d.get("bad_channel_reasons") or {}).items()},
         )
 
 
@@ -210,6 +213,10 @@ def upsert_routing_entry(
                 "Two different files cannot share the same output coordinate."
             )
 
+    prior = table.find_by_file_id(entry.file_id)
+    if prior is not None and not entry.bad_channels and prior.bad_channels:
+        entry.bad_channels = list(prior.bad_channels)
+        entry.bad_channel_reasons = dict(prior.bad_channel_reasons)
     table.inputs = [e for e in table.inputs if e.file_id != entry.file_id]
     table.inputs.append(entry)
     save_routing_table(work_dir, table)

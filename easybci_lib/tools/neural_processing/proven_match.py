@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .decoder.catalog import norm_name
 from .preprocess.operator_vocab import CANONICAL_OPERATORS, OPERATOR_SYNONYMS
 from .quality.trial_reject import normalize_epoch_window
 from .proven_match_dimensions import (
@@ -73,6 +74,9 @@ class ProvenPipelineEntry:
     # trial event) and where it came from. None on skills that pre-date it.
     epoch_window: Optional[List[float]] = None
     epoch_window_source: str = ""
+    # Decoder the preprocessing was served to (define_decoder); empty when the
+    # run had no algorithm profile.
+    algorithm: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -96,6 +100,7 @@ class ProvenPipelineEntry:
             "qc_baselines": self.qc_baselines,
             "epoch_window": self.epoch_window,
             "epoch_window_source": self.epoch_window_source,
+            "algorithm": self.algorithm,
         }
 
 
@@ -250,6 +255,7 @@ def _parse_proven_file(filepath: Path) -> Optional[ProvenPipelineEntry]:
         reject_keywords=[str(k) for k in (metadata.get("reject_keywords", []) or [])],
         epoch_window=normalize_epoch_window(metadata.get("epoch_window")),
         epoch_window_source=str(metadata.get("epoch_window_source", "") or "").strip(),
+        algorithm=str(metadata.get("algorithm", "") or "").strip(),
     )
 
     # Extract n_channels, frequency from body
@@ -286,6 +292,7 @@ def match_proven_pipelines(
     *,
     cohort_tag: str = "",
     analysis_goal: str = "generic",
+    algorithm: Optional[str] = None,
 ) -> List[MatchResult]:
     """Find the most similar proven pipelines for given data characteristics.
 
@@ -305,6 +312,11 @@ def match_proven_pipelines(
         Number of matches to return.
     entries : list, optional
         Pre-scanned entries (avoids rescanning directory).
+    algorithm : str, optional
+        Decoder of an algorithm run (``define_decoder``). Hard filter: only
+        pipelines proven for the same decoder match — the preprocessing serves
+        the decoder's input contract, which another decoder (or none) did not
+        constrain.
 
     Returns
     -------
@@ -329,6 +341,8 @@ def match_proven_pipelines(
     for entry in entries:
         # Skip deprecated pipelines
         if entry.name in deprecated:
+            continue
+        if algorithm and norm_name(entry.algorithm) != norm_name(algorithm):
             continue
 
         similarity, reasons = _compute_similarity(

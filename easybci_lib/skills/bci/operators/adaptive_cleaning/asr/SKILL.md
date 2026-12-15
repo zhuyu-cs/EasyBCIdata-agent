@@ -32,13 +32,17 @@ Input / Output: `(n_channels, n_times)` → `(n_channels, n_times)`.
 
 ## Parameter Format & Defaults
 
-`asr:{k}`
+`asr:{k}` — e.g. `asr:k=20`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `k` | float | 20.0 | Std-multiplier (Mullen 2015 recommends 20; lower = more aggressive). |
-| `window_s` (kw) | float | 0.5 | Sliding window seconds. |
-| `calib_s` (kw) | float | 60.0 | Calibration window seconds. |
+| Parameter | Default | Description |
+|---|---|---|
+| `k` | 20 | Threshold in calibration standard deviations (lower = more aggressive). |
+| `window_s` | 0.5 | Sliding window length (s); windows overlap by half. |
+| `calib_s` | 60 | Maximum clean calibration data used (s). |
+
+Needs at least max(calib_s, 30) s of recording and >= 15 clean 1-s windows; otherwise not applied.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["asr"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

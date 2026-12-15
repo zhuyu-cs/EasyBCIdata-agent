@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from easybci_lib.tools.neural_processing.io import mat_struct_loader as _mat_struct_loader
+from easybci_lib.tools.neural_processing.io.raw_input import read_raw_safe
 from easybci_lib.tools.neural_processing.io.validators import validate_loaded_data
 
 logger = logging.getLogger(__name__)
@@ -310,7 +311,7 @@ def _load_mne(filepath: str, preload: bool = True, max_duration: Optional[float]
         kwargs["clean_names"] = True
 
     try:
-        raw = mne.io.read_raw(filepath, **kwargs)
+        raw, _trunc = read_raw_safe(filepath, **kwargs)
     except FileNotFoundError as e:
         error_msg = str(e)
         if path.suffix.lower() == ".cdt":
@@ -409,6 +410,9 @@ def _load_mne(filepath: str, preload: bool = True, max_duration: Optional[float]
         "bad_channels": list(raw.info["bads"]),
         "first_samp": raw.first_samp,
     }
+    if _trunc:
+        meta["truncated"] = _trunc
+        meta["load_warnings"] = [_trunc["warning"]]
 
     # MNE returns data in SI base units — V for electrical channels (EEG /
     # EOG / ECG / sEEG / ECoG / EMG / bio) and T for magnetic (MEG mag) /

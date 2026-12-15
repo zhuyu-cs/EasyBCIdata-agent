@@ -35,6 +35,8 @@ _PROTECTED_KEYS = frozenset({
     "presentation_block", "work_dir", "report_path", "staged_path",
     "success", "error", "fix_hint", "next_action",
     "presented_steps_expected", "awaiting_confirmation",
+    # propose_pipeline with string steps: the step list the user must see before confirming.
+    "viz",
     "stage_results", "traceback", "stderr_path", "stderr_tail",
     "chunks", "n_success", "n_failed", "n_pending",
     "memory_footprint", "proposal_hint",
@@ -42,7 +44,11 @@ _PROTECTED_KEYS = frozenset({
     "dataset_context", "dataset_understanding_hint", "unread_dataset_docs",
     "epoch_window_decision", "epoch_window_override_warning", "epoch_window_warning",
     "epoch_window_synced", "time_separability",
-    "data_rank", "ocular_artifact",
+    "data_rank", "ocular_artifact", "dataset_quality",
+    "algorithm_profile", "algorithm_contract", "validation_scenario", "decoder_search_defaults",
+    "search_summary", "search_comparison", "decoder_reproduced",
+    # plan_pipeline(mode=suggest): its next_action tells the model to use these.
+    "recommended_steps", "runnable_operators",
 })
 
 _MAX_LIST_ITEMS = 8

@@ -11,7 +11,7 @@ export const zh: Record<string, string> = {
   "Actions": "操作",
   "Active sessions": "活跃会话",
   "Active:": "生效：",
-  "Agent is thinking": "Agent 正在思考",
+  "Working…": "执行中…",
   "All randomness (numpy, random, PYTHONHASHSEED, ICA, splits) pinned to seed 42": "所有随机性（numpy、random、PYTHONHASHSEED、ICA、划分）固定为种子 42",
   "Allow": "允许",
   "Allow Once": "允许一次",

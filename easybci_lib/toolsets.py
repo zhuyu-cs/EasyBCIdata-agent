@@ -37,6 +37,11 @@ from typing import List, Dict, Any, Set, Optional
 _NEURAL_ORCHESTRATION_TOOLS = [
     "inspect_neural",
     "deep_inspect",
+    "scan_dataset_quality",
+    "define_decoder",
+    "optimize_pipeline_for_decoder",
+    "evaluate_candidates",
+    "finalize_search",
     "inspect_detail",
     # suggest_pipeline / propose_pipeline are hidden aliases of plan_pipeline —
     # they share the same handler and schema. Only plan_pipeline is exposed to

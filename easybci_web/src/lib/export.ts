@@ -1,4 +1,5 @@
 import { splitTurn, turnSteps, type Turn } from "@/lib/turns";
+import { renderMediaDirectives } from "@/lib/mediaDirectives";
 
 function formatSteps(turn: Turn): string {
   const steps = turnSteps(turn);
@@ -25,7 +26,7 @@ export function exportToMarkdown(turns: Turn[], sessionTitle?: string): string {
     if (turn.user) lines.push(`## **User**`, "", turn.user.content, "");
     const { answer } = splitTurn(turn);
     lines.push(`## **Assistant**`, "");
-    if (answer) lines.push(answer, "");
+    if (answer) lines.push(renderMediaDirectives(answer), "");
     for (const block of [formatThinking(turn), formatSteps(turn)]) if (block) lines.push(block, "");
     lines.push("---", "");
   }

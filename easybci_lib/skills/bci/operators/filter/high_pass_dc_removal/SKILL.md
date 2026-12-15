@@ -6,7 +6,7 @@ group: filter
 metadata:
   tags: [operator, filter, highpass, dc, drift]
   modalities: [eeg, meg, seeg, ecog, fnirs]
-  step_string: "hp_dc"
+  step_string: "high_pass_dc_removal"
   analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, phase_amplitude_coupling, online_inference]
   analysis_goal_forbidden: []
 ---
@@ -35,12 +35,15 @@ high-pass distorts ERP latencies (Tanner 2015).
 
 ## Parameter Format & Defaults
 
-`hp_dc:{low}`
+`high_pass_dc_removal:{hz}` — e.g. `high_pass_dc_removal:0.1`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `low` | float | 0.05 | High-pass cut-off (Hz). Range 0.01–0.5. |
-| `numtaps` (kw) | int | auto | FIR length; auto = `next_odd(8 * sfreq / low)`. |
+| Parameter | Default | Description |
+|---|---|---|
+| `hz` | 0.1 | High-pass edge (Hz). |
+
+Rewritten to `bandpass:{hz},` when the plan is normalised (the bandpass executor runs it).
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["high_pass_dc_removal"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

@@ -14,7 +14,7 @@ metadata:
 
 ## Function
 
-Decomposes signal into independent components using FastICA, then automatically identifies and removes artifact components (eye blinks, heartbeat) by correlating with EOG/ECG reference channels.
+Decomposes signal into independent components using FastICA (or Infomax / Picard, see `method`), then automatically identifies and removes artifact components (eye blinks, heartbeat) by correlating with EOG/ECG reference channels.
 
 ## Parameter Format
 
@@ -25,16 +25,17 @@ Examples:
 - `ica:eog` — Same as default
 - `ica:eog,ecg` — Remove both eye and cardiac artifacts
 - `ica:ecg` — Remove cardiac artifacts only
+- `ica:infomax,eog` — Same as `ica:eog` with extended Infomax (as EEGLAB `runica`) instead of FastICA (`fastica` / `infomax` / `picard`; picard needs python-picard, else FastICA with a warning)
 
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | artifact_types | comma-separated | eog | Which artifact types to detect: `eog`, `ecg` |
+| method | token | fastica | Decomposition: `fastica`, `infomax`, `picard` (recorded in `meta["ica"]["method"]`) |
 
 Internal parameters (not user-configurable):
 - `n_components`: min(effective data rank, 20) — rank estimated at float32 precision; an earlier `car` lowers it by one
-- `method`: FastICA
 - `random_state`: 42 (EasyBCI global EASYBCI_SEED — keep fixed for reproducibility)
 - `max_iter`: 500
 

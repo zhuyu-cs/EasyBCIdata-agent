@@ -1,0 +1,17 @@
+name: xDAWN+LDA
+aliases: [xdawn, xdawn lda]
+kind: classical
+task: classification
+compatible_modalities: [eeg]
+compatible_goals: [classification, online_inference]
+input_contract:
+  band_hz: {value: [1, 20], confidence: low, citation: "Rivet et al. 2009 — P300 data low-pass filtered (about 1–20 Hz)"}
+  requires_full_rank: {value: true, confidence: high, citation: "xDAWN estimates spatial filters from signal and noise covariances"}
+  causal: {value: false, confidence: high}
+recipe: ["xdawn:n=2", "vectorize", "lda"]
+reference_preprocessing:
+  - {step: "bandpass:1,20", citation: "Rivet et al. 2009", confidence: low}
+notes:
+  - "Epochs typically 0–0.6 s after the stimulus (P300)."
+citations:
+  - "Rivet B et al. xDAWN algorithm to enhance evoked potentials: application to brain-computer interface. IEEE Trans Biomed Eng 2009;56:2035–2043."

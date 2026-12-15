@@ -1,0 +1,16 @@
+name: Riemannian tangent space + LR
+aliases: [riemann, riemannian, tangent space, ts lr, tangentspace lr]
+kind: classical
+task: classification
+compatible_modalities: [eeg, meg]
+compatible_goals: [classification, online_inference]
+input_contract:
+  band_hz: {value: [8, 30], confidence: medium, citation: "Barachant et al. 2012 — motor imagery data band-pass filtered in the mu/beta range"}
+  requires_full_rank: {value: true, confidence: high, citation: "covariances must be symmetric positive definite"}
+  causal: {value: false, confidence: high}
+recipe: ["cov:est=oas", "tangent_space", "logreg:c=1"]
+reference_preprocessing:
+  - {step: "bandpass:8,30", citation: "Barachant et al. 2012", confidence: medium}
+notes: []
+citations:
+  - "Barachant A et al. Multiclass brain-computer interface classification by Riemannian geometry. IEEE Trans Biomed Eng 2012;59:920–928."

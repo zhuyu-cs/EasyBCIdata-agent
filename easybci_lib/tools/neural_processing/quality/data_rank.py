@@ -59,24 +59,28 @@ def _dr_cov(arr, n_ch):
 
 # Reducers that project onto a fixed subspace (car removes the all-ones
 # direction): they cap the rank instead of subtracting from it.
-_DR_PROJECTORS = ("car",)
+_DR_PROJECTORS = ("car", "reref_channels", "mastoid_reference")
 
 
-def note_rank_reducer(d, op, drop, channels=None):
+def note_rank_reducer(d, op, drop, channels=None, cap=None):
     """Record a rank-reducing step (``meta["rank_reducers"]``) on a data dict.
 
     ``channels`` are the rows the step acted on (default: all current
     channels). The reducer only counts while all of them are still present:
     dropping one of them (e.g. a channel after car) restores the rank;
-    dropping channels it never touched does not."""
+    dropping channels it never touched does not. ``cap`` is an absolute rank
+    ceiling for those rows (e.g. the SSS dimension after Maxwell filtering)."""
     meta = d.get("meta")
     if not isinstance(meta, dict):
         meta = {}
         d["meta"] = meta
-    meta["rank_reducers"] = list(meta.get("rank_reducers") or []) + [{
+    rec = {
         "op": str(op), "drop": int(drop),
         "channels": [str(c) for c in (d.get("channels") or [] if channels is None else channels)],
-    }]
+    }
+    if cap is not None:
+        rec["cap"] = int(cap)
+    meta["rank_reducers"] = list(meta.get("rank_reducers") or []) + [rec]
     return d
 
 
@@ -138,6 +142,10 @@ def estimate_rank(data, *, channels=None, reducers=None, ch_types=None,
                 structural = min(structural, n_ch - drop)
             else:
                 structural -= drop
+            if r.get("cap") is not None:
+                rch = r.get("channels")
+                outside = n_ch - len(rch) if rch is not None else 0
+                structural = min(structural, int(r["cap"]) + max(0, outside))
         structural = max(0, structural)
         rank = min(numerical, structural)
         warnings = []

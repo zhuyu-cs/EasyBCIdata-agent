@@ -178,6 +178,38 @@ def get_spec(goal: str) -> AnalysisGoalSpec:
 #
 # Add new operator entries here in alphabetical order to keep diffs small.
 op_capability_overrides: Dict[str, Dict[str, List[str]]] = {
+    "asr": {
+        "allow_in":  ["classification", "feature_extraction", "exploratory", "generic", "online_inference"],
+        "forbid_in": ["source_localization", "phase_amplitude_coupling"],
+    },
+    "comb_filter": {
+        "allow_in":  ["classification", "feature_extraction", "clinical_screening", "exploratory", "generic", "online_inference"],
+        "forbid_in": ["phase_amplitude_coupling"],
+    },
+    "detect_artifact_spans": {
+        "allow_in":  ["classification", "source_localization", "feature_extraction", "clinical_screening", "exploratory", "generic", "connectivity", "phase_amplitude_coupling"],
+        "forbid_in": ["online_inference"],
+    },
+    "interpolate_artifact": {
+        "allow_in":  ["classification", "source_localization", "feature_extraction", "clinical_screening", "exploratory", "generic", "connectivity", "phase_amplitude_coupling"],
+        "forbid_in": ["online_inference"],
+    },
+    "maxwell_filter": {
+        "allow_in":  ["classification", "source_localization", "feature_extraction", "clinical_screening", "exploratory", "generic", "connectivity", "phase_amplitude_coupling"],
+        "forbid_in": ["online_inference"],
+    },
+    "overlap_regression": {
+        "allow_in":  ["source_localization", "feature_extraction", "exploratory", "generic"],
+        "forbid_in": ["online_inference"],
+    },
+    "smooth": {
+        "allow_in":  ["feature_extraction", "clinical_screening", "exploratory", "generic", "online_inference"],
+        "forbid_in": [],
+    },
+    "zapline": {
+        "allow_in":  ["classification", "source_localization", "feature_extraction", "clinical_screening", "exploratory", "generic", "connectivity", "phase_amplitude_coupling"],
+        "forbid_in": ["online_inference"],
+    },
     "spike_sorting": {
         "allow_in":  ["classification", "feature_extraction", "exploratory", "generic"],
         "forbid_in": ["online_inference", "source_localization", "phase_amplitude_coupling"],

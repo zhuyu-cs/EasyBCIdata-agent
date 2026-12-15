@@ -5,7 +5,7 @@ layer: L3
 group: epoch
 metadata:
   tags: [operator, epoching, reject_epochs, trial_qc]
-  modalities: [eeg, seeg, ecog, meg]
+  modalities: [eeg, seeg, ecog, meg, fnirs, spike]
   step_string: "reject_epochs"
   analysis_goal_allowed: [classification, source_localization, feature_extraction, clinical_screening, exploratory, generic, connectivity, phase_amplitude_coupling]
   analysis_goal_forbidden: [online_inference]

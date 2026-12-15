@@ -40,6 +40,7 @@ Note: middle_process/ is used during build for intermediate artifacts but is
 removed by finalize_mini_repo() once the pipeline is confirmed stable.
 """
 
+import datetime
 import hashlib
 import json
 import logging
@@ -50,10 +51,33 @@ from typing import Any, Dict, List, Literal, Optional
 
 from easybci_lib.tools.neural_processing._seed import EASYBCI_SEED
 from easybci_lib.tools.neural_processing.export._lint import ruff_fix
+from easybci_lib.tools.neural_processing.export.layout_spec import (
+    code_dir as _code_dir,
+    is_split_layout as _is_split_layout,
+    readme_is_stub,
+    rel_code as _rel_code,
+    revised_since_export as _revised_since_export,
+)
+
+try:
+    from easybci_lib.tools.neural_processing.decoder.validation_bundle import (
+        check_reproduction as _check_reproduction,
+        delivered_entry as _delivered_entry,
+        write_validation_bundle as _write_validation_bundle,
+    )
+except Exception:  # noqa: BLE001 — decoder-guided search is optional
+    _check_reproduction = None  # type: ignore[assignment]
+    _delivered_entry = None  # type: ignore[assignment]
+    _write_validation_bundle = None  # type: ignore[assignment]
+try:
+    from easybci_lib.tools.neural_processing.decoder.search.report import format_score as _format_score
+except Exception:  # noqa: BLE001 — decoder-guided search is optional
+    _format_score = None  # type: ignore[assignment]
 from easybci_lib.tools.neural_processing.quality.data_rank import (
     summarize_work_dir as _summarize_data_rank,
 )
-from easybci_lib.tools.neural_processing.quality.trial_reject import normalize_epoch_window
+from easybci_lib.tools.neural_processing.preprocess.operator_vocab import step_to_string
+from easybci_lib.tools.neural_processing.quality.trial_reject import confirmed_trial_labels, normalize_epoch_window
 from easybci_lib.tools.neural_processing.export._size_utils import (
     dir_size_bytes, format_size, paths_size_bytes,
 )
@@ -270,8 +294,8 @@ def _salvage_layout(out: Path) -> List[str]:
     # duplicates and remove the archive dir if it ends up empty. (The
     # codegen-side fix already prevents NEW identical archives; this
     # rescues directories that were polluted by older builds.)
-    code_archive = out / "code" / "middle_process"
-    pipeline_py = out / "code" / "pipeline.py"
+    code_archive = _code_dir(out) / "middle_process"
+    pipeline_py = _code_dir(out) / "pipeline.py"
     if code_archive.is_dir() and pipeline_py.is_file():
         try:
             current_bytes = pipeline_py.read_bytes()
@@ -447,6 +471,245 @@ def _stamp_run_facts(
         record["epoch_window"] = epoch_window
     record.update(_resolve_epoch_window_meta(out, record))
     _stamp_data_rank(out, record)
+    dq = _resolve_dataset_quality(out)
+    if dq:
+        record["dataset_quality"] = dq
+    alg = _resolve_algorithm(out)
+    if alg:
+        record["algorithm"] = alg
+    # Compared with the confirm marker's ``revised_at``: a later revision
+    # means the next export rebuilds (finalize.revised_since_export).
+    record["exported_at"] = datetime.datetime.utcnow().isoformat(timespec="microseconds")
+
+
+def _resolve_dataset_quality(out: Path) -> Optional[Dict[str, Any]]:
+    """Confirmed dataset-scan decisions: marker → proposal.json (None without a scan)."""
+    for src in (out / "middle_process" / "proposal.confirmed", out / "plan" / "proposal.json"):
+        try:
+            if src.is_file():
+                dq = json.loads(src.read_text(encoding="utf-8")).get("dataset_quality")
+                if isinstance(dq, dict):
+                    return {k: dq.get(k) for k in ("n_files", "n_kept", "excluded_subjects",
+                                                   "dataset_bad_channels", "handling",
+                                                   "final_channels", "files")}
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
+    return None
+
+
+def _resolve_algorithm(out: Path) -> Optional[Dict[str, Any]]:
+    """Confirmed algorithm profile summary (None without define_decoder)."""
+    try:
+        prof = json.loads((out / "plan" / "algorithm_profile.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(prof, dict):
+        return None
+    n_diff = None
+    try:
+        prop = json.loads((out / "plan" / "proposal.json").read_text(encoding="utf-8"))
+        n_diff = len(((prop or {}).get("algorithm_contract") or {}).get("differences") or [])
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    scenario = prof.get("validation_scenario") or {}
+    return {"name": prof.get("name"), "kind": prof.get("kind"), "source": prof.get("source"),
+            "input_contract": {f: (e or {}).get("value")
+                               for f, e in (prof.get("input_contract") or {}).items()},
+            "validation_scenario": scenario.get("scenario"),
+            "validation_scenario_source": scenario.get("source"),
+            "n_differences": n_diff,
+            "search": _resolve_search(out)}
+
+
+def _resolve_search(out: Path) -> Optional[Dict[str, Any]]:
+    """How the plan relates to a decoder-guided search (no scores — those stay in the report).
+
+    ``adopted`` is the search's own verdict; ``delivered`` says which scored
+    pipeline the delivery runs (``best`` / ``baseline``, None when it was revised
+    to something the search never scored) — a user may pick the best candidate
+    after the search kept the plan.
+    """
+    try:
+        rep = json.loads((out / "plan" / "search_report.json").read_text(encoding="utf-8"))
+        prop = json.loads((out / "plan" / "proposal.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(rep, dict) or not isinstance(prop, dict):
+        return None
+    delivered = _delivered_entry(rep, out) if _delivered_entry is not None else None
+    adopted = rep.get("adopted")
+    if adopted is None:
+        # Older reports without the field.
+        adopted = bool(rep.get("adopt")) and delivered == "best"
+    return {"report": "plan/search_report.json", "n_candidates": rep.get("n_candidates"),
+            "mode": rep.get("mode"), "adopted": bool(adopted), "delivered": delivered}
+
+
+def search_comparison(out: Path) -> Optional[Dict[str, Any]]:
+    """Before → after of a decoder-guided search, for the delivery summary and the README.
+
+    ``before`` is the confirmed plan the search started from (its baseline), ``after`` the delivered
+    pipeline. Scores are the search's own test scores (mean over the seeds); a delivery the search
+    never scored has none. None without a search report.
+    """
+    try:
+        rep = json.loads((out / "plan" / "search_report.json").read_text(encoding="utf-8"))
+        prop = json.loads((out / "plan" / "proposal.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(rep, dict) or not isinstance(prop, dict):
+        return None
+    base, best = rep.get("baseline") or {}, rep.get("best") or {}
+    counts = (rep.get("split") or {}).get("counts") or {}
+    delivered = _delivered_entry(rep, out) if _delivered_entry is not None else None
+    before_steps = [s for s in (step_to_string(x) for x in base.get("steps") or []) if s]
+    after_steps = [s for s in (step_to_string(x) for x in prop.get("steps") or []) if s]
+    w_before = normalize_epoch_window(base.get("epoch_window"))
+    w_after = normalize_epoch_window(prop.get("epoch_window")) or w_before
+    scored = {"baseline": base, "best": best}.get(delivered or "") or {}
+    return {
+        "report": "plan/search_report.json", "algorithm": (rep.get("algorithm") or {}).get("name"),
+        "kind": (rep.get("algorithm") or {}).get("kind"), "metric": rep.get("metric"), "mode": rep.get("mode"),
+        "seeds": rep.get("seeds"), "n_train": (counts.get("train") or {}).get("n"),
+        "n_test": (counts.get("test") or {}).get("n"), "delivered": delivered,
+        "validation_scenario": rep.get("validation_scenario"),
+        "adopted_by_search": bool(rep.get("adopted")),
+        "split_rule": (rep.get("split") or {}).get("rule"),
+        "data": rep.get("data") or {}, "n_candidates": rep.get("n_candidates"),
+        "before": {"steps": before_steps, "epoch_window": w_before, "test": base.get("score"),
+                   "test_detail": base.get("detail") or {}},
+        "after": {"steps": after_steps, "epoch_window": w_after, "test": scored.get("score"),
+                  "test_detail": scored.get("detail") or {}},
+        "changes": {"removed": [s for s in before_steps if s not in after_steps],
+                    "added": [s for s in after_steps if s not in before_steps],
+                    "epoch_window": [w_before, w_after] if w_before != w_after else None},
+        "best_candidate": {"label": best.get("label"), "test": best.get("score")},
+        "signal": rep.get("signal") or {},
+        "reproduced": rep.get("reproduced"),
+    }
+
+
+def _readme_search_section(cmp: Optional[Dict[str, Any]]) -> List[str]:
+    """README section: the search's scores before and after, and which steps it changed."""
+    if not cmp:
+        return []
+
+    def f(v: Any, detail: Optional[Dict[str, Any]] = None) -> str:
+        return _format_score(v, detail) if _format_score is not None else ("–" if v is None else f"{float(v):.3f}")
+
+    def d(a: Any, b: Any) -> str:
+        return "–" if a is None or b is None else f"{float(b) - float(a):+.3f}"
+
+    # the accuracy-type score that is not the primary metric, next to it
+    other = "balanced_accuracy" if cmp.get("metric") == "accuracy" else "accuracy"
+
+    def acc(detail: Dict[str, Any]) -> str:
+        return "–" if detail.get(other) is None else f"{float(detail[other]):.3f}"
+
+    b, a, ch = cmp["before"], cmp["after"], cmp["changes"]
+    seeds = ", ".join(str(s) for s in cmp.get("seeds") or [])
+    how = (f"Split: {cmp.get('split_rule')} ({cmp.get('n_train')} training, {cmp.get('n_test')} test trials). "
+           "Every candidate pipeline was trained on the training trials and scored on the test trials; the "
+           "highest test score was adopted when it was above the confirmed plan's.")
+    lines = ["## Preprocessing search: before → after", "",
+             f"Decoder-guided search for {cmp.get('algorithm')} ({cmp.get('mode')} mode, seeds {seeds}; "
+             f"metric {cmp.get('metric')}, scenario {cmp.get('validation_scenario')}). {how} "
+             f"Full report: `{cmp['report']}`.", "",
+             f"| | Test ({cmp.get('metric')}) | Test {other.replace('_', ' ')} |",
+             "|---|---|---|",
+             f"| Before (confirmed plan) | {f(b['test'], b.get('test_detail'))} | {acc(b.get('test_detail') or {})} |",
+             f"| **After (delivered)** | **{f(a['test'], a.get('test_detail'))}** | "
+             f"{acc(a.get('test_detail') or {})} |",
+             f"| Change | {d(b['test'], a['test'])} | "
+             f"{d((b.get('test_detail') or {}).get(other), (a.get('test_detail') or {}).get(other))} |", ""]
+    data = cmp.get("data") or {}
+    if data.get("subset"):
+        lines.append(f"**Search data:** {data.get('sessions_used')} of {data.get('sessions_total')} sessions "
+                     f"({data.get('sessions_per_subject')} per subject); these scores cover only those sessions.")
+    if cmp.get("adopted_by_search") and cmp.get("n_candidates") and cmp.get("n_test"):
+        lines.append(f"The delivered pipeline is the best of {cmp['n_candidates']} candidates on "
+                     f"{cmp['n_test']} test trials; the more candidates and the fewer trials, the more the "
+                     "winning score flatters it.")
+    td = a.get("test_detail") or b.get("test_detail") or {}
+    if td.get("majority_accuracy") is not None:
+        lines.append(f"For reference: always guessing the largest class gives accuracy "
+                     f"{float(td['majority_accuracy']):.3f}; chance for {cmp.get('metric')} is "
+                     f"{float(td.get('chance_level') or 0):.3f}.")
+    if (cmp.get("signal") or {}).get("no_signal"):
+        lines.append("**No signal:** the decoder did not score above chance (or predicted one class) on the "
+                     "baseline, so the search compared candidates on noise; equal scores do not show that the "
+                     "preprocessing does not matter.")
+    rp = cmp.get("reproduced")
+    if isinstance(rp, dict):
+        lines.append(f"Reproduced by `code/decoder_validation/validate.py`: "
+                     f"{'yes — same scores' if rp.get('ok') else 'NO — ' + str(rp.get('reason') or 'scores differ')}.")
+    if ch["removed"] or ch["added"]:
+        lines.append("Changed steps: " + ", ".join(f"`{s}`" for s in ch["removed"]) + " → "
+                     + (", ".join(f"`{s}`" for s in ch["added"]) or "(removed)"))
+    if ch["epoch_window"]:
+        lines.append(f"Epoch window: {ch['epoch_window'][0]} → {ch['epoch_window'][1]} s")
+    best = cmp.get("best_candidate") or {}
+    if cmp["delivered"] == "baseline":
+        lines.append(f"The search kept the confirmed plan; its best candidate `{best.get('label')}` (not delivered) "
+                     f"scored test {f(best.get('test'))}.")
+    elif cmp["delivered"] is None:
+        lines.append("The delivered pipeline was revised after the search and was not scored by the search.")
+    return lines + [""]
+
+
+def _readme_algorithm_rows(pipeline_record: Optional[Dict[str, Any]]) -> List[str]:
+    alg = (pipeline_record or {}).get("algorithm")
+    if not isinstance(alg, dict):
+        return []
+    c = alg.get("input_contract") or {}
+    parts = []
+    if c.get("sfreq_hz"):
+        parts.append(f"{float(c['sfreq_hz']):g} Hz")
+    if c.get("n_channels"):
+        parts.append(f"{c['n_channels']} ch")
+    if c.get("n_times"):
+        parts.append(f"{c['n_times']} samples")
+    if c.get("band_hz"):
+        parts.append("{:g}–{:g} Hz band".format(*c["band_hz"]))
+    if c.get("unit"):
+        parts.append(str(c["unit"]))
+    rows = [f"| Algorithm | {alg.get('name')} ({alg.get('kind')}, {alg.get('source')}) |"]
+    if parts:
+        rows.append(f"| Input contract | {' · '.join(parts)} |")
+    if alg.get("validation_scenario"):
+        rows.append(f"| Validation scenario | {alg['validation_scenario']} "
+                    f"({alg.get('validation_scenario_source')}) |")
+    if alg.get("n_differences"):
+        rows.append(f"| Differences from reference | {alg['n_differences']} (see plan/proposal.json) |")
+    search = alg.get("search")
+    if isinstance(search, dict):
+        delivered = search.get("delivered", "best" if search.get("adopted") else "baseline")
+        if delivered == "best":
+            how = ("best pipeline adopted" if search.get("adopted")
+                   else "best pipeline delivered (chosen after the search; its rule had kept the plan)")
+        elif delivered == "baseline":
+            how = "best pipeline not adopted — the confirmed plan was kept"
+        else:
+            how = "the delivered pipeline was revised after the search (not one it scored)"
+        rows.append(f"| Preprocessing selection | decoder-guided search, {search.get('n_candidates')} "
+                    f"candidates ({search.get('mode')}); {how} — see {search['report']} |")
+    return rows
+
+
+def _readme_dataset_quality_rows(pipeline_record: Optional[Dict[str, Any]]) -> List[str]:
+    dq = (pipeline_record or {}).get("dataset_quality")
+    if not isinstance(dq, dict):
+        return []
+    excluded = [f"{f.get('subject_id')}/{f.get('session_id')} ({'; '.join(f.get('exclude_reasons') or [])})"
+                for f in dq.get("files") or [] if f.get("excluded")]
+    final = dq.get("final_channels")
+    rows = [f"| Dataset scan | {dq.get('n_kept')} / {dq.get('n_files')} files kept; "
+            f"bad channels: {dq.get('handling')} |"]
+    if excluded:
+        rows.append(f"| Excluded | {', '.join(excluded)} |")
+    rows.append(f"| Final channel set | {len(final)} channels |" if final is not None
+                else "| Final channel set | per file (invasive) |")
+    return rows
 
 
 def _readme_rank_row(pipeline_record: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -667,12 +930,17 @@ def build_mini_repo(
         # Exception 2: husk records (see above) — never short-circuit.
         # Exception 3: ``force=True`` callers (finalize asking for a
         # proposal-driven rebuild) — always proceed past the no-op.
+        # Exception 4: README.md is missing or layout_repair's stub — a
+        # build that wrote the record crashed before the README.
+        # Exception 5: revise_proposal changed the plan after that export.
+        _readme_pending = readme_is_stub(out) or _revised_since_export(out)
         if (
             existing_status == "ok"
             and status == "ok"
             and not salvage_notes
             and not existing_is_husk
             and not force
+            and not _readme_pending
         ):
             logger.info(
                 "build_mini_repo: %s already finalized (status=ok) — no-op", output_dir
@@ -704,6 +972,8 @@ def build_mini_repo(
         not force
         and status == "ok"
         and not (existing_record and existing_record.get("auto_synthesized"))
+        and not readme_is_stub(out)
+        and not _revised_since_export(out)
     ):
         cached = _check_export_manifest(out, pkl_path, input_path)
         if cached:
@@ -908,6 +1178,9 @@ def build_mini_repo(
         promoted.pop("partial_reason", None)
         promoted.pop("pending_consolidations", None)
         promoted.setdefault("reproducibility", {"seed": EASYBCI_SEED, "locked": True})
+        # The record describes what is exported now (a revised plan changes the steps).
+        if steps:
+            promoted["steps"] = list(steps)
         _stamp_run_facts(out, promoted, _epoch_window)
         _readme_record = promoted
         _write(out / "plan" / "pipeline_record.json", json.dumps(
@@ -985,7 +1258,7 @@ def build_mini_repo(
         created_files.append("plan/stream_correspondence.json")
 
     # --- code/ ---
-    code_dir = out / "code"
+    code_dir = _code_dir(out)
     code_dir.mkdir(parents=True, exist_ok=True)
 
     # Keep an existing EasyBCI pipeline.py whose header still matches the
@@ -1010,9 +1283,10 @@ def build_mini_repo(
             analysis_goal=analysis_goal,
             epoch_window=_epoch_window,
             fallback_segment_duration=float(segment_duration or 2.0),
+            trial_labels=confirmed_trial_labels(out),
         )
         _write(_pipe_path, code)
-        created_files.append("code/pipeline.py")
+        created_files.append(_rel_code(out, "pipeline.py"))
 
     # Bundle the standalone Nihon Kohden io_loader plugin ONLY when the input
     # is actually NK format. Previously provisioned unconditionally, which
@@ -1024,7 +1298,7 @@ def build_mini_repo(
                 ensure_repo_plugin,
             )
             ensure_repo_plugin(code_dir)
-            created_files.append("code/io_loaders/nihon_kohden.py")
+            created_files.append(_rel_code(out, "io_loaders/nihon_kohden.py"))
             ensure_global_plugin()
         except Exception as _nk_err:  # noqa: BLE001
             logger.warning("NK io_loader provisioning failed: %s", _nk_err)
@@ -1036,7 +1310,7 @@ def build_mini_repo(
                 ensure_repo_plugin as _cm_ensure_repo,
             )
             _cm_ensure_repo(code_dir)
-            created_files.append("code/io_loaders/compumedics_slp.py")
+            created_files.append(_rel_code(out, "io_loaders/compumedics_slp.py"))
             _cm_ensure_global()
         except Exception as _cm_err:  # noqa: BLE001
             logger.warning("Compumedics io_loader provisioning failed: %s", _cm_err)
@@ -1047,7 +1321,7 @@ def build_mini_repo(
                 ensure_repo_plugin as _ms_ensure_repo,
             )
             _ms_ensure_repo(code_dir)
-            created_files.append("code/io_loaders/mat_struct.py")
+            created_files.append(_rel_code(out, "io_loaders/mat_struct.py"))
         except Exception as _ms_err:  # noqa: BLE001
             logger.warning("mat_struct io_loader provisioning failed: %s", _ms_err)
 
@@ -1059,7 +1333,7 @@ def build_mini_repo(
         _lint_remaining = ruff_fix(code_dir / "pipeline.py")
         if _lint_remaining:
             _write(code_dir / "pipeline.lint.txt", _lint_remaining + "\n")
-            created_files.append("code/pipeline.lint.txt")
+            created_files.append(_rel_code(out, "pipeline.lint.txt"))
 
     # run.py: multi-input-aware wrapper. has_build_ai_ready is True when the
     # caller already wrote build_ai_ready.py (or expects to in this batch).
@@ -1068,11 +1342,11 @@ def build_mini_repo(
     _has_vis = (code_dir / "vis.py").is_file()
     run_code = generate_run_script_v2(has_build_ai_ready=_has_bar, has_vis=_has_vis)
     _write(code_dir / "run.py", run_code)
-    created_files.append("code/run.py")
+    created_files.append(_rel_code(out, "run.py"))
 
     reqs = generate_requirements()
     _write(code_dir / "requirements.txt", reqs)
-    created_files.append("code/requirements.txt")
+    created_files.append(_rel_code(out, "requirements.txt"))
 
     # NOTE: qc.py / build_ai_ready.py are written by `generate_code` at Step 5
     # of the pipeline skill (the new contract). repo_builder still
@@ -1089,9 +1363,17 @@ def build_mini_repo(
                     n_segments_est = max(1, int((dur_s - segment_duration) / stride) + 1)
             split_code = generate_split_code(split_config, n_segments_est)
             _write(code_dir / "split.py", split_code)
-            created_files.append("code/split.py")
+            created_files.append(_rel_code(out, "split.py"))
         except Exception as exc:
             logger.debug("Split code generation failed: %s", exc)
+
+    # code/decoder_validation/ of a run serving a decoder (rewritten
+    # while middle_process/ still holds the search state).
+    if _write_validation_bundle is not None:
+        try:
+            created_files.extend(_write_validation_bundle(out))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("decoder validation bundle not written: %s", exc)
 
     # --- preprocessed_output/ ---
     # Migrate per-subject output+figures into preprocessed_output/{subject}/{session}/
@@ -1163,6 +1445,15 @@ def build_mini_repo(
                             created_files.append(str(rel))
 
     # --- README.md ---
+    # One run of code/decoder_validation/validate.py: the README states whether the reported decoder
+    # score is reproduced by the delivered code (recorded in plan/search_report.json["reproduced"]).
+    _reproduced = None
+    if _check_reproduction is not None and status == "ok":
+        try:
+            _reproduced = _check_reproduction(out)
+        except Exception as exc:  # noqa: BLE001 — a failing check is reported, never fatal to the export
+            logger.warning("decoder reproduction check failed: %s", exc)
+            _reproduced = {"ok": False, "reason": f"check failed: {exc}"}
     _write_readme(out, steps, data_info, _readme_record, modality, paradigm,
                   input_path, split_config, output_hierarchy,
                   status=status, partial_reason=partial_reason,
@@ -1180,6 +1471,8 @@ def build_mini_repo(
         "status": status,
     }
     result["pipeline_preserved"] = _pipeline_preserved
+    if _reproduced is not None:
+        result["decoder_reproduced"] = _reproduced
     if _window_synced is not None:
         result["epoch_window_synced"] = _window_synced
     if _epoch_window is not None:
@@ -1731,6 +2024,22 @@ def _write(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def _record_qc(pipeline_record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The record's ``qc_result`` / ``qc`` as a dict.
+
+    The record comes partly from the caller, which may give a plain grade
+    (``"qc": "Pass/Pass"``); that becomes ``{"status": <text>, "passed": …}``.
+    """
+    qc = pipeline_record.get("qc_result") or pipeline_record.get("qc")
+    if not qc:
+        return None
+    if isinstance(qc, dict):
+        return qc
+    text = str(qc)
+    grades = [p.strip().lower() for p in text.split("/") if p.strip()]
+    return {"status": text, "passed": bool(grades) and all(g in ("pass", "ok", "good", "excellent") for g in grades)}
+
+
 def _copy_output(dest_dir: Path, pkl_path: str, output_stem: str = "processed") -> None:
     """Move processed output into destination directory.
 
@@ -1893,7 +2202,7 @@ def _write_readme(
     dur = data_info.get("duration_seconds", data_info.get("duration", "?"))
     output_hierarchy = output_hierarchy or {}
 
-    qc = pipeline_record.get("qc_result") or pipeline_record.get("qc")
+    qc = _record_qc(pipeline_record)
     qc_passed = qc and qc.get("passed", qc.get("status") == "pass") if qc else False
     # qc_grade (per-file QC grades rolled up by the QC stage) is the current
     # source; the qc / qc_result dicts are only present on legacy records.
@@ -1984,12 +2293,15 @@ def _write_readme(
     _rank_row = _readme_rank_row(pipeline_record)
     if _rank_row:
         lines.append(_rank_row)
+    lines.extend(_readme_dataset_quality_rows(pipeline_record))
+    lines.extend(_readme_algorithm_rows(pipeline_record))
     n_subjects = len(output_hierarchy)
     n_sessions = sum(len(ses) for ses in output_hierarchy.values())
     if n_subjects > 0:
         lines.append(f"| Subjects | {n_subjects} |")
         lines.append(f"| Sessions | {n_sessions} |")
     lines.append("")
+    lines.extend(_readme_search_section(search_comparison(out)))
 
     # --- 3. Pipeline Steps (detailed) ---
     lines.extend([
@@ -2175,11 +2487,21 @@ def _write_readme(
         lines.append("│   │       └── *_epochs.pkl")
         lines.append("│   ├── figures/sub-{subject_id}/{session_id}/  ⏵ QC visualisations")
         lines.append("│   └── QC_out/sub-{subject_id}/{session_id}/   ⏵ QC report (.json + .md)")
+    split_layout = _is_split_layout(out)
+    if split_layout:
+        lines.extend([
+            "├── code/",
+            "│   ├── preprocessing/          ← data preparation: run.py pipeline.py qc.py vis.py build_ai_ready.py",
+            "│   └── decoder_validation/     ← decoder validation: validate.py (see its README)",
+        ])
+    else:
+        lines.extend([
+            "├── code/                              ← Reproducible pipeline scripts",
+            "│   ├── pipeline.py                    Complete preprocessing code",
+            "│   ├── run.py                         One-click execution wrapper",
+            "│   └── requirements.txt              Python dependencies",
+        ])
     lines.extend([
-        "├── code/                              ← Reproducible pipeline scripts",
-        "│   ├── pipeline.py                    Complete preprocessing code",
-        "│   ├── run.py                         One-click execution wrapper",
-        "│   └── requirements.txt              Python dependencies",
         "└── plan/                              ← Configuration + explainability",
         "    ├── config.yaml                    Pipeline parameters",
         "    ├── reasoning.md                   Per-step scientific rationale",
@@ -2204,7 +2526,7 @@ def _write_readme(
         "- Segmentation settings (window size, stride)",
         "- Output path and format",
         "",
-        "This file can be passed directly to `code/run.py --config plan/config.yaml` "
+        f"This file can be passed directly to `{_rel_code(out, 'run.py')} --config plan/config.yaml` "
         "to reproduce the exact pipeline.",
         "",
         "### plan/reasoning.md",
@@ -2237,18 +2559,36 @@ def _write_readme(
     ])
 
     # --- 8. Code explanation ---
+    if split_layout:
+        lines.extend([
+            "## 8. Reproducible Code (code/)",
+            "",
+            "`code/preprocessing/` contains standalone Python scripts that reproduce "
+            "this exact preprocessing pipeline without requiring EasyBCI; "
+            "`code/decoder_validation/` re-checks the decoder on the prepared data "
+            "(see its README):",
+            "",
+            "```bash",
+            "pip install -r code/preprocessing/requirements.txt",
+            "python code/preprocessing/run.py <work_dir>",
+            "```",
+            "",
+        ])
+    else:
+        lines.extend([
+            "## 8. Reproducible Code (code/)",
+            "",
+            "The `code/` directory contains standalone Python scripts that reproduce "
+            "this exact preprocessing pipeline without requiring EasyBCI:",
+            "",
+            "```bash",
+            "cd code/",
+            "pip install -r requirements.txt",
+            "python run.py --config ../plan/config.yaml",
+            "```",
+            "",
+        ])
     lines.extend([
-        "## 8. Reproducible Code (code/)",
-        "",
-        "The `code/` directory contains standalone Python scripts that reproduce "
-        "this exact preprocessing pipeline without requiring EasyBCI:",
-        "",
-        "```bash",
-        "cd code/",
-        "pip install -r requirements.txt",
-        "python run.py --config ../plan/config.yaml",
-        "```",
-        "",
         "- `pipeline.py` — The complete preprocessing logic: data loading, "
         "filtering, artifact removal, and output saving",
         "- `run.py` — CLI wrapper that reads config.yaml and executes pipeline.py",
@@ -2549,7 +2889,7 @@ def _write_reasoning_md(
         lines.append("")
 
     # QC summary
-    qc = pipeline_record.get("qc_result") or pipeline_record.get("qc")
+    qc = _record_qc(pipeline_record)
     if qc:
         lines.append("## Quality Check Summary")
         lines.append("")

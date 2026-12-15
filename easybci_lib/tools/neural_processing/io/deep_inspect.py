@@ -51,9 +51,74 @@ _DEFAULT_PSD_RES_HZ = 1.0
 _DEFAULT_MAX_PRELOAD_MB = 4096
 _DEFAULT_TIMEOUT_S = 300
 
+# Extensions the loader can open, in the order worth suggesting. A directory
+# holding files like these is a dataset, not a recording — the agent should
+# reach for the dataset tools instead of inspecting the folder.
+_RECORDING_EXTS = (
+    ".mat", ".edf", ".bdf", ".gdf", ".cnt", ".set", ".vhdr", ".eeg", ".fif",
+    ".nwb", ".h5", ".hdf5", ".slp", ".cdt", ".ds", ".mff", ".sqd", ".xdf",
+    ".npz", ".npy", ".csv", ".tsv", ".pkl", ".pickle", ".21e", ".con",
+)
+
+
+def directory_input_error(data_path: str) -> Optional[dict[str, Any]]:
+    """The refusal payload for a ``data_path`` that is a directory.
+
+    ``deep_inspect`` scans ONE recording. Pointing it at a folder used to fall
+    through the loader's unknown-format path, which degraded the report *and*
+    registered a routing entry for the folder itself — a ghost input that had
+    to be removed by hand before planning. A directory is instead answered
+    with the tools that do take one, plus the files it actually contains, so
+    the next call can be made without another listing round-trip.
+    """
+    p = Path(data_path)
+    try:
+        if not p.is_dir():
+            return None
+    except OSError:
+        return None
+
+    found: list[str] = []
+    try:
+        for child in sorted(p.rglob("*")):
+            if child.is_file() and child.suffix.lower() in _RECORDING_EXTS:
+                found.append(str(child))
+            if len(found) >= 20:
+                break
+    except OSError:
+        pass
+
+    listing = "".join(f"\n  - {f}" for f in found) if found else "\n  (no recording files found)"
+    return {
+        "success": False,
+        "error_kind": "directory_input",
+        "error": (
+            f"deep_inspect inspects a single recording, but data_path is a "
+            f"directory: {data_path}"
+        ),
+        "fix_hint": (
+            "A directory is a dataset, not a recording. Use "
+            "scan_dataset_quality(data_dir=<dir>) to judge every file at once "
+            "(it writes middle_process/inputs_routing.json), or list_data to "
+            "enumerate it, then call deep_inspect on ONE file:"
+            f"{listing}"
+        ),
+        "recording_files": found,
+    }
+
 
 class _TimeoutError(Exception):
     pass
+
+
+class _UnsupportedFormatError(RuntimeError):
+    """No loader could read this file — an expected outcome with its own remedy.
+
+    Kept distinct from a genuine loader crash so the log level, and the
+    ``degraded_reason`` the agent reads, say which of the two happened. Logging
+    the expected case with a traceback made every unsupported file look like a
+    bug in the reader.
+    """
 
 
 def _timeout_handler(signum, frame):  # noqa: ARG001
@@ -74,8 +139,19 @@ def deep_inspect(
     """Full-data scan; writes work_dir/middle_process/inspection_report.json.
 
     Returns {success, report_path, report, degraded, elapsed_s}. Never raises
-    into the agent loop — degraded paths still return success=True.
+    into the agent loop — degraded paths still return success=True, except for
+    a directory ``data_path``, which is refused outright (:func:`directory_input_error`).
     """
+    # A directory is a dataset, not a recording. Refuse before touching disk so
+    # no degraded report and no ghost routing entry are written.
+    _dir_err = directory_input_error(data_path)
+    if _dir_err is not None:
+        logger.warning(
+            "deep_inspect refuses a directory input (%s) — use scan_dataset_quality",
+            data_path,
+        )
+        return _dir_err
+
     out_path = Path(work_dir) / "middle_process" / _REPORT_FILENAME
 
     # SIGALRM is POSIX-only and signal.signal() may only be installed from
@@ -104,6 +180,12 @@ def deep_inspect(
         )
     except MemoryError:
         report = _degraded_lightweight(data_path, reason="memory_cap")
+    except _UnsupportedFormatError as exc:
+        # Expected: no built-in or registered loader reads this file. The
+        # remedy is register_io_loader (surfaced as next_action below), so a
+        # traceback here would misreport a documented path as a crash.
+        logger.warning("deep_inspect has no loader for this format; degrading")
+        report = _degraded_lightweight(data_path, reason=f"unsupported_format: {exc}")
     except Exception as exc:
         logger.exception("deep_inspect scan failed; degrading")
         report = _degraded_lightweight(
@@ -189,7 +271,6 @@ def deep_inspect(
                     per_file_path.relative_to(work_dir_path)
                 ),
                 events_path=events_csv_path,
-                override_script=None,
             )
             upsert_routing_entry(work_dir_path, entry)
         except RoutingConflictError as exc:
@@ -392,9 +473,9 @@ def _scan(
     light = load_neural(data_path, modality="auto", inspect_only=True)
     meta = light.get("meta", {}) or {}
     if isinstance(meta, dict) and meta.get("load_error"):
-        raise RuntimeError(meta["load_error"])
+        raise _UnsupportedFormatError(str(meta["load_error"]))
     if isinstance(meta, dict) and meta.get("load_degraded"):
-        raise RuntimeError(
+        raise _UnsupportedFormatError(
             "loader degraded: " + ", ".join(meta.get("load_degraded_reasons") or [])
         )
 
@@ -457,6 +538,8 @@ def _scan(
             n_channels=n_channels, sampling_freq_hz=fs,
             duration_s=round(duration_s, 2),
             n_events=int(n_events), event_types=event_types,
+            data_unit=str(meta.get("data_unit") or "unknown"),
+            unpositioned_channels=_unpositioned_channels(channels, meta),
         ),
         channel_stats=channel_stats,
         channel_summary=channel_summary,
@@ -468,6 +551,19 @@ def _scan(
         ),
         warnings=warnings,
     )
+
+
+def _unpositioned_channels(channels: list[str], meta: dict) -> list[str] | None:
+    """Channels without a finite, non-zero sensor position (all of them when the
+    loader reports none); None when the positions do not match the channels."""
+    pos = meta.get("positions_3d")
+    if pos is None:
+        return list(channels)
+    arr = np.asarray(pos, dtype=float)
+    if arr.ndim != 2 or arr.shape[0] != len(channels) or arr.shape[1] < 3:
+        return None
+    ok = np.all(np.isfinite(arr[:, :3]), axis=1) & np.any(arr[:, :3] != 0, axis=1)
+    return [c for c, good in zip(channels, ok) if not good]
 
 
 def _per_channel_stats(data: np.ndarray, channels: list[str]) -> list[ChannelStat]:
@@ -666,20 +762,37 @@ def _classify_channels(
         c.name for c in channel_stats
         if median_var and c.variance > 5 * median_var
     ]
+    # The ocular reference (Fp1/Fp2, EOG) carries blink amplitude: up to the
+    # drop_bads:auto limit (10x median std) that is signal, not a broken electrode.
+    try:
+        ref = resolve_eog_reference(channels, (meta or {}).get("ch_types"))
+        eye = set(ref.get("names") or [])
+    except Exception:  # noqa: BLE001
+        eye = set()
+    by_name = {c.name: c for c in channel_stats}
+    blink_var = [ch for ch in high_var
+                 if ch in eye and by_name[ch].variance <= 100 * median_var]
+    high_var = [ch for ch in high_var if ch not in blink_var]
     flat = [c.name for c in channel_stats if c.flat_pct > 50.0]
     spiky = [c.name for c in channel_stats if c.spike_count > 100]
 
     # Recording-declared bad channels (e.g. open / high-impedance electrodes
     # from the acquisition metadata) are authoritative evidence, not a guess.
+    declared = (meta or {}).get("bad_channel_reasons") or {}
+    drop_reasons = {}
     for ch in (meta or {}).get("bad_channels") or []:
         if ch in channels and ch not in must:
             must.append(ch)
+        if ch in channels:
+            drop_reasons[ch] = str(declared.get(ch) or "declared_by_recording")
 
     return ChannelSummary(
         must_drop=must, suggest_drop=suggest,
         bad_candidates_high_variance=high_var,
         bad_candidates_flat=flat,
         bad_candidates_spike=spiky,
+        drop_reasons=drop_reasons,
+        blink_variance=blink_var,
     )
 
 
@@ -693,6 +806,11 @@ def _build_warnings(
         warns.append(
             f"Channel {ch} variance much higher than median — likely bad channel"
         )
+    if channel_summary.blink_variance:
+        warns.append(
+            "Channels {} have high variance from blinks (ocular reference) — signal, not "
+            "electrode faults; keep them for ICA / regression_eog (drop_bads:auto keeps "
+            "channels under 10x the median std)".format(", ".join(channel_summary.blink_variance)))
     for ch in channel_summary.bad_candidates_flat:
         warns.append(
             f"Channel {ch} is flat (>50% identical samples) — disconnected electrode"
@@ -732,7 +850,7 @@ def _metadata_warnings(meta: dict) -> list[str]:
     if meta.get("nan_samples"):
         out.append(
             f"{meta['nan_samples']} sample(s) contain NaN (acquisition gaps) — "
-            "drop_bads:auto interpolates them before filtering"
+            "the pipeline interpolates them before the first step unless the plan starts with fill_nan / drop_bads"
         )
     fmap = meta.get("mat_field_map")
     if fmap:

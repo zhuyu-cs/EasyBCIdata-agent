@@ -224,6 +224,10 @@ else
         # pyproject's [all] extra (search backends stay lazy there); we add
         # it explicitly here. tavily needs no package (HTTP-only via httpx).
         exa
+        # decoder-deep / decoder-riemann: runtimes of decoder-guided search
+        # (torch, pyriemann). Kept out of [all] like exa; installed here so a
+        # rebuilt venv never loses them.
+        decoder-deep decoder-riemann
     )
     _SAFE_EXTRAS=()
     for _e in "${_ALL_EXTRAS[@]}"; do
@@ -238,7 +242,7 @@ else
         # `.[all,exa]`: eager-install exa-py alongside the curated [all]
         # extra (exa is intentionally kept out of [all] itself — see the
         # pyproject.toml policy comment).
-        $UV_CMD pip install -e ".[all,exa]" \
+        $UV_CMD pip install -e ".[all,exa,decoder-deep,decoder-riemann]" \
             || $UV_CMD pip install -e "$_SAFE_SPEC" \
             || $UV_CMD pip install -e "."
     }
@@ -269,7 +273,9 @@ else
         # pays a first-use `pip install exa-py` mid-session. exa-py is
         # already in uv.lock, so this stays hash-verified under --locked.
         # tavily needs no package (HTTP-only via httpx, already core).
-        if UV_PROJECT_ENVIRONMENT="$SCRIPT_DIR/venv" $UV_CMD sync --extra all --extra exa --locked; then
+        # decoder-deep / decoder-riemann follow the same rule (torch and
+        # pyriemann are in uv.lock).
+        if UV_PROJECT_ENVIRONMENT="$SCRIPT_DIR/venv" $UV_CMD sync --extra all --extra exa --extra decoder-deep --extra decoder-riemann --locked; then
             echo -e "${GREEN}✓${NC} Dependencies installed (hash-verified via uv.lock)"
         else
             echo -e "${YELLOW}⚠${NC} Lockfile sync failed (see uv output above)."

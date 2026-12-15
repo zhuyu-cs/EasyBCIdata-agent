@@ -1,0 +1,17 @@
+name: FBCSP
+aliases: [filter bank csp, filter bank common spatial pattern]
+kind: classical
+task: classification
+compatible_modalities: [eeg]
+compatible_goals: [classification]
+input_contract:
+  band_hz: {value: [4, 40], confidence: high, citation: "Ang et al. 2008 — 9 sub-bands of 4 Hz covering 4–40 Hz"}
+  requires_full_rank: {value: true, confidence: high, citation: "CSP per sub-band needs full-rank covariances"}
+  causal: {value: false, confidence: high}
+recipe: ["filter_bank_csp:bands=4-8|8-12|12-16|16-20|20-24|24-28|28-32|32-36|36-40,n=4", "mibif:k=8", "lda"]
+reference_preprocessing:
+  - {step: "bandpass:4,40", citation: "Ang et al. 2008", confidence: high}
+notes:
+  - "The filter bank itself is part of the decoder, not the preprocessing."
+citations:
+  - "Ang KK et al. Filter Bank Common Spatial Pattern (FBCSP) in brain-computer interface. IJCNN 2008:2390–2397."

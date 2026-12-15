@@ -42,18 +42,15 @@ Choice vs. `scipy.signal.resample_poly`:
 
 ## Parameter Format & Defaults
 
-`anti_alias_resample:{target_rate}` — comma-separated:
+`anti_alias_resample:{target_rate}` — e.g. `anti_alias_resample:250`
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `target_rate` | float | required | Output sampling rate (Hz). |
-| `numtaps` (kw) | int | auto | FIR length; auto = `max(101, round(50 * source / target))`. |
-| `guard_fraction` (kw) | float | 0.10 | Cut-off as `(target/2) · (1 − guard_fraction)`. |
+| Parameter | Default | Description |
+|---|---|---|
+| `target_rate` | required | Target sampling rate (Hz). |
 
-Examples:
+Rewritten to `resample:{target_rate}` when the plan is normalised; `resample` applies its own anti-alias filter.
 
-- `anti_alias_resample:1000` — Neuropixels AP 30 kHz → 1 kHz LFP-band-grade.
-- `anti_alias_resample:256` — EEG 1024 Hz → 256 Hz (ML model input rate).
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["anti_alias_resample"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

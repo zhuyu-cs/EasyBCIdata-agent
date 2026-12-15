@@ -19,6 +19,8 @@ export interface MdBlock {
   closed: boolean;
   /** Info string of the fence when the block is a code fence ("" otherwise). */
   fenceLang: string;
+  /** The block is (or opens) a code fence, so its text is literal. */
+  fenced: boolean;
 }
 
 const FENCE_RE = /^( {0,3})(`{3,}|~{3,})\s*([^\s`]*)/;
@@ -34,6 +36,7 @@ export function splitMarkdownBlocks(src: string, final: boolean): MdBlock[] {
   const blocks: MdBlock[] = [];
   let buf: string[] = [];
   let bufLang = "";
+  let bufFenced = false;
   let fence: OpenFence | null = null;
   let blankPending = false;
 
@@ -41,10 +44,11 @@ export function splitMarkdownBlocks(src: string, final: boolean): MdBlock[] {
     // Drop trailing blank lines; they carry no content.
     while (buf.length && buf[buf.length - 1].trim() === "") buf.pop();
     if (buf.length) {
-      blocks.push({ key: `b${blocks.length}`, text: buf.join("\n"), closed, fenceLang: bufLang });
+      blocks.push({ key: `b${blocks.length}`, text: buf.join("\n"), closed, fenceLang: bufLang, fenced: bufFenced });
     }
     buf = [];
     bufLang = "";
+    bufFenced = false;
   };
 
   for (const line of lines) {
@@ -78,6 +82,7 @@ export function splitMarkdownBlocks(src: string, final: boolean): MdBlock[] {
       if (topLevel) {
         push(true);
         bufLang = m[3] ?? "";
+        bufFenced = true;
       }
       fence = { char: m[2][0], len: m[2].length, topLevel };
     }

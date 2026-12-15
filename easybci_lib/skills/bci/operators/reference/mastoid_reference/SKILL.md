@@ -32,12 +32,11 @@ Single-mastoid uses `data[A1]` or `data[A2]` alone.
 
 ## Parameter Format & Defaults
 
-`mastoid_reference:{mode}`
+`mastoid_reference:auto` — e.g. `mastoid_reference:auto`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `mode` | str | "linked" | "linked" / "a1" / "a2". |
-| `a1_ch`, `a2_ch` (kw) | str, str | "A1","A2" | Channel name lookup substrings. |
+Finds M1/M2, A1/A2, TP9/TP10 or LM/RM by name (one side only -> one-sided reference with a warning); none -> not applied. Lowers the data rank by one.
+
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["mastoid_reference"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Modality-Specific Considerations
 

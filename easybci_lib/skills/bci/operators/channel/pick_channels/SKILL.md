@@ -16,21 +16,17 @@ metadata:
 
 Subsets the data to include only specified channels. Can select by explicit channel names or by channel type (EEG, MEG, sEEG, etc.).
 
-## Parameter Format
+## Parameter Format & Defaults
 
-`pick_channels:{selection}`
+`pick_channels:{selection}` — e.g. `pick_channels:type=eeg`
 
-Examples:
-- `pick_channels:eeg` — Keep only EEG-type channels (remove EOG, EMG, stim, etc.)
-- `pick_channels:Fp1,Fp2,F3,F4,C3,C4,P3,P4` — Explicit channel names
-- `pick_channels:meg` — Keep only MEG channels
-- `pick_channels:seeg` — Keep only sEEG channels
+| Parameter | Default | Description |
+|---|---|---|
+| `selection` | required | `ch1,ch2,...` \| `type=eeg,eog` \| `regex=<pattern>`; original channel order is kept. |
 
-## Parameters
+Names that do not match are reported as `unmatched`; nothing matched -> not applied.
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| selection | string | Channel type (`eeg`, `meg`, `seeg`, `ecog`, `emg`) OR comma-separated channel names |
+Positional values fill the parameters in table order; any parameter may also be given as `key=value`. Unknown keys are ignored with a warning in `pipeline_warnings`. The decision lands in `meta["pick_channels"]` and the QC report ("Pipeline notes"); when a precondition is missing the step leaves the data unchanged and reports `status: not_applied` with a `fix_hint`.
 
 ## Type Selection
 

@@ -356,6 +356,20 @@ def _prompt_api_key(var: dict):
         print_warning("  Skipped (configure later with 'easybci setup')")
 
 
+def _web_search_status() -> tuple:
+    """(label, available, missing) for the Web Search row of the setup summary.
+
+    Any configured key counts: requests fail over between providers.
+    """
+    keyed = [
+        name for env_var, name in (("TAVILY_API_KEY", "Tavily"), ("EXA_API_KEY", "Exa"))
+        if get_env_value(env_var)
+    ]
+    if keyed:
+        return (f"Web Search & Extract ({', '.join(keyed)})", True, None)
+    return ("Web Search & Extract", False, "EXA_API_KEY or TAVILY_API_KEY")
+
+
 def _print_setup_summary(config: dict, easybci_home):
     """Print the setup completion summary."""
     # Tool availability summary
@@ -384,16 +398,8 @@ def _print_setup_summary(config: dict, easybci_home):
     else:
         tool_status.append(("Mixture of Agents", False, "OPENROUTER_API_KEY"))
 
-    # Web tools (Exa, Parallel, Firecrawl, or Tavily)
-    if subscription_features.web.managed_by_bci_team:
-        tool_status.append(("Web Search & Extract (managed gateway)", True, None))
-    elif subscription_features.web.available:
-        label = "Web Search & Extract"
-        if subscription_features.web.current_provider:
-            label = f"Web Search & Extract ({subscription_features.web.current_provider})"
-        tool_status.append((label, True, None))
-    else:
-        tool_status.append(("Web Search & Extract", False, "EXA_API_KEY, PARALLEL_API_KEY, FIRECRAWL_API_KEY/FIRECRAWL_API_URL, TAVILY_API_KEY, or SEARXNG_URL"))
+    # Web tools (Tavily / Exa)
+    tool_status.append(_web_search_status())
 
     if subscription_features.modal.managed_by_bci_team:
         tool_status.append(("Modal Execution (managed gateway)", True, None))

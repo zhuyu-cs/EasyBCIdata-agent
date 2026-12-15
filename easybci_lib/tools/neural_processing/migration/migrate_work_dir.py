@@ -41,6 +41,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
 import sys
 import tarfile
 import time
@@ -164,7 +165,7 @@ def plan_migration(work_dir: Path) -> List[Action]:
 
     # ---- pipeline versions ----
     versions = _find_pipeline_versions(wd)
-    code_dir = wd / "code"
+    code_dir = _code_dir(wd)
     # Archive scripts live under <work_dir>/middle_process/code/, NOT under
     # <work_dir>/code/middle_process/ (the latter is a contract violation —
     # see plans/multi-session-routing/00-overview.md "no middle_process under

@@ -1,0 +1,17 @@
+name: EEGNet
+aliases: ["eegnet-8,2", "eegnet-4,2", "eeg net"]
+kind: deep
+task: classification
+compatible_modalities: [eeg]
+compatible_goals: [classification, online_inference]
+input_contract:
+  sfreq_hz: {value: 128, confidence: medium, citation: "Lawhern et al. 2018 — all datasets resampled to 128 Hz"}
+  band_hz: {value: [4, 40], confidence: medium, citation: "Lawhern et al. 2018 — SMR (BCI IV 2a) band-pass 4–40 Hz; ERP datasets used 1–40 Hz"}
+  causal: {value: false, confidence: high}
+reference_preprocessing:
+  - {step: "bandpass:4,40", citation: "Lawhern et al. 2018 (SMR)", confidence: medium}
+  - {step: "resample:128", citation: "Lawhern et al. 2018", confidence: medium}
+notes:
+  - "ERP paradigms in the paper used a 1–40 Hz band instead of 4–40 Hz."
+citations:
+  - "Lawhern VJ et al. EEGNet: a compact convolutional neural network for EEG-based brain-computer interfaces. J Neural Eng 2018;15:056013."

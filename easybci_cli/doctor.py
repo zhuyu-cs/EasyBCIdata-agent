@@ -139,6 +139,34 @@ def check_info(text: str):
     print(f"    {color('→', Colors.CYAN)} {text}")
 
 
+_DECODER_INSTALL = "uv sync --extra all --extra exa --extra decoder-deep --extra decoder-riemann --locked"
+
+
+def decoder_runtime_report() -> dict:
+    """torch / pyriemann versions and CUDA usability, without importing them when absent."""
+    import importlib.metadata as md
+    import importlib.util as u
+
+    def _ver(name):
+        if u.find_spec(name) is None:
+            return None
+        try:
+            return md.version(name)
+        except md.PackageNotFoundError:
+            return "unknown"
+
+    rep = {"torch": _ver("torch"), "pyriemann": _ver("pyriemann"), "cuda_available": None,
+           "gpu_count": None, "install": _DECODER_INSTALL}
+    if rep["torch"]:
+        try:
+            import torch
+            rep["gpu_count"] = int(torch.cuda.device_count())
+            rep["cuda_available"] = bool(torch.cuda.is_available())
+        except Exception:  # noqa: BLE001 — a broken CUDA stack must not break doctor
+            pass
+    return rep
+
+
 def _check_gateway_service_linger(issues: list[str]) -> None:
     """Warn when a systemd user gateway service will stop after logout."""
     try:
@@ -1685,6 +1713,22 @@ def run_doctor(args):
         )
     except Exception as exc:
         msg = f"runtime scope probe: {exc}"
+        print(color(f"  ✗ {msg}", Colors.RED))
+        manual_issues.append(msg)
+    try:
+        dr = decoder_runtime_report()
+        if dr["torch"] and dr["pyriemann"]:
+            check_ok(f"Decoder runtime: torch {dr['torch']}, pyriemann {dr['pyriemann']}")
+        else:
+            missing = [n for n in ("torch", "pyriemann") if not dr[n]]
+            check_warn(f"Decoder runtime: {', '.join(missing)} not installed", f"run: {dr['install']}")
+        if dr["gpu_count"]:
+            if dr["cuda_available"]:
+                check_info(f"CUDA usable, {dr['gpu_count']} GPU(s)")
+            else:
+                check_warn("a GPU is present but CUDA is not usable — deep decoders will train on the CPU")
+    except Exception as exc:  # noqa: BLE001
+        msg = f"decoder runtime probe: {exc}"
         print(color(f"  ✗ {msg}", Colors.RED))
         manual_issues.append(msg)
 
