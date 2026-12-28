@@ -223,7 +223,7 @@ def build_top_level_parser():
         "--tui",
         action="store_true",
         default=False,
-        help="Launch the modern TUI instead of the classic REPL",
+        help="Launch the TypeScript + Ink TUI (default in interactive TTY)",
     )
     _inherited_flag(
         parser,
@@ -396,7 +396,7 @@ def build_top_level_parser():
         "--tui",
         action="store_true",
         default=False,
-        help="Launch the modern TUI instead of the classic REPL",
+        help="Launch the TypeScript + Ink TUI (default in interactive TTY)",
     )
     _inherited_flag(
         chat_parser,

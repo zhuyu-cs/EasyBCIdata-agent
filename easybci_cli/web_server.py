@@ -3766,7 +3766,6 @@ async def get_models_analytics(days: int = 30):
 # ---------------------------------------------------------------------------
 
 import re
-import asyncio
 
 # PTY bridge is POSIX-only (depends on fcntl/termios/ptyprocess).  On native
 # Windows the import raises; catch and leave PtyBridge=None so the rest of
@@ -3829,7 +3828,7 @@ def _resolve_chat_argv(
 
     Session resume is propagated via the ``EASYBCI_TUI_RESUME`` env var —
     matching what ``easybci_cli.main._launch_tui`` does for the CLI path.
-    Appending ``--resume <id>`` to argv doesn't work because ``ui-tui`` does
+    Appending ``--resume <id>`` to argv doesn't work because ``easybci_cli/tui`` does
     not parse its argv.
 
     `sidecar_url` (when set) is forwarded as ``EASYBCI_TUI_SIDECAR_URL`` so
@@ -3838,7 +3837,7 @@ def _resolve_chat_argv(
     """
     from easybci_cli.main import PROJECT_ROOT, _make_tui_argv
 
-    argv, cwd = _make_tui_argv(PROJECT_ROOT / "ui-tui", tui_dev=False)
+    argv, cwd = _make_tui_argv(PROJECT_ROOT / "easybci_cli" / "tui", tui_dev=False)
     env = os.environ.copy()
     env.setdefault("NODE_ENV", "production")
     # Browser-embedded chat should prefer stable wheel-based scrollback over

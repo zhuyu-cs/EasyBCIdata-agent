@@ -3777,6 +3777,7 @@ def _handle_scan_dataset_quality(args, **_kw):
         "success": True,
         "n_files": j["n_files"], "n_kept": j["n_kept"],
         "dataset_quality": _dataset_quality_payload(j),
+        "governance_audit": out.get("governance_audit"),
         "failed": out["failed"],
         "next_action": {
             "next_tool": "deep_inspect", "data_path": out["representative"],
@@ -5715,6 +5716,19 @@ def _dataset_quality_md(block: Optional[dict]) -> str:
     return render_reasoning_section(block)
 
 
+def _governance_audit_md(work_dir) -> str:
+    if not work_dir:
+        return ""
+    from easybci_lib.tools.neural_processing.governance.rules_registry import (
+        load_governance_audit,
+        render_forensics_markdown,
+    )
+    audit = load_governance_audit(work_dir)
+    if not audit or not (audit.get("summary") or {}).get("must_present"):
+        return ""
+    return render_forensics_markdown(audit)
+
+
 def _ocular_block(args: dict, work_dir, steps, *, analysis_goal, modality,
                   paradigm=None) -> Optional[dict]:
     """Plan-time ocular-artifact coverage of the proposed steps (fail-open).
@@ -5981,7 +5995,7 @@ def _handle_propose_pipeline_evidence(args, **kw):
             rationales=rationale,
             evidence_per_step=evidence_per_step,
         )
-        _pre_steps_md = (_alg["section_md"] + _dataset_quality_md(_dq) + _wplan["sections_md"]
+        _pre_steps_md = (_alg["section_md"] + _governance_audit_md(output_path) + _dataset_quality_md(_dq) + _wplan["sections_md"]
                          + (_render_ocular_section(_ocular) if _ocular else ""))
         if _pre_steps_md:
             _h1, _sep, _rest = md.partition("\n")
@@ -6385,7 +6399,7 @@ def _handle_propose_pipeline(args, **kw):
     if _alg["rejection"]:
         return json.dumps(_alg["rejection"], ensure_ascii=False)
     # Sections shown before the steps at confirm time (_render_staged_pipeline).
-    _pre_steps_md = (_alg["section_md"] + _dataset_quality_md(_dq) + _wplan["sections_md"]
+    _pre_steps_md = (_alg["section_md"] + _governance_audit_md(work_dir) + _dataset_quality_md(_dq) + _wplan["sections_md"]
                      + (_render_ocular_section(_ocular) if _ocular else ""))
     _proposal_payload = {
         "modality": modality,
@@ -8040,7 +8054,29 @@ def _handle_export_repo(args, **kw):
     if _proven is not None:
         result["proven_skill"] = _proven
     if result.get("success", True):
-        result.update(_search_delivery_block(Path(output_dir), result.get("decoder_reproduced")))
+        _search_blk = _search_delivery_block(Path(output_dir), result.get("decoder_reproduced"))
+        if _search_blk:
+            result.update(_search_blk)
+        elif isinstance(result.get("baseline_ladder"), dict):
+            _bl = result["baseline_ladder"]
+            _bl_hint = (
+                "The final answer must summarize the research-mode baseline ladder "
+                "comparison from baseline_ladder (passthrough vs textbook vs proposed, "
+                "source_file, absolute QC metrics, anchored scores, and beats_passthrough). "
+                "Use only these numbers; README.md contains the same table."
+            )
+            if _bl.get("beats_passthrough") is False:
+                _bl_hint += (
+                    " beats_passthrough is false: state clearly that the proposed pipeline "
+                    "did not outperform passthrough on the anchored ladder and was therefore "
+                    "not crystallized as a proven skill."
+                )
+            if _bl.get("expectation_missed"):
+                _bl_hint += (
+                    " expectation_missed is non-empty: report each missed expected_effect "
+                    "transparently."
+                )
+            result["next_action"] = {"must_present": True, "hint": _bl_hint}
 
     # Fix A-2 — Drain any QC payloads still pending for this work_dir and
     # write their figures + per-session QC reports.  Defensive: when the

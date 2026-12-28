@@ -20,7 +20,8 @@ OutputFormat = Literal["nwb"]
 OutputFormatOrAuto = Literal["nwb", "auto"]
 
 INVASIVE_MODALITIES: frozenset[str] = frozenset({
-    "seeg", "ecog", "ieeg", "dbs", "spike", "spikes", "unit", "units",
+    "seeg", "ecog", "ieeg", "dbs", "lfp", "spike", "spikes",
+    "unit", "units", "neuropixel", "neuropixels",
 })
 
 

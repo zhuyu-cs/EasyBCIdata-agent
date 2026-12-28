@@ -15,7 +15,6 @@ from typing import Any, Callable, Dict
 
 from easybci_lib.tools.neural_processing.decoder.search.config import settings
 from easybci_lib.tools.neural_processing.decoder.search.context import SearchError
-from easybci_lib.tools.neural_processing.decoder.search.engine import Deadline, Search
 from easybci_lib.tools.neural_processing.progress.context import end_stage_if_active, start_stage_if_active
 from easybci_lib.tools.neural_processing.return_budget import cap_return
 from easybci_lib.tools.registry import registry
@@ -126,11 +125,18 @@ def _error(exc: SearchError) -> str:
                        "fix_hint": _FIX_HINTS.get(exc.code, ""), **exc.details}, ensure_ascii=False, default=str)
 
 
-def _deadline() -> Deadline:
+def _engine():
+    # Lazy import keeps heavy ML deps (sklearn/scipy/pandas) out of CLI startup.
+    from easybci_lib.tools.neural_processing.decoder.search.engine import Deadline, Search
+    return Deadline, Search
+
+
+def _deadline():
+    Deadline, _ = _engine()
     return Deadline(float(settings().get("slice_seconds") or 1500))
 
 
-def _changed(s: Search, args: Dict[str, Any]) -> bool:
+def _changed(s: Any, args: Dict[str, Any]) -> bool:
     cfg = s.cfg
     if cfg is None:
         return False
@@ -159,6 +165,7 @@ def _handle_optimize(args: Dict[str, Any], **_kw: Any) -> str:
     wd = str(args.get("work_dir") or "")
 
     def go() -> str:
+        _, Search = _engine()
         s = Search(wd)
         if args.get("restart"):
             s.restart()
@@ -188,11 +195,13 @@ def _handle_optimize(args: Dict[str, Any], **_kw: Any) -> str:
 
 def _handle_evaluate(args: Dict[str, Any], **_kw: Any) -> str:
     wd = str(args.get("work_dir") or "")
+    _, Search = _engine()
     return _run(lambda: _ok(Search(wd).combine(args.get("candidates"), _deadline()), wd))
 
 
 def _handle_finalize(args: Dict[str, Any], **_kw: Any) -> str:
     wd = str(args.get("work_dir") or "")
+    _, Search = _engine()
     return _run(lambda: _ok(Search(wd).finalize(_deadline()), wd))
 
 

@@ -1,5 +1,6 @@
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { turnSteps, type Step, type TurnItem, type TurnStatus } from "@/lib/turns";
+import type { UiCard } from "@/lib/runsClient";
 import { formatDuration } from "@/lib/utils";
 import { readExpandChoice, saveExpandChoice } from "@/lib/stepExpansion";
 import { Collapse } from "./Collapse";
@@ -203,10 +204,45 @@ function StepResult({ step }: { step: Step }) {
   );
 }
 
+function UiCardSummary({ card }: { card: UiCard }) {
+  const accent =
+    card.status === "error"
+      ? "var(--accent-red)"
+      : card.status === "warn"
+        ? "var(--accent-amber, var(--accent-yellow, var(--text-secondary)))"
+        : "var(--accent-green)";
+  return (
+    <div
+      className="ml-8 mr-2 mb-1 px-2.5 py-1.5 rounded-md border text-[11px]"
+      style={{ background: "var(--bg-input)", borderColor: "var(--border-primary)" }}
+    >
+      <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5">
+        <span className="font-medium" style={{ color: accent }}>
+          {t(card.title)}
+        </span>
+        {card.metrics.map((m) => (
+          <span key={m.label} className="font-mono" style={{ color: "var(--text-secondary)" }}>
+            <span style={{ color: "var(--text-muted)" }}>{m.label}=</span>
+            {m.value}
+          </span>
+        ))}
+      </div>
+      {card.warnings.length > 0 && (
+        <div className="mt-1 space-y-0.5" style={{ color: "var(--accent-amber, var(--accent-red))" }}>
+          {card.warnings.map((w, idx) => (
+            <div key={idx}>! {w}</div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const StepRow = memo(function StepRow({ step, index, kind, thinking }: NumberedStep) {
   const [open, setOpen] = useState(false);
   const hasResult = !!step.result;
-  const hasDetail = hasResult || !!thinking;
+  const hasDetail = hasResult || !!thinking || !!step.uiCard;
+  const cardWarns = step.uiCard?.warnings.length ?? 0;
   const tone =
     step.status === "running"
       ? "var(--accent-green)"
@@ -229,6 +265,15 @@ const StepRow = memo(function StepRow({ step, index, kind, thinking }: NumberedS
         <span className="shrink-0" style={{ color: tone }}>{STEP_ICONS[step.tool] ?? DEFAULT_ICON}</span>
         <span className="font-mono text-[12px] truncate shrink-0 max-w-[45%]" style={{ color: "var(--text-secondary)" }}>{step.tool}</span>
         <span className="text-[11px] truncate flex-1 min-w-0" style={{ color: "var(--text-muted)" }}>{step.preview}</span>
+        {cardWarns > 0 && (
+          <span
+            className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
+            style={{ color: "var(--accent-amber, var(--accent-red))", background: "var(--bg-input)" }}
+            title={step.uiCard?.warnings.join("; ")}
+          >
+            ! {cardWarns}
+          </span>
+        )}
         <StatusTag step={step} kind={kind} />
         {hasDetail && <Chevron open={open} />}
       </button>
@@ -240,6 +285,7 @@ const StepRow = memo(function StepRow({ step, index, kind, thinking }: NumberedS
               {thinking}
             </div>
           )}
+          {step.uiCard && <UiCardSummary card={step.uiCard} />}
           {hasResult && <StepResult step={step} />}
         </Collapse>
       )}

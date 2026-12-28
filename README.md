@@ -195,4 +195,4 @@ The plan then shows an `## Algorithm` section (input contract with sources, vali
 
 ## Acknowledgements
 
-Parts of the agent-management design in EasyBCI-Data Agent are inherited from [**Hermes-Agent**](https://github.com/nousresearch/hermes-agent). Thanks for the open-source groundwork.
+Parts of the agent-management design in EasyBCI-Data Agent are inherited from [**Hermes-Agent**](https://github.com/nousresearch/hermes-agent), and terminal UI interaction patterns (compact status rails and `Ctrl+O` detail expand/collapse) draw inspiration from [**Gemini CLI**](https://github.com/google-gemini/gemini-cli). Thanks for the open-source groundwork.

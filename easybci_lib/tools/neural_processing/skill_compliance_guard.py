@@ -112,6 +112,10 @@ def evaluate(abs_path: str, *, source: str) -> Tuple[bool, Optional[dict]]:
             "middle_process/ is the only scratch area you can write to freely.",
             "After proposal.confirmed, you may patch EXISTING code/*.py "
             "to fix bugs (not create new files).",
+            "For downstream / custom analysis (e.g. neural manifolds, custom "
+            "private analysis pipelines, general coding) outside data governance, "
+            "write scripts and outputs to a separate workspace outside "
+            "*_preprocess_work_dir/ (such as <name>_analysis_work_dir/).",
         ],
     }
     return False, denial

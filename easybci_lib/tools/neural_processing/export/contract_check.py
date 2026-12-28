@@ -1198,6 +1198,26 @@ def maybe_crystallize_proven(work_dir: str, date_str: str) -> Dict[str, Any]:
             return {"crystallized": False, "reason": "decoder_no_signal",
                     "score": signal.get("score"), "chance_level": signal.get("chance_level")}
 
+        # Research-mode baseline ladder gate: reject no-op or over-cleaned pipelines
+        # that fail to beat passthrough when an anchored ladder exists.
+        expectation_missed: List[Dict[str, Any]] = []
+        try:
+            from easybci_lib.tools.neural_processing.quality.baseline_ladder import (
+                load_baseline_ladder as _load_bl,
+            )
+            _ladder = _load_bl(root)
+            if _ladder and not _ladder.get("unanchored"):
+                expectation_missed = list(_ladder.get("expectation_missed") or [])
+                if _ladder.get("beats_passthrough") is False:
+                    return {
+                        "crystallized": False,
+                        "reason": "did_not_beat_passthrough",
+                        "delta_vs_passthrough": _ladder.get("delta_vs_passthrough"),
+                        "expectation_missed": expectation_missed,
+                    }
+        except Exception:
+            pass
+
         profile = _gather_profile(root)
 
         # Gate 1: goal must be crystallize-eligible
@@ -1247,13 +1267,24 @@ def maybe_crystallize_proven(work_dir: str, date_str: str) -> Dict[str, Any]:
             result = smt._edit_skill(name, content)
             if result.get("success"):
                 logger.info("Updated proven pipeline skill from the same run: %s", name)
-                return {"crystallized": True, "updated": True, "name": name, "path": result.get("path")}
+                out_res: Dict[str, Any] = {
+                    "crystallized": True,
+                    "updated": True,
+                    "name": name,
+                    "path": result.get("path"),
+                }
+                if expectation_missed:
+                    out_res["expectation_missed"] = expectation_missed
+                return out_res
             return {"crystallized": False, "reason": "update_failed",
                     "error": result.get("error"), "name": name}
         result = smt._create_skill(name, content, category="proven-pipelines")
         if result.get("success"):
             logger.info("Crystallized proven pipeline skill: %s", name)
-            return {"crystallized": True, "name": name, "path": result.get("path")}
+            out_res = {"crystallized": True, "name": name, "path": result.get("path")}
+            if expectation_missed:
+                out_res["expectation_missed"] = expectation_missed
+            return out_res
         return {"crystallized": False, "reason": "create_failed",
                 "error": result.get("error"), "name": name}
     except Exception as exc:

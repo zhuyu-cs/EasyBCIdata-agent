@@ -1,5 +1,19 @@
 import { warn } from "./debug";
 
+export interface UiCardMetric {
+  label: string;
+  value: string;
+}
+
+export interface UiCard {
+  kind: string;
+  tool?: string;
+  title: string;
+  status: "ok" | "warn" | "error";
+  metrics: UiCardMetric[];
+  warnings: string[];
+}
+
 export interface RunEvent {
   event: string;
   run_id: string;
@@ -15,6 +29,8 @@ export interface RunEvent {
   // tool.completed: head of the result and its original length.
   result_preview?: string;
   result_chars?: number;
+  // tool.completed: optional canonical structured summary card shared with CLI.
+  ui_card?: UiCard;
   output?: string;
   usage?: { input_tokens: number; output_tokens: number; total_tokens: number };
   command?: string;

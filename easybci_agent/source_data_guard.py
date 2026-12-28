@@ -34,15 +34,22 @@ _DENY_REGISTER_AS_DIR: frozenset[str] = frozenset({
     "/Users",
 })
 
-_WORK_DIR_SUFFIXES = ("_preprocess_work_dir", "_preprocess_work_dirs")
+_WORK_DIR_SUFFIXES = (
+    "_preprocess_work_dir",
+    "_preprocess_work_dirs",
+    "_analysis_work_dir",
+    "_analysis_work_dirs",
+)
 
 
 def _is_work_dir_path(resolved: str) -> bool:
-    """True if *resolved* is inside a pipeline work directory.
+    """True if *resolved* is inside a pipeline or downstream analysis work directory.
 
-    Work directories (``*_preprocess_work_dir/``) are tool-chain OUTPUT, not
-    source data — they must be exempt from the source-data read/write barrier
-    even when their parent directory is registered as a protected source dir.
+    Work directories (``*_preprocess_work_dir/`` and ``*_analysis_work_dir/``)
+    are tool-chain / downstream-analysis OUTPUT, not source data — they are
+    exempt from the parent-directory write barrier even when their parent
+    directory is registered as a protected source dir (registered source files
+    themselves remain unconditionally immutable via ``is_source_data``).
     """
     parts = Path(resolved).parts
     for part in parts:

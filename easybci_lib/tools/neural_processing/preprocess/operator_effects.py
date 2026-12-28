@@ -72,11 +72,6 @@ OPERATOR_EFFECTS: dict[str, str] = {
         "Drop non-data channels (Trigger / Stim, etc.) and keep only the "
         "EEG / EOG channels usable for modeling."
     ),
-    "regression_eog": (
-        "Regression-correct using the dedicated EOG channels, subtracting the "
-        "EOG-correlated component from each EEG channel — more deterministic "
-        "than ICA."
-    ),
     "regression_ecg": (
         "Regression-correct using the ECG channel to remove cardiac crosstalk."
     ),

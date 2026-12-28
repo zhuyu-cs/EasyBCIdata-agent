@@ -469,14 +469,20 @@ else
 fi
 
 # ============================================================================
-# Optional: build the WebUI (only if user touched easybci_web/ sources)
+# Frontend bundles: WebUI (easybci_web → easybci_cli/web_dist) &
+#                   TUI   (easybci_cli/tui → easybci_cli/tui_dist)
 # ============================================================================
-# The wheel ships a pre-built bundle in easybci_cli/web_dist/, so skip when:
-#   • web_dist/ exists AND is newer than easybci_web/src/  → nothing to do
-#   • Node 20+ is not installed                            → tell the user how
-# Always rebuild when easybci_web/src/ has been edited (developers' workflow).
+# Both bundles ship pre-built inside the wheel AND uv installs portable
+# Node.js 22 LTS via nodejs-wheel==22.20.0 into venv/bin/{node,npm}.
+# Rebuild automatically whenever local frontend sources are newer than dist/.
+if [ -d "$SCRIPT_DIR/venv/bin" ]; then
+    export PATH="$SCRIPT_DIR/venv/bin:$PATH"
+fi
+
 WEB_SRC_DIR="$SCRIPT_DIR/easybci_web"
 WEB_DIST_DIR="$SCRIPT_DIR/easybci_cli/web_dist"
+TUI_SRC_DIR="$SCRIPT_DIR/easybci_cli/tui"
+TUI_DIST_ENTRY="$SCRIPT_DIR/easybci_cli/tui_dist/entry.js"
 
 _needs_web_build() {
     [ -d "$WEB_SRC_DIR/src" ] || return 1
@@ -486,6 +492,16 @@ _needs_web_build() {
     newest_src="$(find "$WEB_SRC_DIR/src" "$WEB_SRC_DIR/package.json" \
         "$WEB_SRC_DIR/vite.config.ts" "$WEB_SRC_DIR/index.html" \
         -type f -newer "$WEB_DIST_DIR/index.html" -print -quit 2>/dev/null)"
+    [ -n "$newest_src" ]
+}
+
+_needs_tui_build() {
+    [ -d "$TUI_SRC_DIR/src" ] || return 1
+    [ -f "$TUI_DIST_ENTRY" ] || return 0
+    local newest_src
+    newest_src="$(find "$TUI_SRC_DIR/src" "$TUI_SRC_DIR/package.json" \
+        "$TUI_SRC_DIR/build.mjs" \
+        -type f -newer "$TUI_DIST_ENTRY" -print -quit 2>/dev/null)"
     [ -n "$newest_src" ]
 }
 
@@ -545,29 +561,33 @@ _install_node20() {
     return 0
 }
 
-if _needs_web_build; then
+_want_web=false
+_want_tui=false
+_needs_web_build && _want_web=true
+_needs_tui_build && _want_tui=true
+
+if [ "$_want_web" = true ] || [ "$_want_tui" = true ]; then
     echo ""
-    echo -e "${CYAN}→${NC} WebUI sources changed (or no prebuilt bundle found) — building..."
+    echo -e "${CYAN}→${NC} Frontend sources changed (or prebuilt bundle missing) — building..."
     _node_ok=false
     if command -v node >/dev/null 2>&1; then
         _node_major="$(node --version 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/')"
         if [ -n "$_node_major" ] && [ "$_node_major" -ge "$_NODE_MIN_MAJOR" ]; then
             _node_ok=true
+            echo -e "${GREEN}✓${NC} Using Node $(node --version) ($(command -v node))"
         else
-            echo -e "${YELLOW}⚠${NC} Node $_node_major detected — Vite 7 requires Node ${_NODE_MIN_MAJOR}+."
+            echo -e "${YELLOW}⚠${NC} Node $_node_major detected — frontends require Node ${_NODE_MIN_MAJOR}+."
         fi
     else
         echo -e "${YELLOW}⚠${NC} Node.js not found."
     fi
 
     if [ "$_node_ok" = false ]; then
-        # Auto-install Node $_NODE_MIN_MAJOR+ so the WebUI works out of the box.
-        # Asks once; honors -y/--yes if the user wants fully unattended setup.
         _do_install_node=false
         if [ "${EASYBCI_AUTO_INSTALL_NODE:-}" = "1" ] || [ "${YES:-}" = "1" ]; then
             _do_install_node=true
         else
-            read -p "Install Node ${_NODE_MIN_MAJOR} now so the WebUI builds? [Y/n] " -n 1 -r
+            read -p "Install Node ${_NODE_MIN_MAJOR} now so the frontends build? [Y/n] " -n 1 -r
             echo
             if [[ $REPLY =~ ^[Yy]$ ]] || [[ -z $REPLY ]]; then
                 _do_install_node=true
@@ -583,21 +603,34 @@ if _needs_web_build; then
                     echo -e "${YELLOW}⚠${NC} Node install completed but version is still <${_NODE_MIN_MAJOR}. Restart your shell and retry."
                 fi
             else
-                echo -e "${YELLOW}⚠${NC} Auto-install failed. Install Node ${_NODE_MIN_MAJOR}+ manually then rerun this script:"
-                echo "      curl -fsSL https://deb.nodesource.com/setup_${_NODE_MIN_MAJOR}.x | sudo -E bash -"
-                echo "      sudo apt-get install -y nodejs   # or: brew install node@${_NODE_MIN_MAJOR}"
+                echo -e "${YELLOW}⚠${NC} Auto-install failed. Install Node ${_NODE_MIN_MAJOR}+ manually then rerun this script."
             fi
         else
-            echo "    Skipping WebUI build — install Node ${_NODE_MIN_MAJOR}+ and rerun later."
+            echo "    Skipping frontend build — prebuilt bundles will be used if present."
         fi
     fi
 
-    if [ "$_node_ok" = true ]; then
+    if [ "$_node_ok" = true ] && [ "$_want_tui" = true ]; then
+        (
+            cd "$TUI_SRC_DIR" || exit 1
+            if [ ! -d node_modules ]; then
+                echo -e "${CYAN}→${NC} Installing TUI npm deps (deterministic via package-lock.json)..."
+                npm ci --silent --no-fund --no-audit 2>&1 | tail -3
+            fi
+            if npm run build 2>&1 | tail -3; then
+                echo -e "${GREEN}✓${NC} TUI built into easybci_cli/tui_dist/entry.js"
+            else
+                echo -e "${YELLOW}⚠${NC} TUI build failed — existing prebuilt bundle will be used if present."
+            fi
+        )
+    fi
+
+    if [ "$_node_ok" = true ] && [ "$_want_web" = true ]; then
         (
             cd "$WEB_SRC_DIR" || exit 1
             if [ ! -d node_modules ]; then
-                echo -e "${CYAN}→${NC} Installing npm deps (one-time, ~1 min)..."
-                npm install --silent 2>&1 | tail -3
+                echo -e "${CYAN}→${NC} Installing WebUI npm deps (deterministic via package-lock.json)..."
+                npm ci --silent --no-fund --no-audit 2>&1 | tail -3
             fi
             if npm run build 2>&1 | tail -3; then
                 echo -e "${GREEN}✓${NC} WebUI built into $(realpath --relative-to="$SCRIPT_DIR" "$WEB_DIST_DIR")/"

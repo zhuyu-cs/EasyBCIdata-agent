@@ -192,7 +192,11 @@ def op_laplacian_ref(d, param):
     if len(eeg) < 3 or missing:
         return _not_applied(d, "laplacian_ref", "no_positions",
                             "add set_montage:auto first (no position for {})".format(missing[:5] or eeg))
-    method, k = cfg["method"], int(cfg["knn"])
+    method = (cfg["method"] or "knn").strip().lower()
+    if method not in ("knn", "spline"):
+        _warn_meta(out0["meta"], "[laplacian_ref] unknown method {!r}; falling back to 'knn'".format(method))
+        method = "knn"
+    k = int(cfg["knn"])
 
     def fn(raw):
         data = raw.get_data()

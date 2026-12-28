@@ -41,6 +41,7 @@ from easybci_lib.tools.neural_processing.preprocess.operator_vocab import (
     normalize_steps as _normalize_steps,
 )
 from easybci_lib.tools.neural_processing.quality import data_rank as _data_rank
+from easybci_lib.tools.neural_processing.quality import final_qc_suite as _final_qc_suite
 from easybci_lib.tools.neural_processing.quality import session_consistency as _session_consistency
 from easybci_lib.tools.neural_processing.quality import time_separability as _time_separability
 from easybci_lib.tools.neural_processing.quality import trial_reject as _trial_reject
@@ -485,14 +486,25 @@ def _apply_chunked_filter_inplace(data, sfreq, kind, params, budget_mb=None,
     else:
         return data
 
-    if budget_mb is None:
+    _env_chunk_s = _os.environ.get("EASYBCI_FILTER_CHUNK_S")
+    _explicit_chunk = False
+    if _env_chunk_s:
         try:
-            budget_mb = float(_os.environ.get("EASYBCI_MEMORY_BUDGET_MB") or 4000)
+            _cs = float(_env_chunk_s)
+            if _cs > 0:
+                chunk_samples = max(256, int(round(_cs * sfreq)))
+                _explicit_chunk = True
         except (TypeError, ValueError):
-            budget_mb = 4000.0
-    chunk_samples = max(_min_chunk_samples,
-                        int(budget_mb * 0.4 * 1e6 / (n_ch * 4)))
-    if chunk_samples >= int(n_samp * 0.8):
+            _explicit_chunk = False
+    if not _explicit_chunk:
+        if budget_mb is None:
+            try:
+                budget_mb = float(_os.environ.get("EASYBCI_MEMORY_BUDGET_MB") or 4000)
+            except (TypeError, ValueError):
+                budget_mb = 4000.0
+        chunk_samples = max(_min_chunk_samples,
+                            int(budget_mb * 0.4 * 1e6 / (n_ch * 4)))
+    if (not _explicit_chunk and chunk_samples >= int(n_samp * 0.8)) or chunk_samples >= n_samp:
         data[:] = sosfiltfilt(sos, data, axis=1).astype(np.float32, copy=False)
         return data
 
@@ -504,11 +516,11 @@ def _apply_chunked_filter_inplace(data, sfreq, kind, params, budget_mb=None,
             except (TypeError, ValueError):
                 overlap_sec = None
         if overlap_sec is None:
-            # Auto: 4 e-folds of the slowest transient (~ 4 / fc seconds),
-            # clamped to a sensible range so short data still chunks and huge
-            # data doesn't waste memory on a giant overlap buffer.
+            # Auto: 6 e-folds of the slowest transient (~ 6 / fc seconds) so
+            # chunked sosfiltfilt stays numerically equivalent (< 1e-5 * std)
+            # across arbitrary chunk sizes without excessive memory overhead.
             if lo_cutoff_hz and lo_cutoff_hz > 0:
-                overlap_sec = max(2.0, min(16.0, 4.0 / lo_cutoff_hz))
+                overlap_sec = max(2.0, min(24.0, 6.0 / lo_cutoff_hz))
             else:
                 overlap_sec = 2.0
     overlap = max(1, int(sfreq * overlap_sec))
@@ -939,6 +951,10 @@ def op_drop_nondata_channels(d, param):
     reason is recorded in ``meta["dropped_channels_reasons"]``.
     """
     mode = (param or "data_only").strip().lower()
+    _bad_mode_warn = None
+    if mode not in ("data_only", "markers_only"):
+        _bad_mode_warn = "[drop_nondata_channels] unknown mode {{!r}}; falling back to 'data_only'".format(mode)
+        mode = "data_only"
     channels = list(d["channels"])
     data = np.asarray(d["data"])
     _ct_in = (d.get("meta") or {{}}).get("ch_types")
@@ -950,11 +966,17 @@ def op_drop_nondata_channels(d, param):
             dropped.append(ch); reasons[ch] = why; continue
         keep.append(i)
     if not keep:
-        return dict(d)
+        out_empty = dict(d)
+        if _bad_mode_warn:
+            out_empty["meta"] = dict(d.get("meta") or {{}})
+            _warn_meta(out_empty["meta"], _bad_mode_warn)
+        return out_empty
     out = dict(d)
     out["data"] = data[keep, :]
     out["channels"] = [channels[i] for i in keep]
     out["meta"] = dict(d.get("meta", {{}}))
+    if _bad_mode_warn:
+        _warn_meta(out["meta"], _bad_mode_warn)
     out["meta"]["dropped_channels"] = list(out["meta"].get("dropped_channels", [])) + dropped
     if reasons:
         out["meta"]["dropped_channels_reasons"] = dict(
@@ -969,6 +991,10 @@ def op_drop_nondata_channels(d, param):
 def op_scale(d, param):
     """Per-channel amplitude normalisation. param=robust|zscore|minmax."""
     method = (param or "robust").strip().lower()
+    _scale_warn = None
+    if method not in ("robust", "zscore", "minmax"):
+        _scale_warn = "[scale] unknown method {{!r}}; falling back to 'robust'".format(method)
+        method = "robust"
     data = np.asarray(d["data"], dtype=np.float64)
     if method == "zscore":
         mu = np.nanmean(data, axis=1, keepdims=True)
@@ -992,6 +1018,8 @@ def op_scale(d, param):
     out["data"] = scaled.astype(np.float32)
     # Normalised data no longer carries a physical unit.
     out["meta"] = dict(d.get("meta") or {{}}, data_unit="unitless")
+    if _scale_warn:
+        _warn_meta(out["meta"], _scale_warn)
     return out
 
 
@@ -1289,6 +1317,8 @@ def op_reject_bad_segments(d, param):
     meta = dict(d.get("meta") or {{}})
     out = dict(d)
     out["meta"] = meta
+    if cfg.get("method") not in ("auto", "amplitude", "amplitude_threshold", "threshold"):
+        _warn_meta(meta, "[reject_bad_segments] method token {{!r}} maps to amplitude/MAD detection".format(cfg.get("method")))
     data = np.asarray(d["data"])
     fs = float(d.get("frequency") or 0.0)
     if data.ndim != 2 or data.shape[0] == 0 or fs <= 0:
@@ -2497,7 +2527,7 @@ def _format_inspection_hints(report) -> str:
 _NWB_HELPERS_BLOCK = '''
 # --- NWB output helpers (inlined; mirrors easybci_lib/.../nwb_writer.py) ---
 try:
-    from pynwb import NWBFile, NWBHDF5IO
+    from pynwb import NWBFile, NWBHDF5IO, TimeSeries
     from pynwb.ecephys import ElectricalSeries
     from pynwb.file import Subject
     _PYNWB_OK = True
@@ -2507,12 +2537,19 @@ except ImportError:
         import subprocess as _sp_nwb, sys as _sys_nwb, os as _os_nwb
         if _os_nwb.environ.get("EASYBCI_DISABLE_LAZY_INSTALLS") != "1":
             _sp_nwb.check_call([_sys_nwb.executable, "-m", "pip", "install", "pynwb==3.1.3", "hdmf==4.3.1"])
-            from pynwb import NWBFile, NWBHDF5IO
+            from pynwb import NWBFile, NWBHDF5IO, TimeSeries
             from pynwb.ecephys import ElectricalSeries
             from pynwb.file import Subject
             _PYNWB_OK = True
     except Exception:
         _PYNWB_OK = False
+
+_NWB_MODALITY_CONTAINER_MAP = {
+    "fnirs": ("nirs", "timeseries"),
+    "nirs": ("nirs", "timeseries"),
+    "optical": ("nirs", "timeseries"),
+}
+_NWB_DEFAULT_CONTAINER = ("ecephys", "electrical_series")
 
 from datetime import datetime as _dt_nwb, timezone as _tz_nwb
 from collections.abc import Mapping as _Mapping_nwb
@@ -2661,11 +2698,40 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
     eg = nwb.create_electrode_group(name="preprocessed-group", description="EasyBCIdata preprocessing channels.", location="unspecified", device=device)
     nwb.add_electrode_column(name="channel_name", description="MNE channel name.")
     nwb.add_electrode_column(name="channel_type", description="MNE channel type.")
+    _pos_map = {}
+    if info is not None:
+        for _chd in (_nwb_info_get(info, "chs") or []):
+            try:
+                _loc = _chd["loc"][:3]
+                _xyz = (float(_loc[0]), float(_loc[1]), float(_loc[2]))
+                if all(np.isfinite(_c) for _c in _xyz) and any(_c != 0.0 for _c in _xyz):
+                    _pos_map[str(_chd["ch_name"])] = _xyz
+            except Exception:
+                continue
+    _filt_desc = ", ".join(str(_s) for _s in (steps or [])) or "preprocessed"
     for _name, _ctype in zip(ch_names, ch_types):
-        nwb.add_electrode(location="unspecified", group=eg, channel_name=str(_name), channel_type=str(_ctype))
+        _el_kw = {"location": "unspecified", "group": eg, "channel_name": str(_name),
+                  "channel_type": str(_ctype), "filtering": _filt_desc}
+        if str(_name) in _pos_map:
+            _el_kw["x"], _el_kw["y"], _el_kw["z"] = _pos_map[str(_name)]
+        nwb.add_electrode(**_el_kw)
     region = nwb.create_electrode_table_region(region=list(range(n_ch)), description="All preprocessed channels")
-    es = ElectricalSeries(name="preprocessed", data=data_arr.T, electrodes=region, rate=sfreq, starting_time=0.0, description="Continuous post-pipeline signal")
-    nwb.add_acquisition(es)
+    _mod_norm = (modality or "").strip().lower()
+    _proc_name, _container_kind = _NWB_MODALITY_CONTAINER_MAP.get(_mod_norm, _NWB_DEFAULT_CONTAINER)
+    _proc_mod = nwb.create_processing_module(
+        name=_proc_name,
+        description="Preprocessed continuous " + (_mod_norm or "neural") + " signal",
+    )
+    if _container_kind == "timeseries":
+        _unit_str = (meta_d.get("data_unit") if isinstance(meta_d, _Mapping_nwb) else None) or "a.u."
+        _ts_obj = TimeSeries(name="preprocessed", data=data_arr.T, unit=str(_unit_str), rate=sfreq,
+                             starting_time=0.0, description="Continuous post-pipeline signal")
+        _proc_mod.add(_ts_obj)
+    else:
+        es = ElectricalSeries(name="preprocessed", data=data_arr.T, electrodes=region, rate=sfreq,
+                              starting_time=0.0, filtering=_filt_desc,
+                              description="Continuous post-pipeline signal")
+        _proc_mod.add(es)
     # Persist reject_by_labels excised windows (seconds) so build_ai_ready can
     # remap event onsets across the gaps. Stored as a (n,2) scratch array;
     # absent when no excision happened.
@@ -2824,9 +2890,22 @@ def _load_preprocessed_nwb(pre_nwb):
     _mm = None
     with NWBHDF5IO(_pre, "r") as _io_nwb:
         _nwb = _io_nwb.read()
-        _acq = _nwb.acquisition
-        _es_name = "preprocessed" if "preprocessed" in _acq else next(iter(_acq))
-        _es = _acq[_es_name]
+        _es = None
+        if "ecephys" in _nwb.processing:
+            _pm = _nwb.processing["ecephys"]
+            if "preprocessed" in _pm.data_interfaces:
+                _es = _pm.data_interfaces["preprocessed"]
+            elif _pm.data_interfaces:
+                _es = next(iter(_pm.data_interfaces.values()))
+        if _es is None:
+            for _pm in _nwb.processing.values():
+                if "preprocessed" in _pm.data_interfaces:
+                    _es = _pm.data_interfaces["preprocessed"]
+                    break
+        if _es is None:
+            _acq = _nwb.acquisition
+            _es_name = "preprocessed" if "preprocessed" in _acq else next(iter(_acq))
+            _es = _acq[_es_name]
         _dset = _es.data
         _fs = float(_es.rate)
         try:
@@ -3175,6 +3254,7 @@ _random.seed(EASYBCI_SEED)
 np.random.seed(EASYBCI_SEED)
 
 _SCENARIO = "{scenario}"
+_MODALITY = "{modality}"
 
 # Scenario-specific QC thresholds:
 # research — lenient (preserving data is more important than rejecting artifacts)
@@ -3316,58 +3396,18 @@ def _bounded_psd_snr(arr, fs, *, max_seconds=120.0, fmax=80.0):
     return float(p.mean()) / (float(p.std()) + 1e-30)
 
 
-def _compute_metrics(raw_d, proc):
-    rb = raw_d["data"]
-    ra = proc["data"]
-
-    fs_b = float(raw_d["frequency"])
-    fs_a = float(proc["frequency"])
-    snr_before = _bounded_psd_snr(rb, fs_b)
-    snr_after = _bounded_psd_snr(ra, fs_a)
-
-    ra_finite_frac = _finite_fraction(ra)
-    ra_ndim = getattr(ra, "ndim", 0)
-
-    # Scenario-aware grading: research is lenient (preserving data over
-    # rejecting borderline artifacts); clinical is strict.
-    grade_warnings = []
-    finite_ok = ra_finite_frac > _THR["finite_floor"]
-    shape_ok = ra_ndim >= 2 and int(ra.shape[0]) > 0 and int(ra.shape[-1]) > 0
-    snr_drop = snr_after - snr_before
-    if snr_drop < _THR["snr_warn_drop_db"]:
-        grade_warnings.append(
-            "SNR dropped by {{:.1f}} dB (threshold {{:.1f}} dB for {{}} scenario)".format(
-                abs(snr_drop), _THR["snr_warn_drop_db"], _SCENARIO))
-
-    if not finite_ok:
-        grade_warnings.append(
-            "Finite fraction {{:.4f}} below {{}} threshold {{}}".format(
-                ra_finite_frac, _SCENARIO, _THR["finite_floor"]))
-
-    overall_grade = "Pass" if (finite_ok and shape_ok) else "Fail"
-
-    return {{
-        "before": {{
-            "n_channels": int(rb.shape[0]) if getattr(rb, "ndim", 0) else 0,
-            "n_samples": int(rb.shape[-1]) if getattr(rb, "ndim", 0) else 0,
-            "frequency_hz": fs_b,
-            "stats": _chunked_stats(rb),
-            "psd_snr_estimate": snr_before,
-        }},
-        "after": {{
-            "n_channels": int(ra.shape[0]) if getattr(ra, "ndim", 0) else 0,
-            "n_samples": int(ra.shape[-1]) if getattr(ra, "ndim", 0) else 0,
-            "frequency_hz": fs_a,
-            "stats": _chunked_stats(ra),
-            "psd_snr_estimate": snr_after,
-        }},
-        "overall": {{
-            "grade": overall_grade,
-            "scenario": _SCENARIO,
-            "warnings": grade_warnings,
-            "snr_change_db": round(snr_drop, 2),
-        }},
-    }}
+def _compute_metrics(raw_d, proc, *, trials=None, steps=None):
+    return compute_comprehensive_qc(
+        raw_d,
+        proc,
+        modality=_MODALITY,
+        scenario=_SCENARIO,
+        thresholds=_THR,
+        trials=trials,
+        steps=steps,
+        chunked_stats_fn=_chunked_stats,
+        finite_fraction_fn=_finite_fraction,
+    )
 
 
 def _write_report(qc_dir, session_id, subject_id, data_path, steps, metrics, stem="",
@@ -3403,14 +3443,19 @@ def _write_report(qc_dir, session_id, subject_id, data_path, steps, metrics, ste
         "- Session: `{{}}`".format(session_id),
         "- Data: `{{}}`".format(data_path),
         "- Steps: `{{}}`".format(steps),
-        "- Overall: **{{}}**".format(metrics["overall"]["grade"]),
+        "- Overall: **{{}}** (Grade **{{}}**, Score **{{}}/100**)".format(
+            metrics["overall"]["grade"],
+            metrics["overall"].get("letter_grade", "N/A"),
+            metrics["overall"].get("score", "N/A"),
+        ),
         "",
-        "## Before",
+        format_comprehensive_qc_markdown(metrics),
+        "## Before (Raw Summary)",
         "```json",
         json.dumps(metrics["before"], indent=2, default=str),
         "```",
         "",
-        "## After",
+        "## After (Preprocessed Summary)",
         "```json",
         json.dumps(metrics["after"], indent=2, default=str),
         "```",
@@ -3605,9 +3650,9 @@ def _qc_one(work_dir, inp, steps):
     qc_dir = work_dir / "preprocessed_output" / "QC_out" / "sub-{{}}".format(sub_id) / "ses-{{}}".format(ses)
     qc_dir.mkdir(parents=True, exist_ok=True)
 
-    metrics = _compute_metrics(raw_d, proc)
     trials = (_proc_meta or {{}}).get("easybci_trials") if isinstance(_proc_meta, dict) else None
     _bad_s = (_proc_meta or {{}}).get("bad_spans_s") if isinstance(_proc_meta, dict) else None
+    metrics = _compute_metrics(raw_d, proc, trials=trials, steps=steps)
     _status = {{}}
     try:
         _sp = work_dir / "middle_process" / "pipeline_status__{{}}.json".format(file_id)
@@ -3637,7 +3682,8 @@ def _qc_one(work_dir, inp, steps):
         "subject_id": sub_id,
         "session_id": ses,
         "grade": metrics["overall"]["grade"],
-        "score": None,
+        "letter_grade": metrics["overall"].get("letter_grade"),
+        "score": metrics["overall"].get("score"),
     }}
 
 
@@ -3698,6 +3744,7 @@ def _session_consistency(work_dir, inputs):
     return out
 
 
+{final_qc_suite_block}
 {session_consistency_block}
 {time_separability_block}
 CONSISTENCY_BAND = {consistency_band_repr}
@@ -3824,6 +3871,7 @@ def generate_qc_script_v2(
         scenario=scenario,
         nwb_loader_block=_NWB_PREPROCESSED_LOADER_BLOCK,
         already_done_helper=_ALREADY_DONE_HELPER_SRC,
+        final_qc_suite_block=_final_qc_suite.inline_source(),
         session_consistency_block=_session_consistency.inline_source(),
         time_separability_block=_time_separability.inline_source(),
         raw_input_block=_raw_input.inline_source(),
@@ -4124,6 +4172,24 @@ def _vis_one(work_dir, inp):
         print("[vis] timefreq: {{}} for file_id={{}}".format(exc, file_id), file=sys.stderr)
         traceback.print_exc()
 
+    # Executive 4-panel QC dashboard (reads qc_report.json if present; no raw reload).
+    dash_out = fig_dir / "{{}}_qc_dashboard.png".format(stem)
+    try:
+        _qc_rep = None
+        _qc_rp = (
+            work_dir / "preprocessed_output" / "QC_out"
+            / "sub-{{}}".format(sub_id) / "ses-{{}}".format(ses)
+            / "{{}}_qc_report.json".format(stem)
+        )
+        if _qc_rp.is_file():
+            _qc_rep = json.loads(_qc_rp.read_text(encoding="utf-8"))
+        _plot_qc_dashboard(data, fs, channels, dash_out, raw_d=None, qc_report=_qc_rep, modality="{modality}")
+        saved.append(dash_out.name)
+    except Exception as exc:
+        errors.append("qc_dashboard: {{}}".format(exc))
+        print("[vis] qc_dashboard: {{}} for file_id={{}}".format(exc, file_id), file=sys.stderr)
+        traceback.print_exc()
+
     return {{
         "file_id": file_id, "subject_id": sub_id, "session_id": ses,
         "ok": bool(saved), "figures": saved, "errors": errors,
@@ -4191,6 +4257,7 @@ def main():
     sys.exit(0)
 
 
+{qc_dashboard_block}
 {session_consistency_fig_block}
 {nwb_loader_block}
 {already_done_helper}
@@ -4472,6 +4539,7 @@ def _vis_one(work_dir, inp):
     # 5th plot: before/after timeseries — needs raw load. Failure here only
     # drops this one figure; the 4 above are already saved.
     ba_out = fig_dir / "{{}}_before_after_timeseries.png".format(stem)
+    raw_d = None
     try:
         if not raw_path:
             raise ValueError("routing entry has no data_path; before/after skipped")
@@ -4482,6 +4550,24 @@ def _vis_one(work_dir, inp):
     except Exception as exc:
         errors.append("before_after_timeseries: {{}}".format(exc))
         print("[vis] before_after_timeseries: {{}} for file_id={{}}".format(exc, file_id), file=sys.stderr)
+        traceback.print_exc()
+
+    # Executive 4-panel QC dashboard (before/after PSD + channel health + stationarity + scorecard).
+    dash_out = fig_dir / "{{}}_qc_dashboard.png".format(stem)
+    try:
+        _qc_rep = None
+        _qc_rp = (
+            work_dir / "preprocessed_output" / "QC_out"
+            / "sub-{{}}".format(sub_id) / "ses-{{}}".format(ses)
+            / "{{}}_qc_report.json".format(stem)
+        )
+        if _qc_rp.is_file():
+            _qc_rep = json.loads(_qc_rp.read_text(encoding="utf-8"))
+        _plot_qc_dashboard(data, fs, channels, dash_out, raw_d=raw_d, qc_report=_qc_rep, modality="{modality}")
+        saved.append(dash_out.name)
+    except Exception as exc:
+        errors.append("qc_dashboard: {{}}".format(exc))
+        print("[vis] qc_dashboard: {{}} for file_id={{}}".format(exc, file_id), file=sys.stderr)
         traceback.print_exc()
 
     return {{
@@ -4551,6 +4637,7 @@ def main():
     sys.exit(0)
 
 
+{qc_dashboard_block}
 {session_consistency_fig_block}
 {nwb_loader_block}
 {already_done_helper}
@@ -4637,6 +4724,7 @@ def generate_vis_script(
         modality=modality,
         nwb_loader_block=_NWB_PREPROCESSED_LOADER_BLOCK,
         already_done_helper=_ALREADY_DONE_HELPER_SRC,
+        qc_dashboard_block=_final_qc_suite.inline_dashboard_plot_source(),
         session_consistency_fig_block=_SESSION_CONSISTENCY_FIG_BLOCK,
         raw_input_block=_raw_input.inline_source(),
     )

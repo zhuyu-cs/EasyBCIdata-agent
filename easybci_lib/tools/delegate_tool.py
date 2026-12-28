@@ -46,6 +46,14 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
     ]
 )
 
+READ_ONLY_DELEGATE_TOOLSETS = ("read_only_research",)
+
+
+def resolve_read_only_toolsets(requested: Optional[List[str]] = None) -> List[str]:
+    """Return the restricted read-only toolset list for exploratory subagents."""
+    _ = requested
+    return list(READ_ONLY_DELEGATE_TOOLSETS)
+
 
 # ---------------------------------------------------------------------------
 # Subagent approval callbacks
@@ -882,6 +890,7 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    read_only: bool = False,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -926,7 +935,7 @@ def _build_child_agent(
         parent_toolsets = set(parent_enabled)
     elif parent_agent and hasattr(parent_agent, "valid_tool_names"):
         # enabled_toolsets is None (all tools) — derive from loaded tool names
-        import easybci_lib.model_tools
+        from easybci_lib import model_tools
 
         parent_toolsets = {
             ts
@@ -936,7 +945,9 @@ def _build_child_agent(
     else:
         parent_toolsets = set(DEFAULT_TOOLSETS)
 
-    if toolsets:
+    if read_only:
+        child_toolsets = resolve_read_only_toolsets(toolsets)
+    elif toolsets:
         # Intersect with parent — subagent must not gain tools the parent lacks.
         # Expand composite toolsets (e.g. easybci-cli) so that individual
         # toolset names (e.g. web, terminal) are recognised during intersection.
@@ -958,7 +969,7 @@ def _build_child_agent(
     # removed.  The re-add is unconditional on parent-toolset membership because
     # orchestrator capability is granted by role, not inherited — see the
     # test_intersection_preserves_delegation_bound test for the design rationale.
-    if effective_role == "orchestrator" and "delegation" not in child_toolsets:
+    if effective_role == "orchestrator" and not read_only and "delegation" not in child_toolsets:
         child_toolsets.append("delegation")
 
     workspace_hint = _resolve_workspace_hint(parent_agent)
@@ -1331,7 +1342,7 @@ def _run_single_child(
 
     # Restore parent tool names using the value saved before child construction
     # mutated the global. This is the correct parent toolset, not the child's.
-    import easybci_lib.model_tools
+    from easybci_lib import model_tools
 
     _saved_tool_names = getattr(
         child, "_delegate_saved_tool_names", list(model_tools._last_resolved_tool_names)
@@ -1853,7 +1864,7 @@ def _run_single_child(
 
         # Restore the parent's tool names so the process-global is correct
         # for any subsequent execute_code calls or other consumers.
-        import easybci_lib.model_tools
+        from easybci_lib import model_tools
 
         saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
         if isinstance(saved_tool_names, list):
@@ -1915,6 +1926,7 @@ def delegate_task(
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
+    read_only: bool = False,
     parent_agent=None,
 ) -> str:
     """
@@ -2008,7 +2020,7 @@ def delegate_task(
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
         task_list = [
-            {"goal": goal, "context": context, "toolsets": toolsets, "role": top_role}
+            {"goal": goal, "context": context, "toolsets": toolsets, "role": top_role, "read_only": bool(read_only)}
         ]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
@@ -2071,6 +2083,7 @@ def delegate_task(
                     else (acp_args if acp_args is not None else creds.get("args"))
                 ),
                 role=effective_role,
+                read_only=bool(t.get("read_only", read_only)),
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names
@@ -2430,19 +2443,10 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
 def _load_config() -> dict:
     """Load delegation config from CLI_CONFIG or persistent config.
 
-    Checks the runtime config (cli.py CLI_CONFIG) first, then falls back
-    to the persistent config (easybci_cli/config.py load_config()) so that
-    ``delegation.model`` / ``delegation.provider`` are picked up regardless
-    of the entry point (CLI, gateway).
+    Reads the persistent config (``easybci_cli.config.load_config()``) so
+    that ``delegation.model`` / ``delegation.provider`` are picked up
+    regardless of the entry point (CLI/TUI, gateway).
     """
-    try:
-        from easybci_lib.cli import CLI_CONFIG
-
-        cfg = CLI_CONFIG.get("delegation") or {}
-        if cfg:
-            return cfg
-    except Exception:
-        pass
     try:
         from easybci_cli.config import load_config
 
@@ -2720,6 +2724,14 @@ DELEGATE_TASK_SCHEMA = {
                 "enum": ["leaf", "orchestrator"],
                 "description": "(rebuilt at get_definitions() time)",
             },
+            "read_only": {
+                "type": "boolean",
+                "description": (
+                    "When true, restrict the subagent to read-only inspection, "
+                    "diagnostic probes, file search, and web research (no file writes "
+                    "or shell mutations)."
+                ),
+            },
             "acp_command": {
                 "type": "string",
                 "description": (
@@ -2762,6 +2774,7 @@ registry.register(
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
         role=args.get("role"),
+        read_only=bool(args.get("read_only", False)),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,

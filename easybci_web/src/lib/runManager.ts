@@ -382,6 +382,7 @@ function onRunEvent(sid: string, ev: RunEvent) {
         durationSec: ev.duration,
         result: ev.result_preview,
         resultChars: ev.result_chars,
+        uiCard: ev.ui_card,
       }),
     );
   } else if (ev.event === "run.completed") {

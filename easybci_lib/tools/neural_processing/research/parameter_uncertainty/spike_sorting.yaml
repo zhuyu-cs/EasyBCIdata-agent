@@ -14,7 +14,7 @@ parameters:
     research_trigger: never
     canonical_question: ""
     empirical_defaults:
-      _default: {value: -1, origin: "negative-going spikes (extracellular convention)"}
+      _default: {value: 0, origin: "bipolar |x| threshold convention (matches threshold_spike executor; -1 for negative-only sorters)"}
 
   sorter:
     research_trigger: paradigm_dependent

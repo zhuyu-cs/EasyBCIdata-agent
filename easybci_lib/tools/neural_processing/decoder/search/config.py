@@ -53,6 +53,8 @@ class SearchConfig:
     round_no: int = 0
     rounds_without_gain: int = 0
     estimate: Dict[str, Any] = field(default_factory=dict)
+    evaluation_protocol: str = "pooled_2way"
+    significance_alpha: float = 0.05
 
     def frozen(self) -> Dict[str, Any]:
         """What the estimate was computed for; changing it needs a new estimate."""
@@ -77,13 +79,15 @@ def sessions_per_subject(value: Any = None) -> int:
 
 
 def new_config(*, mode: str, budget: int, dimensions: List[str], recipe: Optional[List[str]],
-               adapter: Optional[Dict[str, str]], sessions: Any = None) -> SearchConfig:
+               adapter: Optional[Dict[str, str]], sessions: Any = None,
+               evaluation_protocol: Optional[str] = None) -> SearchConfig:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     if int(budget) < 2:
         raise ValueError("budget must be at least 2 (the baseline counts as one candidate)")
     s = settings()
     n_seeds = max(2, int(s.get("seeds", 3))) if mode == "full" else 1
+    proto = str(evaluation_protocol or s.get("evaluation_protocol") or "pooled_2way")
     return SearchConfig(
         mode=mode, budget=int(budget), dimensions=list(dimensions or []), recipe=recipe, adapter=adapter,
         seeds=[SEED + i for i in range(n_seeds)], sessions_per_subject=sessions_per_subject(sessions),
@@ -92,7 +96,8 @@ def new_config(*, mode: str, budget: int, dimensions: List[str], recipe: Optiona
         slice_seconds=int(s.get("slice_seconds", 1500)),
         low_max_epochs=int(s.get("low_fidelity_max_epochs", 10)),
         low_train_fraction=float(s.get("low_fidelity_train_fraction", 0.5)),
-        python=str(s.get("python") or ""), deep_timeout=int(s.get("deep_timeout_seconds", 0)))
+        python=str(s.get("python") or ""), deep_timeout=int(s.get("deep_timeout_seconds", 0)),
+        evaluation_protocol=proto, significance_alpha=float(s.get("significance_alpha", 0.05)))
 
 
 def load_state(search_dir: Any) -> Optional[SearchConfig]:

@@ -1444,6 +1444,87 @@ def build_mini_repo(
                         if str(rel) not in created_files:
                             created_files.append(str(rel))
 
+    # --- BIDS-Derivatives metadata + W3C PROV-JSON provenance ---
+    try:
+        from easybci_lib.tools.neural_processing.output.bids_prov import (
+            write_bids_derivatives_metadata,
+            write_w3c_prov_json,
+        )
+        _rt_path = out / "middle_process" / "inputs_routing.json"
+        _rt_inputs = []
+        if _rt_path.is_file():
+            try:
+                _rt_inputs = json.loads(_rt_path.read_text(encoding="utf-8")).get("inputs") or []
+            except (OSError, ValueError):
+                _rt_inputs = []
+        _bids_info = write_bids_derivatives_metadata(
+            out,
+            inputs_routing=_rt_inputs,
+            steps=steps,
+            modality=modality or "eeg",
+            analysis_goal=analysis_goal or "generic",
+        )
+        _prov_path = write_w3c_prov_json(
+            out,
+            inputs_routing=_rt_inputs,
+            steps=steps,
+            analysis_goal=analysis_goal or "generic",
+            modality=modality or "",
+        )
+        if str(_prov_path.relative_to(out)) not in created_files:
+            created_files.append(str(_prov_path.relative_to(out)))
+        _desc_rel = str(Path(_bids_info["dataset_description_path"]).relative_to(out))
+        if _desc_rel not in created_files:
+            created_files.append(_desc_rel)
+    except Exception as _bp_exc:  # noqa: BLE001
+        logger.debug("BIDS/PROV metadata emit skipped: %s", _bp_exc)
+
+    # --- Research-mode baseline ladder (representative raw file, label-free mode) ---
+    _baseline_ladder = None
+    if not (out / "plan" / "search_report.json").is_file() and status == "ok":
+        try:
+            from easybci_lib.tools.neural_processing.io.loader import load_neural as _load_raw_ladder
+            from easybci_lib.tools.neural_processing.quality.baseline_ladder import (
+                evaluate_baseline_ladder as _eval_ladder,
+                save_baseline_ladder as _save_ladder,
+            )
+            _rep_src = input_path
+            if (not _rep_src or not Path(str(_rep_src)).is_file()):
+                _rt_p2 = out / "middle_process" / "inputs_routing.json"
+                if _rt_p2.is_file():
+                    _rt_entries = json.loads(_rt_p2.read_text(encoding="utf-8")).get("inputs") or []
+                    for _re in _rt_entries:
+                        _dp = _re.get("data_path")
+                        if _dp and Path(str(_dp)).is_file():
+                            _rep_src = str(_dp)
+                            break
+            if _rep_src and Path(str(_rep_src)).is_file():
+                _raw_d = _load_raw_ladder(str(_rep_src), modality="auto")
+                _exp_effs = []
+                _prop_p = out / "plan" / "proposal.json"
+                if _prop_p.is_file():
+                    try:
+                        _prop_obj = json.loads(_prop_p.read_text(encoding="utf-8"))
+                        for _st in _prop_obj.get("steps") or []:
+                            if isinstance(_st, dict) and isinstance(_st.get("expected_effect"), dict):
+                                _exp_effs.append(_st["expected_effect"])
+                    except (OSError, ValueError):
+                        pass
+                _baseline_ladder = _eval_ladder(
+                    _raw_d,
+                    steps,
+                    analysis_goal=analysis_goal or "generic",
+                    fingerprint=data_info if isinstance(data_info, dict) else None,
+                    source_file=str(_rep_src),
+                    expected_effects=_exp_effs or None,
+                )
+                _ladder_path = _save_ladder(out, _baseline_ladder)
+                _ladder_rel = str(_ladder_path.relative_to(out))
+                if _ladder_rel not in created_files:
+                    created_files.append(_ladder_rel)
+        except Exception as _ld_exc:  # noqa: BLE001 — fail-open; never breaks export
+            logger.debug("baseline ladder skipped: %s", _ld_exc)
+
     # --- README.md ---
     # One run of code/decoder_validation/validate.py: the README states whether the reported decoder
     # score is reproduced by the delivered code (recorded in plan/search_report.json["reproduced"]).
@@ -1473,6 +1554,10 @@ def build_mini_repo(
     result["pipeline_preserved"] = _pipeline_preserved
     if _reproduced is not None:
         result["decoder_reproduced"] = _reproduced
+    if _baseline_ladder is not None and not _baseline_ladder.get("unanchored"):
+        result["baseline_ladder"] = _baseline_ladder
+        if _baseline_ladder.get("expectation_missed"):
+            result["expectation_missed"] = _baseline_ladder["expectation_missed"]
     if _window_synced is not None:
         result["epoch_window_synced"] = _window_synced
     if _epoch_window is not None:
@@ -2302,6 +2387,16 @@ def _write_readme(
         lines.append(f"| Sessions | {n_sessions} |")
     lines.append("")
     lines.extend(_readme_search_section(search_comparison(out)))
+    try:
+        from easybci_lib.tools.neural_processing.quality.baseline_ladder import (
+            load_baseline_ladder as _load_ladder_md,
+            render_ladder_markdown as _render_ladder_md,
+        )
+        _ladder_md = _render_ladder_md(_load_ladder_md(out))
+        if _ladder_md:
+            lines.append(_ladder_md)
+    except Exception:
+        pass
 
     # --- 3. Pipeline Steps (detailed) ---
     lines.extend([

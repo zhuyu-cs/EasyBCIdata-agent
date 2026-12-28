@@ -95,20 +95,28 @@ def _stop_ids(eval_set: Dict[str, Any], train: Dict[str, List[int]], task: str) 
     return {fid: sorted(v) for fid, v in sorted(out.items())}
 
 
-def split_plan(eval_set: Dict[str, Any], *, task: str = "classification") -> List[Dict[str, Any]]:
-    """One model per group, in group order: ``train`` / ``score`` (its test trials) / ``stop`` ids per file.
+def split_plan(
+    eval_set: Dict[str, Any],
+    *,
+    task: str = "classification",
+    score_part: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """One model per group, in group order: ``train`` / ``score`` / ``stop`` ids per file.
 
-    A group is one session (``within_session``) or the whole dataset; ``stop`` is the part of
-    ``train`` a deep decoder holds back for early stopping (classical decoders fit on all of ``train``).
+    Under ``locked_test`` protocol, defaults ``score_part`` to ``"val"`` so
+    candidate search physically cannot touch ``"locked_test"`` unless the caller
+    explicitly unlocks ``score_part="locked_test"`` at finalize time.
     """
+    target_part = score_part or ("val" if eval_set.get("protocol") == "locked_test" else "test")
     groups = sorted({t.get("group") or "" for f in eval_set["files"].values() for t in f["trials"]},
                     key=_natural_key)
     out = []
     for g in groups:
         train = _select(eval_set, lambda t, g=g: (t.get("group") or "") == g and t.get("part") == "train")
-        score = _select(eval_set, lambda t, g=g: (t.get("group") or "") == g and t.get("part") == "test")
+        score = _select(eval_set, lambda t, g=g, p=target_part: (t.get("group") or "") == g and t.get("part") == p)
         if train and score:
-            out.append({"group": g, "train": train, "score": score, "stop": _stop_ids(eval_set, train, task)})
+            out.append({"group": g, "train": train, "score": score, "score_part": target_part,
+                        "stop": _stop_ids(eval_set, train, task)})
     return out
 
 
@@ -132,7 +140,8 @@ def fit_plan(payloads: Dict[str, Dict[str, Any]], eval_set: Dict[str, Any], plan
     for e in plan:
         tr_ids = _without(e["train"], e["stop"]) if early_stop and e["stop"] else e["train"]
         train, tinfo = assemble(payloads, eval_set, "train", task=task, ids=tr_ids, train_fraction=train_fraction)
-        score, _ = assemble(payloads, eval_set, "test", task=task, ids=e["score"])
+        sc_part = str(e.get("score_part") or "test")
+        score, _ = assemble(payloads, eval_set, sc_part, task=task, ids=e["score"])
         stop = None
         if early_stop and e["stop"]:
             stop, _ = assemble(payloads, eval_set, "stop", task=task, ids=e["stop"])

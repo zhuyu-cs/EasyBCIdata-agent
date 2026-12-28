@@ -38,6 +38,8 @@ _NEURAL_ORCHESTRATION_TOOLS = [
     "inspect_neural",
     "deep_inspect",
     "scan_dataset_quality",
+    "run_diagnostic_probe",
+    "scope_dataset",
     "define_decoder",
     "optimize_pipeline_for_decoder",
     "evaluate_candidates",
@@ -236,6 +238,24 @@ TOOLSETS = {
         "description": "Safe toolkit without terminal access",
         "tools": [],
         "includes": ["web", "vision"]
+    },
+
+    "read_only_research": {
+        "description": "Read-only exploratory inspection, diagnostic probes, file search, and web research",
+        "tools": [
+            "read_file",
+            "search_files",
+            "session_search",
+            "skill_view",
+            "skills_list",
+            "web_search",
+            "web_extract",
+            "list_data",
+            "inspect_data",
+            "inspect_detail",
+            "run_diagnostic_probe",
+        ],
+        "includes": [],
     },
     
     # ==========================================================================

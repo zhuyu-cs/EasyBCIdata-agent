@@ -187,39 +187,43 @@ _apply_profile_override()
 # User-managed env files should override stale shell exports on restart.
 from easybci_cli import systemd_scope
 from easybci_cli.config import get_easybci_home
-from easybci_cli.doctor import run_doctor_goals
 from easybci_cli.env_loader import load_easybci_dotenv
-from easybci_cli.experience_commands import (
-    cmd_experience_flag_negative,
-    cmd_experience_list_negatives,
-    cmd_experience_normalize_keys,
-    cmd_experience_revoke_negative,
-)
-from easybci_cli.federation_commands import (
-    cmd_federation_init,
-    cmd_federation_list_sources,
-    cmd_federation_pull,
-    cmd_federation_push,
-    cmd_federation_status,
-    cmd_federation_subscribe,
-    cmd_federation_unsubscribe,
-)
-from easybci_cli.internalization_commands import (
-    cmd_internalization_show,
-    cmd_internalizations_list,
-    cmd_revoke_internalization,
-)
-from easybci_cli.pipelines_commands import (
-    cmd_pipelines_flag,
-    cmd_pipelines_list,
-    cmd_pipelines_migrate_layout,
-    cmd_pipelines_resume,
-    cmd_pipelines_show,
-    cmd_pipelines_stats,
-    cmd_pipelines_unflag,
-)
-from easybci_cli.reference_commands import cmd_reference_import
-from easybci_cli.registry_commands import cmd_registry_check
+
+
+def _lazy_cmd(module_name: str, attr_name: str):
+    """Defer subcommand module import until the subcommand is actually invoked."""
+    def _wrapper(*args, **kwargs):
+        import importlib
+        fn = getattr(importlib.import_module(module_name), attr_name)
+        return fn(*args, **kwargs)
+    _wrapper.__name__ = attr_name
+    return _wrapper
+
+
+run_doctor_goals = _lazy_cmd("easybci_cli.doctor", "run_doctor_goals")
+cmd_experience_flag_negative = _lazy_cmd("easybci_cli.experience_commands", "cmd_experience_flag_negative")
+cmd_experience_list_negatives = _lazy_cmd("easybci_cli.experience_commands", "cmd_experience_list_negatives")
+cmd_experience_normalize_keys = _lazy_cmd("easybci_cli.experience_commands", "cmd_experience_normalize_keys")
+cmd_experience_revoke_negative = _lazy_cmd("easybci_cli.experience_commands", "cmd_experience_revoke_negative")
+cmd_federation_init = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_init")
+cmd_federation_list_sources = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_list_sources")
+cmd_federation_pull = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_pull")
+cmd_federation_push = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_push")
+cmd_federation_status = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_status")
+cmd_federation_subscribe = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_subscribe")
+cmd_federation_unsubscribe = _lazy_cmd("easybci_cli.federation_commands", "cmd_federation_unsubscribe")
+cmd_internalization_show = _lazy_cmd("easybci_cli.internalization_commands", "cmd_internalization_show")
+cmd_internalizations_list = _lazy_cmd("easybci_cli.internalization_commands", "cmd_internalizations_list")
+cmd_revoke_internalization = _lazy_cmd("easybci_cli.internalization_commands", "cmd_revoke_internalization")
+cmd_pipelines_flag = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_flag")
+cmd_pipelines_list = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_list")
+cmd_pipelines_migrate_layout = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_migrate_layout")
+cmd_pipelines_resume = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_resume")
+cmd_pipelines_show = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_show")
+cmd_pipelines_stats = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_stats")
+cmd_pipelines_unflag = _lazy_cmd("easybci_cli.pipelines_commands", "cmd_pipelines_unflag")
+cmd_reference_import = _lazy_cmd("easybci_cli.reference_commands", "cmd_reference_import")
+cmd_registry_check = _lazy_cmd("easybci_cli.registry_commands", "cmd_registry_check")
 
 load_easybci_dotenv(project_env=PROJECT_ROOT / ".env")
 
@@ -977,20 +981,62 @@ def _tui_need_npm_install(root: Path) -> bool:
     return False
 
 
-def _ensure_tui_node() -> None:
-    """Make sure `node` + `npm` are on PATH for the TUI.
+def _resolve_node_bin(bin_name: str = "node") -> Optional[str]:
+    """Resolve ``node`` or ``npm`` binary with portable ``nodejs_wheel`` support.
 
-    If either is missing and scripts/lib/node-bootstrap.sh is available, source
-    it and call `ensure_node` (fnm/nvm/proto/brew/bundled cascade). After
-    install, capture the resolved node binary path from the bash subprocess
-    and prepend its directory to os.environ["PATH"] so shutil.which finds the
-    new binaries in this Python process — regardless of which version manager
-    was used (nvm, fnm, proto, brew, or the bundled fallback).
-
-    Idempotent no-op when node+npm are already discoverable. Set
-    ``EASYBCI_SKIP_NODE_BOOTSTRAP=1`` to disable auto-install.
+    Precedence:
+    1. Explicit ``EASYBCI_NODE`` env override (for ``node``)
+    2. Bundled ``nodejs-wheel-binaries`` inside the active Python ``venv``
+       (native binary directly — zero Python wrapper overhead, works without
+       any system Node.js installation!)
+    3. System ``PATH`` via ``shutil.which``
     """
-    if shutil.which("node") and shutil.which("npm"):
+    if bin_name == "node":
+        env_node = os.environ.get("EASYBCI_NODE")
+        if env_node and os.path.isfile(env_node) and os.access(env_node, os.X_OK):
+            return env_node
+
+    # Portable Node.js wheel bundled via uv / pyproject.toml
+    try:
+        from nodejs_wheel import executable as _nw_exec
+
+        root_dir = Path(_nw_exec.ROOT_DIR)
+        if os.name == "nt":
+            cand = root_dir / (f"{bin_name}.exe" if bin_name == "node" else f"{bin_name}.cmd")
+        else:
+            cand = root_dir / "bin" / bin_name
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    except Exception:
+        pass
+
+    return shutil.which(bin_name)
+
+
+def _resolve_tui_bundle(tui_dir: Path) -> Optional[tuple[Path, Path]]:
+    """Locate the prebuilt TUI single-file bundle ``(entry_js, cwd)``.
+
+    Precedence:
+    1. External ``EASYBCI_TUI_DIR/dist/entry.js``
+    2. Fresh editable checkout ``easybci_cli/tui/dist/entry.js``
+    3. Wheel-packaged bundle ``easybci_cli/tui_dist/entry.js``
+    """
+    ext_dir = os.environ.get("EASYBCI_TUI_DIR")
+    if ext_dir:
+        p = Path(ext_dir)
+        if (p / "dist" / "entry.js").is_file():
+            return p / "dist" / "entry.js", p
+    if _tui_dist_is_fresh(tui_dir):
+        return tui_dir / "dist" / "entry.js", tui_dir
+    pkg_entry = Path(__file__).resolve().parent / "tui_dist" / "entry.js"
+    if pkg_entry.is_file():
+        return pkg_entry, pkg_entry.parent
+    return None
+
+
+def _ensure_tui_node() -> None:
+    """Make sure `node` is discoverable (prefers bundled nodejs-wheel-binaries)."""
+    if _resolve_node_bin("node"):
         return
     if os.environ.get("EASYBCI_SKIP_NODE_BOOTSTRAP"):
         return
@@ -1001,9 +1047,6 @@ def _ensure_tui_node() -> None:
 
     easybci_home = os.environ.get("EASYBCI_HOME") or str(Path.home() / ".easybci")
     try:
-        # Helper writes logs to stderr; we ask bash to print `command -v node`
-        # on stdout once ensure_node succeeds. Subshell PATH edits don't leak
-        # back into Python, so the stdout capture is the bridge.
         result = subprocess.run(
             [
                 "bash",
@@ -1034,22 +1077,46 @@ def _ensure_tui_node() -> None:
     os.environ["PATH"] = os.pathsep.join(parts)
 
 
+def _tui_dist_is_fresh(tui_dir: Path) -> bool:
+    """Return True if prebuilt dist/entry.js exists and is newer than src/ & package.json."""
+    dist_entry = tui_dir / "dist" / "entry.js"
+    if not dist_entry.is_file():
+        return False
+    try:
+        dist_mtime = dist_entry.stat().st_mtime
+    except OSError:
+        return False
+    src_dir = tui_dir / "src"
+    if not src_dir.is_dir():
+        return True
+    pkg = tui_dir / "package.json"
+    if pkg.is_file():
+        try:
+            if pkg.stat().st_mtime > dist_mtime:
+                return False
+        except OSError:
+            pass
+    for p in src_dir.rglob("*"):
+        if p.is_file():
+            try:
+                if p.stat().st_mtime > dist_mtime:
+                    return False
+            except OSError:
+                continue
+    return True
+
+
 def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
-    """TUI: --dev → tsx src; else node dist (EASYBCI_TUI_DIR prebuilt or esbuild)."""
+    """TUI: --dev → tsx src; else prebuilt node entry.js (checkout or packaged wheel)."""
     _ensure_tui_node()
 
-    def _node_bin(bin: str) -> str:
-        if bin == "node":
-            env_node = os.environ.get("EASYBCI_NODE")
-            if env_node and os.path.isfile(env_node) and os.access(env_node, os.X_OK):
-                return env_node
-        path = shutil.which(bin)
+    def _node_bin(bin_name: str) -> str:
+        path = _resolve_node_bin(bin_name)
         if not path:
-            print(f"{bin} not found — install Node.js to use the TUI.")
+            print(f"{bin_name} not found — run `uv sync --locked` or install Node.js >= 20.")
             sys.exit(1)
         return path
 
-    # Footgun: --dev against a prebuilt bundle that has no source/node_modules.
     ext_dir = os.environ.get("EASYBCI_TUI_DIR")
     if tui_dev and ext_dir:
         print(
@@ -1060,16 +1127,16 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
         )
         sys.exit(1)
 
-    # 1. Prebuilt bundle (nix / packaged release): just run it.
+    # 1. Prebuilt bundle (external EASYBCI_TUI_DIR, fresh easybci_cli/tui/dist/entry.js,
+    #    or wheel-bundled easybci_cli/tui_dist/entry.js): instant launch!
     if not tui_dev:
-        if ext_dir:
-            p = Path(ext_dir)
-            if (p / "dist" / "entry.js").is_file():
-                node = _node_bin("node")
-                return [node, str(p / "dist" / "entry.js")], p
+        resolved = _resolve_tui_bundle(tui_dir)
+        if resolved is not None:
+            entry_js, launch_cwd = resolved
+            node = _node_bin("node")
+            return [node, str(entry_js)], launch_cwd
 
-    # 2. Normal flow: npm install if needed, always esbuild, then node dist/entry.js.
-    #    --dev flow: npm install if needed, then tsx src/entry.tsx (no build).
+    # 2. Stale/missing dist or --dev: install deps if needed, then build or tsx.
     if _tui_need_npm_install(tui_dir):
         npm = _node_bin("npm")
         if not os.environ.get("EASYBCI_QUIET"):
@@ -1141,6 +1208,113 @@ def _normalize_tui_toolsets(toolsets: object) -> list[str]:
         return [item for item in normalized if item]
 
 
+def _probe_existing_gateway(port: int, expected_home: str) -> bool:
+    """Return True if a live Gateway serving *expected_home* is listening on 127.0.0.1:port."""
+    import urllib.request
+
+    url = f"http://127.0.0.1:{port}/health/detailed"
+    try:
+        with urllib.request.urlopen(url, timeout=0.25) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            gw_home = str(data.get("easybci_home") or "")
+            return bool(gw_home) and Path(gw_home).resolve() == Path(expected_home).resolve()
+    except Exception:
+        return False
+
+
+def _pick_free_loopback_port(preferred: int = 8642) -> int:
+    """Find an unused loopback TCP port starting from *preferred*."""
+    import socket as _sk
+
+    for offset in range(0, 64):
+        cand = preferred + offset
+        with _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM) as s:
+            s.setsockopt(_sk.SOL_SOCKET, _sk.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", cand))
+                return cand
+            except OSError:
+                continue
+    with _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ensure_tui_gateway(cwd: str, base_env: dict) -> tuple[str, str, Optional[subprocess.Popen]]:
+    """Reuse an active Gateway for this EASYBCI_HOME or spawn a dedicated background one.
+
+    Returns ``(gateway_url, api_key, spawned_proc_or_None)``. Never blocks TUI first paint.
+    """
+    explicit_url = base_env.get("EASYBCI_GATEWAY_URL")
+    if explicit_url:
+        return explicit_url.rstrip("/"), base_env.get("EASYBCI_GATEWAY_KEY") or base_env.get("API_SERVER_KEY") or "", None
+
+    home_path = get_easybci_home()
+    try:
+        preferred_port = int(base_env.get("API_SERVER_PORT") or "8642")
+    except ValueError:
+        preferred_port = 8642
+
+    if _probe_existing_gateway(preferred_port, str(home_path)):
+        return (
+            f"http://127.0.0.1:{preferred_port}",
+            base_env.get("API_SERVER_KEY") or "",
+            None,
+        )
+
+    import secrets as _secrets
+
+    port = _pick_free_loopback_port(preferred_port)
+    token = base_env.get("API_SERVER_KEY") or _secrets.token_urlsafe(24)
+
+    gw_env = dict(base_env)
+    gw_env["API_SERVER_ENABLED"] = "true"
+    gw_env["API_SERVER_HOST"] = "127.0.0.1"
+    gw_env["API_SERVER_PORT"] = str(port)
+    gw_env["API_SERVER_KEY"] = token
+    gw_env["TERMINAL_CWD"] = cwd
+    gw_env["EASYBCI_HOME"] = str(home_path)
+
+    log_dir = home_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_dir / "tui_gateway.log", "a", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "services.gateway.run"],
+            cwd=str(PROJECT_ROOT),
+            env=gw_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception:
+        log_file.close()
+        raise
+    finally:
+        log_file.close()
+
+    return f"http://127.0.0.1:{port}", token, proc
+
+
+def _should_use_tui(args) -> bool:
+    """Decide whether chat runs the interactive TUI (True) or headless oneshot (False)."""
+    if getattr(args, "query", None) or getattr(args, "quiet", False) or getattr(args, "image", None):
+        return False
+    if getattr(args, "tui", False) or os.environ.get("EASYBCI_TUI") == "1":
+        return True
+    if os.environ.get("EASYBCI_TUI") == "0":
+        return False
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    tui_dir = Path(os.environ.get("EASYBCI_TUI_DIR") or (PROJECT_ROOT / "easybci_cli" / "tui"))
+    has_bundle = _resolve_tui_bundle(tui_dir) is not None
+    has_node = _resolve_node_bin("node") is not None
+    return has_bundle and has_node
+
+
 def _launch_tui(
     resume_session_id: Optional[str] = None,
     tui_dev: bool = False,
@@ -1158,8 +1332,8 @@ def _launch_tui(
     max_turns: Optional[int] = None,
     accept_hooks: bool = False,
 ):
-    """Replace current process with the TUI."""
-    tui_dir = PROJECT_ROOT / "ui-tui"
+    """Launch the unified TypeScript + Ink TUI embedded in easybci_cli."""
+    tui_dir = PROJECT_ROOT / "easybci_cli" / "tui"
 
     import tempfile
 
@@ -1179,7 +1353,7 @@ def _launch_tui(
     wt_info = None
     if worktree:
         try:
-            from easybci_lib.cli import (
+            from easybci_cli.worktree import (
                 _cleanup_worktree,
                 _git_repo_root,
                 _prune_stale_worktrees,
@@ -1250,17 +1424,90 @@ def _launch_tui(
     if resume_session_id:
         env["EASYBCI_TUI_RESUME"] = resume_session_id
 
+    # Populate default model label and ensure banner cache exists so Frame 0
+    # renders the full EasyBCI banner (Available Tools + Available Skills) immediately.
+    env.setdefault("EASYBCI_HOME", str(get_easybci_home()))
+    if not env.get("EASYBCI_MODEL"):
+        try:
+            from easybci_cli.config import load_config as _load_cfg
+            _mcfg = (_load_cfg() or {}).get("model") or {}
+            if isinstance(_mcfg, dict) and _mcfg.get("default"):
+                env["EASYBCI_MODEL"] = str(_mcfg["default"])
+        except Exception:
+            pass
+    try:
+        from easybci_cli.banner import (
+            _display_toolset_name,
+            get_available_skills,
+            load_banner_cache,
+            save_banner_cache,
+        )
+        if load_banner_cache() is None:
+            from easybci_lib.toolsets import TOOLSETS
+            ts_map: dict[str, list[str]] = {}
+            for ts_name, ts_info in TOOLSETS.items():
+                if ts_name in ("all", "easybci-cli", "cli"):
+                    continue
+                ts_tools = list(ts_info.get("tools") or [])
+                if ts_tools:
+                    ts_map[_display_toolset_name(ts_name)] = ts_tools
+            save_banner_cache(
+                toolsets_dict=ts_map,
+                skills_by_category=get_available_skills(),
+                total_tools=sum(len(v) for v in ts_map.values()),
+            )
+    except Exception:
+        pass
+
+    gateway_proc: Optional[subprocess.Popen] = None
+    try:
+        gw_url, gw_key, gateway_proc = _ensure_tui_gateway(env["EASYBCI_CWD"], env)
+        env["EASYBCI_GATEWAY_URL"] = gw_url
+        if gw_key:
+            env["EASYBCI_GATEWAY_KEY"] = gw_key
+    except Exception as exc:
+        print(f"✗ Failed to start EasyBCI gateway for TUI: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    import signal as _signal
+
     argv, cwd = _make_tui_argv(tui_dir, tui_dev)
     code: Optional[int] = None
+    # Ignore SIGINT in the Python wrapper while the TUI owns the terminal so
+    # Ctrl+C is handled exclusively by the TUI (clear/cancel/double-press exit)
+    # and never triggers a Python KeyboardInterrupt traceback during shutdown.
+    prev_sigint = None
+    try:
+        prev_sigint = _signal.signal(_signal.SIGINT, _signal.SIG_IGN)
+    except Exception:
+        prev_sigint = None
     try:
         try:
             code = subprocess.call(argv, cwd=str(cwd), env=env)
-        except KeyboardInterrupt:
+        except BaseException:
             code = 130
 
         if code in {0, 130}:
             _print_tui_exit_summary(resume_session_id, active_session_file)
     finally:
+        if gateway_proc is not None and gateway_proc.poll() is None:
+            try:
+                gateway_proc.terminate()
+                try:
+                    gateway_proc.wait(timeout=1.5)
+                except BaseException:
+                    gateway_proc.kill()
+                    try:
+                        gateway_proc.wait(timeout=0.5)
+                    except BaseException:
+                        pass
+            except BaseException:
+                pass
+        if prev_sigint is not None:
+            try:
+                _signal.signal(_signal.SIGINT, prev_sigint)
+            except Exception:
+                pass
         try:
             os.unlink(active_session_file)
         except OSError:
@@ -1275,8 +1522,8 @@ def _launch_tui(
 
 
 def cmd_chat(args):
-    """Run interactive chat CLI."""
-    use_tui = getattr(args, "tui", False) or os.environ.get("EASYBCI_TUI") == "1"
+    """Run interactive chat (TypeScript + Ink TUI in TTY; oneshot for -q / non-TTY)."""
+    use_tui = _should_use_tui(args)
 
     # Resolve --continue into --resume with the latest session or by name
     continue_val = getattr(args, "continue_last", None)
@@ -1400,36 +1647,33 @@ def cmd_chat(args):
             max_turns=getattr(args, "max_turns", None),
             accept_hooks=getattr(args, "accept_hooks", False),
         )
+        return
 
-    # Import and run the CLI
-    from easybci_lib.cli import main as cli_main
+    # Single-query / non-TTY headless path delegates to easybci_cli.oneshot
+    query_text = getattr(args, "query", None)
+    if not query_text and not sys.stdin.isatty():
+        try:
+            query_text = sys.stdin.read().strip()
+        except Exception:
+            query_text = None
+    if query_text:
+        from easybci_cli.oneshot import run_oneshot
 
-    # Build kwargs from args
-    kwargs = {
-        "model": args.model,
-        "provider": getattr(args, "provider", None),
-        "toolsets": args.toolsets,
-        "skills": getattr(args, "skills", None),
-        "verbose": args.verbose,
-        "quiet": getattr(args, "quiet", False),
-        "query": args.query,
-        "image": getattr(args, "image", None),
-        "resume": getattr(args, "resume", None),
-        "worktree": getattr(args, "worktree", False),
-        "checkpoints": getattr(args, "checkpoints", False),
-        "pass_session_id": getattr(args, "pass_session_id", False),
-        "max_turns": getattr(args, "max_turns", None),
-        "ignore_rules": getattr(args, "ignore_rules", False),
-        "ignore_user_config": getattr(args, "ignore_user_config", False),
-    }
-    # Filter out None values
-    kwargs = {k: v for k, v in kwargs.items() if v is not None}
+        rc = run_oneshot(
+            prompt=query_text,
+            model=getattr(args, "model", None),
+            provider=getattr(args, "provider", None),
+            toolsets=getattr(args, "toolsets", None),
+        )
+        sys.exit(rc)
 
-    try:
-        cli_main(**kwargs)
-    except ValueError as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+    print(
+        "Error: interactive TUI requires a TTY and Node.js runtime "
+        "(run `uv sync --locked` to install bundled nodejs-wheel-binaries, "
+        "or pass `-q '<prompt>'` for non-interactive single-query mode).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def cmd_gateway(args):
@@ -4638,6 +4882,32 @@ def cmd_debug(args):
     run_debug(args)
 
 
+def cmd_verify_repro(args):
+    """Verify numerical reproducibility across batch chunk sizes for a mini-repo."""
+    from easybci_cli.cli_output import print_error, print_success
+    from easybci_lib.tools.neural_processing.export.reproducibility import (
+        verify_chunk_invariance,
+    )
+
+    chunks = tuple(int(c.strip()) for c in str(args.chunks).split(",") if c.strip())
+    res = verify_chunk_invariance(
+        args.work_dir,
+        chunks=chunks or (32, 64, 128),
+        interrupt_resume=bool(args.interrupt_resume),
+    )
+    if res.get("verified"):
+        print_success(
+            f"Reproducibility verified ({res.get('verdict')}): "
+            f"chunks={res.get('chunks_tested')} certificate={res.get('certificate_path')}"
+        )
+    else:
+        print_error(
+            f"Reproducibility check failed ({res.get('verdict')}): "
+            f"{res.get('error') or res.get('certificate_path')}"
+        )
+        sys.exit(1)
+
+
 def cmd_finalize(args):
     """Manually run the mini-repo finalize hook on an existing work_dir.
 
@@ -6273,7 +6543,8 @@ def _update_node_dependencies() -> None:
 
     paths = (
         ("repo root", PROJECT_ROOT),
-        ("ui-tui", PROJECT_ROOT / "ui-tui"),
+        ("easybci_cli/tui", PROJECT_ROOT / "easybci_cli" / "tui"),
+        ("easybci_web", PROJECT_ROOT / "easybci_web"),
     )
     if not any((path / "package.json").exists() for _, path in paths):
         return
@@ -8837,7 +9108,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "dump", "fallback", "finalize", "gateway", "hooks", "import", "insights",
         "login", "logout", "logs", "lsp", "mcp", "memory", "migrate-work-dir",
         "model", "plugins", "profile", "proxy", "sessions", "setup",
-        "skills", "status", "tools", "uninstall", "update",
+        "skills", "status", "tools", "uninstall", "update", "verify-repro",
         "version", "chat", "pipelines", "registry", "experience", "federation",
         "reference",
         # Help-ish invocations — plugin commands not being listed in
@@ -9319,6 +9590,27 @@ def main():
         help="Free-form reason recorded alongside --status when not 'ok'",
     )
     finalize_parser.set_defaults(func=cmd_finalize)
+
+    # verify-repro command — numerical reproducibility and chunk invariance check
+    verify_repro_parser = subparsers.add_parser(
+        "verify-repro",
+        help="Verify numerical reproducibility and chunk invariance of a mini-repo",
+    )
+    verify_repro_parser.add_argument(
+        "work_dir",
+        help="Path to the preprocessed mini-repo work_dir",
+    )
+    verify_repro_parser.add_argument(
+        "--chunks",
+        default="32,64,128",
+        help="Comma-separated chunk sizes to compare (default: 32,64,128)",
+    )
+    verify_repro_parser.add_argument(
+        "--interrupt-resume",
+        action="store_true",
+        help="Record interrupt/resume verification flag in certificate",
+    )
+    verify_repro_parser.set_defaults(func=cmd_verify_repro)
 
     # =========================================================================
     # migrate-work-dir command — bring legacy/violating work_dirs into compliance

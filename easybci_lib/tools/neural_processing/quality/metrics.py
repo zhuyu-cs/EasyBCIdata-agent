@@ -155,35 +155,144 @@ def _compute_snr(
             metrics.snr_improvement_db[band] = metrics.snr_after[band] - metrics.snr_before[band]
 
 
-def _band_snr(data: np.ndarray, fs: float) -> Dict[str, float]:
-    """Estimate SNR per frequency band using PSD analysis."""
+def _multi_segment_welch_psd(
+    data: np.ndarray,
+    fs: float,
+    *,
+    max_segments: int = 10,
+    seg_s: float = 60.0,
+    win_s: Optional[float] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Full-recording multi-segment Welch PSD averaged over evenly spaced excerpts.
+
+    Returns ``(freqs, median_psd_across_channels)``. Uses ``scipy.signal.welch``
+    when available and falls back to windowed overlapping numpy FFT segments.
+    Window duration auto-expands at low sampling rates (e.g. optical/hemodynamic
+    recordings) so sub-Hz bands remain spectrally resolved.
+    """
+    n_channels, n_samples = data.shape
+    if n_samples < 32 or fs <= 0:
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+
+    eff_win_s = float(win_s) if win_s is not None else (
+        max(4.0, min(60.0, 128.0 / fs)) if fs < 32.0 else 4.0
+    )
+    eff_seg_s = max(float(seg_s), eff_win_s * 2.0)
+    seg_len = min(n_samples, max(64, int(round(eff_seg_s * fs))))
+    if n_samples <= seg_len:
+        starts = [0]
+    else:
+        n_segs = min(max_segments, max(1, n_samples // seg_len))
+        starts = [int(s) for s in np.linspace(0, n_samples - seg_len, n_segs)]
+
+    nperseg = min(seg_len, max(32, int(round(eff_win_s * fs))))
+    try:
+        from scipy.signal import welch
+        psd_accum = None
+        freqs = np.array([], dtype=np.float64)
+        for st in starts:
+            seg = np.asarray(data[:, st : st + seg_len], dtype=np.float64)
+            seg = np.where(np.isfinite(seg), seg, 0.0)
+            f, p = welch(seg, fs=fs, nperseg=min(nperseg, seg.shape[1]), axis=1)
+            freqs = f
+            psd_accum = p if psd_accum is None else (psd_accum + p)
+        if psd_accum is None:
+            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+        psd_mean = psd_accum / len(starts)
+        return freqs, np.median(psd_mean, axis=0)
+    except Exception:
+        from numpy.fft import rfft, rfftfreq
+        n_fft = min(nperseg, seg_len)
+        freqs = rfftfreq(n_fft, 1.0 / fs)
+        win = np.hanning(n_fft)
+        psd_list = []
+        for st in starts:
+            seg = np.asarray(data[:, st : st + n_fft], dtype=np.float64)
+            seg = np.where(np.isfinite(seg), seg, 0.0)
+            fft_mag = np.abs(rfft(seg * win, axis=1)) ** 2
+            psd_list.append(fft_mag)
+        psd_mean = np.mean(psd_list, axis=0)
+        return freqs, np.median(psd_mean, axis=0)
+
+
+def _line_noise_notch_mask(freqs: np.ndarray) -> np.ndarray:
+    """Boolean mask True for frequencies outside 50/60 Hz line-noise notch bands."""
+    return ~(((freqs >= 48.0) & (freqs <= 52.0)) | ((freqs >= 58.0) & (freqs <= 62.0)))
+
+
+def _band_snr(
+    data: np.ndarray,
+    fs: float,
+    bands: Optional[Dict[str, Tuple[float, float]]] = None,
+) -> Dict[str, float]:
+    """Estimate SNR per frequency band using full-recording multi-segment Welch PSD.
+
+    Scale-invariant (relative epsilon prevents femtotesla signals from hitting a
+    fixed floor) and adapts frequency bands automatically when sampling rate lies
+    outside classical electrophysiology ranges (low-rate optical or high-rate AP).
+    """
     n_channels, n_samples = data.shape
     nyquist = fs / 2.0
-    n_fft = min(n_samples, int(fs * 4))
-    if n_fft < 64:
+    if n_samples < 64 or fs <= 0:
         return {}
 
-    from numpy.fft import rfft, rfftfreq
-    freqs = rfftfreq(n_fft, 1.0 / fs)
+    freqs, psd_median = _multi_segment_welch_psd(data, fs)
+    if freqs.size == 0 or psd_median.size == 0:
+        return {}
+    peak_psd = float(np.max(psd_median))
+    if peak_psd <= 0.0:
+        return {}
+    eps = max(1e-35, 1e-12 * peak_psd)
+    psd_db = 10.0 * np.log10(psd_median + eps)
 
-    segment = data[:, :n_fft]
-    windowed = segment * np.hanning(n_fft)
-    fft_mag = np.abs(rfft(windowed, axis=1)) ** 2
-    psd_median = np.median(fft_mag, axis=0)
-    psd_db = 10 * np.log10(psd_median + 1e-20)
+    not_notch = _line_noise_notch_mask(freqs)
+    if bands is not None:
+        active_bands = dict(bands)
+        f_span_lo = min(lo for lo, _ in active_bands.values()) if active_bands else float(freqs[1])
+        f_span_hi = max(hi for _, hi in active_bands.values()) if active_bands else nyquist
+    elif nyquist < 10.0:
+        # Low-rate recordings (e.g. optical/hemodynamic): sub-Nyquist relative bands.
+        df = float(freqs[1] - freqs[0]) if freqs.size > 1 else 0.01
+        active_bands = {
+            "low": (max(df, 0.002 * nyquist), 0.08 * nyquist),
+            "mid": (0.08 * nyquist, 0.30 * nyquist),
+            "high": (0.30 * nyquist, 0.85 * nyquist),
+        }
+        f_span_lo, f_span_hi = max(df, 0.002 * nyquist), 0.90 * nyquist
+    else:
+        active_bands = dict(_STANDARD_BANDS)
+        if nyquist > 2000.0:
+            # High-rate recordings (e.g. multi-unit / action potential): include HF band.
+            active_bands["high_freq"] = (300.0, min(3000.0, 0.85 * nyquist))
+            f_span_lo, f_span_hi = 0.5, min(3500.0, 0.90 * nyquist)
+        else:
+            f_span_lo, f_span_hi = 0.5, min(100.0, nyquist - 0.5)
 
-    valid_mask = (freqs >= 0.5) & (freqs <= min(100.0, nyquist - 1))
-    noise_floor = np.percentile(psd_db[valid_mask], 10) if valid_mask.any() else 0
+    valid_mask = (freqs >= f_span_lo) & (freqs <= f_span_hi) & not_notch
+    if not valid_mask.any():
+        valid_mask = (freqs > 0.0) & (freqs <= nyquist)
+    noise_floor = float(np.percentile(psd_db[valid_mask], 10)) if valid_mask.any() else 0.0
 
     result = {}
-    for band_name, (f_low, f_high) in _STANDARD_BANDS.items():
+    for band_name, (f_low, f_high) in active_bands.items():
         if f_low >= nyquist:
             continue
-        band_mask = (freqs >= f_low) & (freqs <= min(f_high, nyquist))
+        band_mask = (freqs >= f_low) & (freqs <= min(f_high, nyquist)) & not_notch
+        if not band_mask.any():
+            band_mask = (freqs >= f_low) & (freqs <= min(f_high, nyquist))
         if band_mask.any():
             band_power = float(np.mean(psd_db[band_mask]))
             result[band_name] = band_power - noise_floor
     return result
+
+
+def _per_channel_artifact_thresholds(abs_data: np.ndarray) -> np.ndarray:
+    """Per-channel robust MAD amplitude thresholds so one loose electrode cannot hide others."""
+    med = np.median(abs_data, axis=1)
+    mad = 1.4826 * np.median(np.abs(abs_data - med[:, None]), axis=1)
+    scale = np.maximum(mad, med)
+    thr = np.where(scale > 1e-30, med + 8.0 * scale, np.inf)
+    return thr[:, None]
 
 
 def _compute_artifact_residual(
@@ -193,35 +302,33 @@ def _compute_artifact_residual(
     before: np.ndarray,
     fs_before: float,
 ) -> None:
-    """Compute artifact contamination ratio in processed data."""
-    window_samples = max(1, int(fs_after * 0.5))
+    """Compute artifact contamination ratio using per-channel robust MAD thresholds."""
+    window_samples = max(4, int(fs_after * 0.5))
     n_channels, n_samples = after.shape
     n_windows = max(1, n_samples // window_samples)
 
-    abs_after = np.abs(after)
-    median_amp = np.median(abs_after)
-    threshold = median_amp * 8 if median_amp > 0 else np.inf
+    abs_after = np.abs(np.where(np.isfinite(after), after, 0.0))
+    thresholds_after = _per_channel_artifact_thresholds(abs_after)
 
     artifact_windows_after = 0
     for w in range(n_windows):
         start = w * window_samples
         end = min(start + window_samples, n_samples)
-        if np.any(abs_after[:, start:end] > threshold):
+        if np.any(abs_after[:, start:end] > thresholds_after):
             artifact_windows_after += 1
 
     # Also count before for comparison
-    window_samples_b = max(1, int(fs_before * 0.5))
+    window_samples_b = max(4, int(fs_before * 0.5))
     n_samples_b = before.shape[1]
     n_windows_b = max(1, n_samples_b // window_samples_b)
-    abs_before = np.abs(before)
-    median_amp_b = np.median(abs_before)
-    threshold_b = median_amp_b * 8 if median_amp_b > 0 else np.inf
+    abs_before = np.abs(np.where(np.isfinite(before), before, 0.0))
+    thresholds_before = _per_channel_artifact_thresholds(abs_before)
 
     artifact_windows_before = 0
     for w in range(n_windows_b):
         start = w * window_samples_b
         end = min(start + window_samples_b, n_samples_b)
-        if np.any(abs_before[:, start:end] > threshold_b):
+        if np.any(abs_before[:, start:end] > thresholds_before):
             artifact_windows_before += 1
 
     metrics.artifact_epochs_before = artifact_windows_before
@@ -275,15 +382,15 @@ def _compute_information_retention(
         a_ch = a_aligned[ch] - np.mean(a_aligned[ch])
         norm_b = np.linalg.norm(b_ch)
         norm_a = np.linalg.norm(a_ch)
-        if norm_b > 1e-12 and norm_a > 1e-12:
+        if norm_b > 1e-30 and norm_a > 1e-30:
             corr = float(np.dot(b_ch, a_ch) / (norm_b * norm_a))
             correlations.append(max(0.0, corr))
     metrics.waveform_correlation = float(np.median(correlations)) if correlations else 1.0
 
-    # Variance retention
+    # Variance retention (scale-invariant floor for femtotesla signals)
     var_before = np.var(b_aligned, axis=1)
     var_after = np.var(a_aligned, axis=1)
-    valid = var_before > 1e-20
+    valid = var_before > 1e-35
     if valid.any():
         ratios = var_after[valid] / var_before[valid]
         metrics.variance_retention = float(np.median(np.clip(ratios, 0, 2)))
@@ -299,25 +406,27 @@ def _compute_information_retention(
 def _spectral_shape_correlation(
     before: np.ndarray, after: np.ndarray, fs_b: float, fs_a: float
 ) -> float:
-    """Correlation of PSD shapes (normalized) between before and after."""
-    from numpy.fft import rfft, rfftfreq
-
-    n_fft_b = min(before.shape[1], int(fs_b * 2))
-    n_fft_a = min(after.shape[1], int(fs_a * 2))
-    if n_fft_b < 32 or n_fft_a < 32:
+    """Correlation of full-recording multi-segment Welch PSD shapes between before and after."""
+    freqs_b, psd_b = _multi_segment_welch_psd(before, fs_b)
+    freqs_a, psd_a = _multi_segment_welch_psd(after, fs_a)
+    if freqs_b.size < 4 or freqs_a.size < 4:
         return 1.0
 
-    psd_b = np.median(np.abs(rfft(before[:, :n_fft_b] * np.hanning(n_fft_b), axis=1)) ** 2, axis=0)
-    psd_a = np.median(np.abs(rfft(after[:, :n_fft_a] * np.hanning(n_fft_a), axis=1)) ** 2, axis=0)
+    # Interpolate to common frequency axis up to the shared Nyquist.
+    f_max = min(float(freqs_b[-1]), float(freqs_a[-1]))
+    if f_max <= 0:
+        return 1.0
+    common_f = np.linspace(0.0, f_max, min(len(psd_b), len(psd_a), 100))
+    psd_b_interp = np.interp(common_f, freqs_b, psd_b)
+    psd_a_interp = np.interp(common_f, freqs_a, psd_a)
 
-    # Interpolate to common frequency axis
-    n_common = min(len(psd_b), len(psd_a), 100)
-    psd_b_interp = np.interp(np.linspace(0, 1, n_common), np.linspace(0, 1, len(psd_b)), psd_b)
-    psd_a_interp = np.interp(np.linspace(0, 1, n_common), np.linspace(0, 1, len(psd_a)), psd_a)
-
-    # Normalize and correlate
-    psd_b_norm = psd_b_interp / (np.linalg.norm(psd_b_interp) + 1e-20)
-    psd_a_norm = psd_a_interp / (np.linalg.norm(psd_a_interp) + 1e-20)
+    # Normalize and correlate (scale-invariant epsilon for femtotesla signals)
+    norm_b = float(np.linalg.norm(psd_b_interp))
+    norm_a = float(np.linalg.norm(psd_a_interp))
+    if norm_b <= 1e-35 or norm_a <= 1e-35:
+        return 1.0
+    psd_b_norm = psd_b_interp / norm_b
+    psd_a_norm = psd_a_interp / norm_a
 
     return float(max(0.0, np.dot(psd_b_norm, psd_a_norm)))
 

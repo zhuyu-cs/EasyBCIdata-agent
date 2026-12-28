@@ -148,7 +148,7 @@ def preprocess(
 
     # Track what was applied for meta
     applied: List[str] = []
-    step_states: List[Dict[str, Any]] = [] if record_states else None
+    step_states: Optional[List[Dict[str, Any]]] = [] if record_states else None
 
     for step_str in steps:
         # Normalize operator name before dispatch: known synonyms
@@ -223,7 +223,7 @@ def preprocess(
         applied.append(step_str)
 
         # Snapshot state after this step
-        if record_states:
+        if record_states and step_states is not None:
             after_state = _snapshot_state(data_dict)
             # Surface non-data channels removed by drop_nondata_channels so the UI
             # can render a per-step disclosure of what was dropped.
@@ -378,6 +378,14 @@ def _create_raw_with_annotations(d: Dict, info: Any) -> Any:
     return raw
 
 
+def _non_stim_picks(raw: Any) -> Any:
+    """Fallback channel picks when MNE's default 'data_or_ica' yields no channels
+    (e.g. optical raw amplitude or misc sensor types)."""
+    ch_types = raw.get_channel_types()
+    picks = [i for i, t in enumerate(ch_types) if t not in ("stim", "syst", "chpi")]
+    return picks if picks else "all"
+
+
 def _step_notch(d: Dict, param: str) -> Dict:
     """Notch filter with harmonics up to Nyquist."""
     freqs = [float(x) for x in param.split(",") if x]
@@ -395,7 +403,13 @@ def _step_notch(d: Dict, param: str) -> Dict:
         return d
 
     raw = _ensure_raw(d)
-    raw.notch_filter(sorted(set(all_freqs)), phase="zero", verbose=False)
+    try:
+        raw.notch_filter(sorted(set(all_freqs)), phase="zero", verbose=False)
+    except ValueError as exc:
+        if "yielded no channels" in str(exc):
+            raw.notch_filter(sorted(set(all_freqs)), picks=_non_stim_picks(raw), phase="zero", verbose=False)
+        else:
+            raise
     return d
 
 
@@ -414,14 +428,26 @@ def _step_bandpass(d: Dict, param: str) -> Dict:
         return d
 
     raw = _ensure_raw(d)
-    raw.filter(l_freq, h_freq, verbose=False)
+    try:
+        raw.filter(l_freq, h_freq, verbose=False)
+    except ValueError as exc:
+        if "yielded no channels" in str(exc):
+            raw.filter(l_freq, h_freq, picks=_non_stim_picks(raw), verbose=False)
+        else:
+            raise
     return d
 
 
 def _step_hilbert(d: Dict) -> Dict:
     """Hilbert transform → envelope."""
     raw = _ensure_raw(d)
-    raw.apply_hilbert(envelope=True)
+    try:
+        raw.apply_hilbert(envelope=True)
+    except ValueError as exc:
+        if "yielded no channels" in str(exc):
+            raw.apply_hilbert(picks=_non_stim_picks(raw), envelope=True)
+        else:
+            raise
     return d
 
 

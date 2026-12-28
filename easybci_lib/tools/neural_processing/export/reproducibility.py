@@ -8,6 +8,7 @@ Provides:
 Integrates with the mini-repo builder (export/repo_builder.py).
 """
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -123,9 +124,12 @@ def verify_input_hash(mini_repo_dir: str, input_path: Optional[str] = None) -> D
     -------
     Dict with verification result: {valid, message, details}.
     """
-    meta_path = Path(mini_repo_dir) / "meta" / "input_ref.json"
+    repo_root = Path(mini_repo_dir)
+    meta_path = repo_root / "plan" / "input_ref.json"
     if not meta_path.exists():
-        return {"valid": False, "message": "No input_ref.json found in meta/"}
+        meta_path = repo_root / "meta" / "input_ref.json"
+    if not meta_path.exists():
+        return {"valid": False, "message": "No input_ref.json found in plan/ or meta/"}
 
     try:
         ref = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -232,12 +236,18 @@ def smoke_test_pipeline(
     else:
         cmd = [python, str(pipeline_script)]
 
-    # Capture existing output hashes for verification
-    existing_hashes = {}
-    if verify_output and results_dir.exists():
-        for f in results_dir.iterdir():
-            if f.is_file() and f.suffix in (".pkl", ".npz", ".hdf5", ".npy", ".nwb"):
-                existing_hashes[f.name] = compute_file_hash(str(f))
+    # Capture existing output files and hashes for numerical verification
+    existing_hashes: Dict[str, str] = {}
+    existing_files: Dict[str, Path] = {}
+    search_roots = [repo / "preprocessed_output", results_dir]
+    if verify_output:
+        for root in search_roots:
+            if not root.exists():
+                continue
+            for f in sorted(root.rglob("*")):
+                if f.is_file() and f.suffix in (".pkl", ".npz", ".hdf5", ".h5", ".npy", ".nwb"):
+                    existing_hashes[f.name] = compute_file_hash(str(f))
+                    existing_files[f.name] = f
 
     # Use a temp directory for smoke test output to avoid overwriting
     with tempfile.TemporaryDirectory(prefix="easybci_smoke_") as tmp_out:
@@ -280,11 +290,15 @@ def smoke_test_pipeline(
             result["error"] = f"Pipeline exited with code {proc.returncode}"
             return result
 
-        # Verify output consistency (if we have previous results)
+        # Verify output consistency (numerical array comparison when reference files exist)
         if verify_output and existing_hashes:
-            output_verified = _verify_output_consistency(tmp_out, existing_hashes)
+            output_verified = _verify_output_consistency(
+                tmp_out, existing_hashes, ref_files=existing_files
+            )
             result["output_verified"] = output_verified["verified"]
+            result["output_verdict"] = output_verified.get("verdict")
             result["output_details"] = output_verified.get("details", "")
+            result["comparisons"] = output_verified.get("comparisons", [])
         else:
             result["output_verified"] = None
             result["output_details"] = "No previous output to compare against."
@@ -292,53 +306,518 @@ def smoke_test_pipeline(
         return result
 
 
+def _extract_numeric_payload(path: Path) -> Dict[str, Any]:
+    """Load arrays + optional labels/trials from NWB, HDF5, NPZ, NPY, or PKL."""
+    import numpy as np
+
+    ext = path.suffix.lower()
+    if ext == ".nwb":
+        from pynwb import NWBHDF5IO
+
+        with NWBHDF5IO(str(path), "r") as io:
+            nwb = io.read()
+            series = None
+            if "ecephys" in nwb.processing:
+                mod = nwb.processing["ecephys"]
+                if "preprocessed" in mod.data_interfaces:
+                    series = mod.data_interfaces["preprocessed"]
+                elif mod.data_interfaces:
+                    first = next(iter(mod.data_interfaces.values()))
+                    if hasattr(first, "electrical_series") and first.electrical_series:
+                        series = next(iter(first.electrical_series.values()))
+                    elif hasattr(first, "data"):
+                        series = first
+            if series is None:
+                for mod in nwb.processing.values():
+                    if "preprocessed" in mod.data_interfaces:
+                        series = mod.data_interfaces["preprocessed"]
+                        break
+                    for iface in mod.data_interfaces.values():
+                        if hasattr(iface, "data"):
+                            series = iface
+                            break
+                    if series is not None:
+                        break
+            if series is None and nwb.acquisition:
+                key = "preprocessed" if "preprocessed" in nwb.acquisition else next(iter(nwb.acquisition))
+                series = nwb.acquisition[key]
+            if series is None:
+                raise ValueError(f"no continuous data series found in NWB {path}")
+            arr = np.asarray(series.data[:], dtype=np.float64)
+            trials_df = None
+            if nwb.trials is not None and len(nwb.trials) > 0:
+                df = nwb.trials.to_dataframe()
+                trials_df = {
+                    col: [str(v) for v in df[col].tolist()]
+                    for col in df.columns
+                }
+            return {"arrays": {"data": arr}, "labels": None, "trials": trials_df}
+
+    if ext in (".h5", ".hdf5"):
+        import h5py
+
+        arrays: Dict[str, Any] = {}
+        labels = None
+        with h5py.File(str(path), "r") as f:
+            def _visit(name, obj):
+                if isinstance(obj, h5py.Dataset):
+                    if obj.dtype.kind in ("i", "u", "f"):
+                        arrays[name] = np.asarray(obj[:], dtype=np.float64)
+                    elif name.endswith("labels"):
+                        nonlocal labels
+                        labels = [v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in obj[:]]
+            f.visititems(_visit)
+        return {"arrays": arrays, "labels": labels, "trials": None}
+
+    if ext == ".npz":
+        z = np.load(str(path), allow_pickle=False)
+        arrays = {k: np.asarray(z[k], dtype=np.float64) for k in z.files if z[k].dtype.kind in ("i", "u", "f")}
+        labels = [str(v) for v in z["labels"].tolist()] if "labels" in z.files else None
+        return {"arrays": arrays, "labels": labels, "trials": None}
+
+    if ext == ".npy":
+        return {"arrays": {"data": np.asarray(np.load(str(path), allow_pickle=False), dtype=np.float64)},
+                "labels": None, "trials": None}
+
+    if ext == ".pkl":
+        import pickle
+
+        with open(path, "rb") as fh:
+            obj = pickle.load(fh)
+        if isinstance(obj, dict):
+            arrays = {}
+            for k in ("data", "epochs", "X"):
+                if k in obj and obj[k] is not None:
+                    arrays[k] = np.asarray(obj[k], dtype=np.float64)
+            labels = [str(v) for v in np.asarray(obj["labels"]).tolist()] if "labels" in obj and obj["labels"] is not None else None
+            return {"arrays": arrays, "labels": labels, "trials": None}
+        return {"arrays": {"data": np.asarray(obj, dtype=np.float64)}, "labels": None, "trials": None}
+
+    raise ValueError(f"unsupported numeric comparison extension: {ext}")
+
+
+def compare_numeric_outputs(
+    ref_path: Path | str,
+    cand_path: Path | str,
+    *,
+    rtol_std: float = 1e-5,
+    min_corr: float = 0.99999,
+) -> Dict[str, Any]:
+    """Compare two neural output files array-by-array and issue a reproducibility verdict.
+
+    Verdicts:
+    - ``BIT_EXACT``: identical shapes, zero max_abs_diff, identical labels & trials.
+    - ``NUMERICALLY_EQUIVALENT``: max_abs_diff <= rtol_std * std, min_channel_corr >= min_corr,
+      and identical labels & trials.
+    - ``DIVERGED``: shape/key mismatch, NaN divergence, numerical drift, or label mismatch.
+    """
+    import numpy as np
+
+    rp, cp = Path(ref_path), Path(cand_path)
+    try:
+        ref = _extract_numeric_payload(rp)
+        cand = _extract_numeric_payload(cp)
+    except Exception as exc:
+        return {
+            "file": rp.name,
+            "verdict": "DIVERGED",
+            "verified": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    if set(ref["arrays"]) != set(cand["arrays"]):
+        return {
+            "file": rp.name,
+            "verdict": "DIVERGED",
+            "verified": False,
+            "error": f"array key mismatch: ref={sorted(ref['arrays'])} cand={sorted(cand['arrays'])}",
+        }
+
+    labels_exact = ref["labels"] == cand["labels"]
+    trials_exact = ref["trials"] == cand["trials"]
+
+    worst_max = 0.0
+    worst_med = 0.0
+    worst_corr = 1.0
+    worst_tol = 0.0
+    all_bit_exact = labels_exact and trials_exact
+    all_num_equiv = labels_exact and trials_exact
+    shapes: Dict[str, List[int]] = {}
+
+    for key in sorted(ref["arrays"]):
+        a = ref["arrays"][key]
+        b = cand["arrays"][key]
+        shapes[key] = list(a.shape)
+        if a.shape != b.shape:
+            return {
+                "file": rp.name,
+                "verdict": "DIVERGED",
+                "verified": False,
+                "error": f"shape mismatch for {key}: {a.shape} vs {b.shape}",
+            }
+        nan_a, nan_b = np.isnan(a), np.isnan(b)
+        if not np.array_equal(nan_a, nan_b):
+            return {
+                "file": rp.name,
+                "verdict": "DIVERGED",
+                "verified": False,
+                "error": f"NaN mask mismatch for {key}",
+            }
+        valid = ~nan_a
+        if not valid.any():
+            continue
+        diff = np.abs(a[valid] - b[valid])
+        max_diff = float(np.max(diff))
+        med_diff = float(np.median(diff))
+        std_ref = float(np.std(a[valid]))
+        tol = max(rtol_std * std_ref, 1e-12)
+        worst_max = max(worst_max, max_diff)
+        worst_med = max(worst_med, med_diff)
+        worst_tol = max(worst_tol, tol)
+
+        # Channel-wise Pearson correlation (for 2-D/3-D signals; flat 1-D otherwise).
+        a2 = a.reshape(-1, a.shape[-1]) if a.ndim >= 2 else a.reshape(1, -1)
+        b2 = b.reshape(-1, b.shape[-1]) if b.ndim >= 2 else b.reshape(1, -1)
+        for row_a, row_b in zip(a2, b2):
+            mask = np.isfinite(row_a) & np.isfinite(row_b)
+            if mask.sum() < 2:
+                continue
+            ra = row_a[mask] - np.mean(row_a[mask])
+            rb = row_b[mask] - np.mean(row_b[mask])
+            na, nb = float(np.linalg.norm(ra)), float(np.linalg.norm(rb))
+            if na > 1e-30 and nb > 1e-30:
+                c = float(np.dot(ra, rb) / (na * nb))
+                worst_corr = min(worst_corr, c)
+
+        if max_diff > 0.0:
+            all_bit_exact = False
+        if max_diff > tol or worst_corr < min_corr:
+            all_num_equiv = False
+
+    if all_bit_exact:
+        verdict = "BIT_EXACT"
+    elif all_num_equiv:
+        verdict = "NUMERICALLY_EQUIVALENT"
+    else:
+        verdict = "DIVERGED"
+
+    return {
+        "file": rp.name,
+        "verdict": verdict,
+        "verified": verdict in ("BIT_EXACT", "NUMERICALLY_EQUIVALENT"),
+        "shapes": shapes,
+        "max_abs_diff": worst_max,
+        "median_abs_diff": worst_med,
+        "tolerance": worst_tol,
+        "min_channel_corr": round(worst_corr, 8),
+        "labels_exact": labels_exact,
+        "trials_exact": trials_exact,
+    }
+
+
+def write_reproducibility_certificate(
+    work_dir: Path | str,
+    comparisons: List[Dict[str, Any]],
+    *,
+    chunk_invariance: Optional[Dict[str, Any]] = None,
+) -> Path:
+    """Persist ``QC_out/reproducibility_certificate.json`` with aggregate verdict."""
+    wd = Path(work_dir)
+    qc_dir = wd / "preprocessed_output" / "QC_out"
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    verdicts = [c.get("verdict") for c in comparisons]
+    if not verdicts or any(v == "DIVERGED" for v in verdicts):
+        overall = "DIVERGED" if verdicts else "UNVERIFIED"
+    elif all(v == "BIT_EXACT" for v in verdicts):
+        overall = "BIT_EXACT"
+    else:
+        overall = "NUMERICALLY_EQUIVALENT"
+
+    cert = {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "verdict": overall,
+        "verified": overall in ("BIT_EXACT", "NUMERICALLY_EQUIVALENT"),
+        "n_files_compared": len(comparisons),
+        "comparisons": comparisons,
+    }
+    if chunk_invariance is not None:
+        cert["chunk_invariance"] = chunk_invariance
+    out = qc_dir / "reproducibility_certificate.json"
+    out.write_text(json.dumps(cert, indent=2, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def _clone_workdir_for_replay(repo: Path, dst: Path) -> None:
+    """Create a lightweight isolated replay copy of a mini-repo (no raw data copied)."""
+    import shutil
+
+    for sub in ("plan", "code"):
+        src_sub = repo / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, dst / sub, dirs_exist_ok=True)
+    mp_src = repo / "middle_process"
+    if mp_src.is_dir():
+        mp_dst = dst / "middle_process"
+        mp_dst.mkdir(parents=True, exist_ok=True)
+        for fname in ("inputs_routing.json", "proposal.confirmed", "deep_inspect_report.json"):
+            fp = mp_src / fname
+            if fp.is_file():
+                shutil.copy2(fp, mp_dst / fname)
+    (dst / "preprocessed_output").mkdir(parents=True, exist_ok=True)
+
+
+def verify_chunk_invariance(
+    work_dir: Path | str,
+    *,
+    chunks: tuple[int, ...] = (32, 64, 128),
+    interrupt_resume: bool = False,
+    python_executable: Optional[str] = None,
+    timeout_seconds: int = 300,
+) -> Dict[str, Any]:
+    """Verify numerical equivalence across streaming filter chunk sizes and interrupt-resume."""
+    import os
+
+    repo = Path(work_dir)
+    cdir = _code_dir(repo)
+    pipeline_script = cdir / "pipeline.py"
+    if not pipeline_script.is_file():
+        return {"verified": False, "verdict": "DIVERGED", "error": f"{pipeline_script} not found"}
+
+    py = python_executable or sys.executable
+    ref_files = {
+        f.name: f
+        for f in sorted((repo / "preprocessed_output").rglob("*"))
+        if f.is_file() and f.suffix in (".nwb", ".pkl", ".h5", ".npz")
+    }
+    if not ref_files:
+        return {"verified": False, "verdict": "DIVERGED", "error": "no reference outputs in preprocessed_output/"}
+
+    def _compare_dir(tmp_repo: Path) -> List[Dict[str, Any]]:
+        cand_map = {
+            f.name: f
+            for f in (tmp_repo / "preprocessed_output").rglob("*")
+            if f.is_file() and f.suffix in (".nwb", ".pkl", ".h5", ".npz")
+        }
+        comps: List[Dict[str, Any]] = []
+        for name, rp in ref_files.items():
+            cp = cand_map.get(name)
+            if cp is None:
+                comps.append({"file": name, "verdict": "DIVERGED", "verified": False, "error": "missing"})
+            else:
+                comps.append(compare_numeric_outputs(rp, cp))
+        return comps
+
+    chunk_results: List[Dict[str, Any]] = []
+    for ch in chunks:
+        with tempfile.TemporaryDirectory(prefix=f"easybci_chunk_{ch}_") as tmp_dir:
+            tmp_repo = Path(tmp_dir)
+            _clone_workdir_for_replay(repo, tmp_repo)
+            tmp_cdir = _code_dir(tmp_repo)
+            tmp_pipe = tmp_cdir / "pipeline.py"
+            env = {
+                **os.environ,
+                "EASYBCI_FILTER_CHUNK_S": str(ch),
+                "EASYBCI_BATCH_CHUNK": str(ch),
+                "PYTHONHASHSEED": "42",
+            }
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [py, str(tmp_pipe), str(tmp_repo)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                cwd=str(tmp_cdir),
+                env=env,
+            )
+            elapsed = round(time.monotonic() - t0, 3)
+            if proc.returncode != 0:
+                chunk_results.append({
+                    "chunk": ch,
+                    "verified": False,
+                    "verdict": "DIVERGED",
+                    "elapsed_s": elapsed,
+                    "error": (proc.stderr or proc.stdout or "")[-500:],
+                })
+                continue
+            comps = _compare_dir(tmp_repo)
+            ok = all(c["verified"] for c in comps)
+            verdict = "BIT_EXACT" if ok and all(c["verdict"] == "BIT_EXACT" for c in comps) else (
+                "NUMERICALLY_EQUIVALENT" if ok else "DIVERGED"
+            )
+            chunk_results.append({
+                "chunk": ch,
+                "verified": ok,
+                "verdict": verdict,
+                "elapsed_s": elapsed,
+                "comparisons": comps,
+            })
+
+    resume_result: Optional[Dict[str, Any]] = None
+    if interrupt_resume:
+        with tempfile.TemporaryDirectory(prefix="easybci_resume_") as tmp_dir:
+            tmp_repo = Path(tmp_dir)
+            _clone_workdir_for_replay(repo, tmp_repo)
+            tmp_cdir = _code_dir(tmp_repo)
+            tmp_pipe = tmp_cdir / "pipeline.py"
+            routing_p = tmp_repo / "middle_process" / "inputs_routing.json"
+            file_ids: List[str] = []
+            if routing_p.is_file():
+                try:
+                    rt = json.loads(routing_p.read_text(encoding="utf-8"))
+                    file_ids = [
+                        str(e.get("file_id"))
+                        for e in (rt.get("inputs") or [])
+                        if isinstance(e, dict) and e.get("file_id")
+                    ]
+                except (OSError, ValueError):
+                    file_ids = []
+
+            # Split into two sequential passes (simulated interrupt after first half + resume).
+            batches = [file_ids[: max(1, len(file_ids) // 2)], file_ids[max(1, len(file_ids) // 2):]] if len(file_ids) >= 2 else [[]]
+            batches = [b for b in batches if b] or [[]]
+            t0 = time.monotonic()
+            failed_err = None
+            for batch in batches:
+                env = {**os.environ, "PYTHONHASHSEED": "42"}
+                if batch:
+                    env["EASYBCI_FILE_IDS"] = ",".join(batch)
+                proc = subprocess.run(
+                    [py, str(tmp_pipe), str(tmp_repo)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    cwd=str(tmp_cdir),
+                    env=env,
+                )
+                if proc.returncode != 0:
+                    failed_err = (proc.stderr or proc.stdout or "")[-500:]
+                    break
+            elapsed = round(time.monotonic() - t0, 3)
+            if failed_err is not None:
+                resume_result = {
+                    "verified": False,
+                    "verdict": "DIVERGED",
+                    "n_passes": len(batches),
+                    "elapsed_s": elapsed,
+                    "error": failed_err,
+                }
+            else:
+                comps = _compare_dir(tmp_repo)
+                ok = all(c["verified"] for c in comps)
+                verdict = "BIT_EXACT" if ok and all(c["verdict"] == "BIT_EXACT" for c in comps) else (
+                    "NUMERICALLY_EQUIVALENT" if ok else "DIVERGED"
+                )
+                resume_result = {
+                    "verified": ok,
+                    "verdict": verdict,
+                    "n_passes": len(batches),
+                    "elapsed_s": elapsed,
+                    "comparisons": comps,
+                }
+
+    all_checks = list(chunk_results) + ([resume_result] if resume_result is not None else [])
+    all_ok = bool(all_checks) and all(r["verified"] for r in all_checks)
+    overall = (
+        "BIT_EXACT"
+        if all_ok and all(r["verdict"] == "BIT_EXACT" for r in all_checks)
+        else ("NUMERICALLY_EQUIVALENT" if all_ok else "DIVERGED")
+    )
+    summary: Dict[str, Any] = {
+        "verified": all_ok,
+        "verdict": overall,
+        "chunks_tested": list(chunks),
+        "interrupt_resume_requested": bool(interrupt_resume),
+        "runs": chunk_results,
+    }
+    if resume_result is not None:
+        summary["interrupt_resume"] = resume_result
+    all_comps = [c for r in all_checks for c in (r.get("comparisons") or [])]
+    cert_path = write_reproducibility_certificate(repo, all_comps, chunk_invariance=summary)
+    summary["certificate_path"] = str(cert_path)
+    return summary
+
+
 def _verify_output_consistency(
     output_dir: str,
     expected_hashes: Dict[str, str],
+    *,
+    ref_files: Optional[Dict[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Compare smoke test output hashes with expected results.
+    """Compare smoke test outputs against expected references using numerical equivalence.
 
-    Note: Exact hash match is not always expected (floating-point non-determinism).
-    We check that output files exist and have reasonable sizes.
+    Never returns ``verified=True`` silently when hashes differ and reference
+    arrays cannot be numerically verified.
     """
     out = Path(output_dir)
-    found_files = list(out.rglob("*.pkl")) + list(out.rglob("*.npz")) + list(out.rglob("*.npy")) + list(out.rglob("*.nwb"))
+    found_files = (
+        list(out.rglob("*.pkl"))
+        + list(out.rglob("*.npz"))
+        + list(out.rglob("*.npy"))
+        + list(out.rglob("*.nwb"))
+        + list(out.rglob("*.h5"))
+        + list(out.rglob("*.hdf5"))
+    )
 
     if not found_files and expected_hashes:
         return {
             "verified": False,
+            "verdict": "DIVERGED",
             "details": "Smoke test produced no output files.",
+            "comparisons": [],
         }
 
     if not expected_hashes:
         return {
             "verified": True,
+            "verdict": "UNVERIFIED",
             "details": "Smoke test completed; no reference output for comparison.",
+            "comparisons": [],
         }
 
-    # Check that at least one output file was produced
-    details = []
+    details: List[str] = []
+    comparisons: List[Dict[str, Any]] = []
+    all_verified = True
+
     for name, expected_hash in expected_hashes.items():
         matching = [f for f in found_files if f.name == name]
-        if matching:
-            actual_hash = compute_file_hash(str(matching[0]))
-            if actual_hash == expected_hash:
-                details.append(f"{name}: exact match")
-            else:
-                # Check size similarity (floating point diffs are expected)
-                expected_size = None
-                for f in found_files:
-                    if f.name == name:
-                        expected_size = f.stat().st_size
-                details.append(f"{name}: produced (hash differs — floating-point variance expected)")
-        else:
+        if not matching:
+            all_verified = False
             details.append(f"{name}: NOT produced")
+            comparisons.append({"file": name, "verdict": "DIVERGED", "verified": False, "error": "missing"})
+            continue
 
-    all_produced = all("NOT produced" not in d for d in details)
+        cand = matching[0]
+        actual_hash = compute_file_hash(str(cand))
+        if actual_hash == expected_hash:
+            details.append(f"{name}: BIT_EXACT (byte-identical)")
+            comparisons.append({"file": name, "verdict": "BIT_EXACT", "verified": True, "max_abs_diff": 0.0})
+            continue
 
+        ref_path = (ref_files or {}).get(name)
+        if ref_path is not None and ref_path.is_file():
+            comp = compare_numeric_outputs(ref_path, cand)
+            comparisons.append(comp)
+            if not comp["verified"]:
+                all_verified = False
+            details.append(
+                f"{name}: {comp['verdict']} (max_abs_diff={comp.get('max_abs_diff')})"
+            )
+        else:
+            all_verified = False
+            details.append(f"{name}: DIVERGED (hash differs and no reference file provided for numerical verification)")
+            comparisons.append({"file": name, "verdict": "DIVERGED", "verified": False, "error": "hash_mismatch_unverified"})
+
+    verdict = (
+        "BIT_EXACT"
+        if all_verified and all(c.get("verdict") == "BIT_EXACT" for c in comparisons)
+        else ("NUMERICALLY_EQUIVALENT" if all_verified else "DIVERGED")
+    )
     return {
-        "verified": all_produced,
+        "verified": all_verified,
+        "verdict": verdict,
         "details": "; ".join(details),
+        "comparisons": comparisons,
     }
 
 
@@ -404,15 +883,12 @@ WORKDIR /pipeline
 COPY {reqs_rel} /pipeline/{reqs_rel}
 RUN pip install --no-cache-dir -r {reqs_rel}
 
-# Copy pipeline code and configuration
+# Copy pipeline code and configuration (includes plan/input_ref.json)
 COPY code/ /pipeline/code/
 COPY plan/ /pipeline/plan/
 
-# Copy input data reference (for verification)
-COPY meta/ /pipeline/meta/
-
 # Create output directory
-RUN mkdir -p /pipeline/results
+RUN mkdir -p /pipeline/preprocessed_output
 
 # Run the pipeline
 {run_cmd}

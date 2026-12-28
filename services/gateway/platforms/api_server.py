@@ -703,6 +703,7 @@ class APIServerAdapter(BasePlatformAdapter):
         # resolves requests by session key, while API clients address the
         # in-flight run by run_id.
         self._run_approval_sessions: Dict[str, str] = {}
+        self._pending_clarifies: Dict[str, Dict[str, Any]] = {}
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
 
     @staticmethod
@@ -1075,6 +1076,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_events_sse": True,
                 "run_stop": True,
                 "run_approval_response": True,
+                "run_clarify_response": True,
+                "ui_cards": True,
                 "tool_progress_events": True,
                 "approval_events": True,
                 "session_continuity_header": "X-EasyBCI-Session-Id",
@@ -1084,15 +1087,183 @@ class APIServerAdapter(BasePlatformAdapter):
             "endpoints": {
                 "health": {"method": "GET", "path": "/health"},
                 "health_detailed": {"method": "GET", "path": "/health/detailed"},
+                "status": {"method": "GET", "path": "/v1/status"},
                 "models": {"method": "GET", "path": "/v1/models"},
+                "commands": {"method": "GET", "path": "/v1/commands"},
+                "sessions": {"method": "GET", "path": "/v1/sessions"},
+                "session_messages": {"method": "GET", "path": "/v1/sessions/{session_id}/messages"},
                 "chat_completions": {"method": "POST", "path": "/v1/chat/completions"},
                 "responses": {"method": "POST", "path": "/v1/responses"},
                 "runs": {"method": "POST", "path": "/v1/runs"},
                 "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                 "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
                 "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
+                "run_clarify": {"method": "POST", "path": "/v1/runs/{run_id}/clarify"},
                 "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
             },
+        })
+
+    async def _handle_commands(self, request: "web.Request") -> "web.Response":
+        """GET /v1/commands — expose the shared slash-command registry for TUI & WebUI."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        data: List[Dict[str, Any]] = []
+        try:
+            from easybci_cli.commands import COMMAND_REGISTRY
+            for cdef in COMMAND_REGISTRY:
+                data.append({
+                    "name": cdef.name,
+                    "command": f"/{cdef.name}",
+                    "description": cdef.description,
+                    "category": cdef.category,
+                    "aliases": list(cdef.aliases),
+                    "args_hint": cdef.args_hint,
+                    "cli_only": bool(cdef.cli_only),
+                    "subcommands": list(cdef.subcommands),
+                })
+        except Exception as exc:
+            logger.debug("Failed to load slash command definitions: %s", exc)
+        return web.json_response({"object": "easybci.commands", "data": data})
+
+    async def _handle_status(self, request: "web.Request") -> "web.Response":
+        """GET /v1/status — lightweight runtime metadata for TUI header & /status."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        from easybci_lib.constants import get_easybci_home
+        from easybci_cli import __version__ as _cli_version
+
+        provider = ""
+        model_name = self._model_name
+        try:
+            from easybci_cli.config import load_config
+            cfg = load_config() or {}
+            mcfg = cfg.get("model") or {}
+            if isinstance(mcfg, dict):
+                provider = str(mcfg.get("provider") or "")
+                if mcfg.get("default"):
+                    model_name = str(mcfg["default"])
+        except Exception:
+            pass
+
+        tool_count = 0
+        toolsets_map: Dict[str, List[str]] = {}
+        try:
+            from easybci_lib.model_tools import get_tool_definitions, get_toolset_for_tool
+            from easybci_cli.banner import _display_toolset_name
+            tools_list = get_tool_definitions(quiet_mode=True) or []
+            tool_count = len(tools_list)
+            for t in tools_list:
+                t_name = (t.get("function") or {}).get("name")
+                if t_name:
+                    ts = _display_toolset_name(get_toolset_for_tool(t_name) or "other")
+                    toolsets_map.setdefault(ts, []).append(t_name)
+        except Exception:
+            pass
+
+        skill_count = 0
+        skills_map: Dict[str, List[str]] = {}
+        try:
+            from easybci_cli.banner import get_available_skills, save_banner_cache
+            skills_map = get_available_skills() or {}
+            skill_count = sum(len(v) for v in skills_map.values())
+            if toolsets_map or skills_map:
+                save_banner_cache(
+                    toolsets_dict=toolsets_map,
+                    skills_by_category=skills_map,
+                    total_tools=tool_count,
+                )
+        except Exception:
+            pass
+
+        return web.json_response({
+            "object": "easybci.status",
+            "version": _cli_version,
+            "model": model_name,
+            "provider": provider,
+            "cwd": os.getenv("TERMINAL_CWD") or os.getcwd(),
+            "easybci_home": str(get_easybci_home()),
+            "tool_count": tool_count,
+            "skill_count": skill_count,
+            "toolsets": toolsets_map,
+            "skills": skills_map,
+            "active_runs": len(self._active_run_agents),
+        })
+
+    async def _handle_sessions(self, request: "web.Request") -> "web.Response":
+        """GET /v1/sessions — list recent persisted sessions for TUI /sessions & resume."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        is_loopback = (request.remote or "") in ("127.0.0.1", "::1", "localhost", "")
+        if not self._api_key and not is_loopback:
+            return web.json_response(_openai_error("Authentication required"), status=401)
+
+        try:
+            limit = max(1, min(100, int(request.query.get("limit", "20"))))
+        except (TypeError, ValueError):
+            limit = 20
+
+        sessions: List[Dict[str, Any]] = []
+        try:
+            db = self._ensure_session_db()
+            if db is not None:
+                rows = db.list_sessions_rich(limit=limit, order_by_last_active=True) or []
+                for row in rows:
+                    sessions.append({
+                        "id": row.get("id"),
+                        "title": row.get("title") or "",
+                        "preview": row.get("preview") or "",
+                        "model": row.get("model") or "",
+                        "source": row.get("source") or "",
+                        "message_count": int(row.get("message_count") or 0),
+                        "started_at": row.get("started_at"),
+                        "last_active": row.get("last_active"),
+                    })
+        except Exception as exc:
+            logger.debug("Failed to list sessions: %s", exc)
+        return web.json_response({"object": "list", "data": sessions})
+
+    async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
+        """GET /v1/sessions/{session_id}/messages — load transcript for TUI resume."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        is_loopback = (request.remote or "") in ("127.0.0.1", "::1", "localhost", "")
+        if not self._api_key and not is_loopback:
+            return web.json_response(_openai_error("Authentication required"), status=401)
+
+        session_id = request.match_info.get("session_id", "").strip()
+        if not session_id or len(session_id) > 128:
+            return web.json_response(_openai_error("Invalid session_id"), status=400)
+
+        messages: List[Dict[str, Any]] = []
+        resolved_id = session_id
+        try:
+            db = self._ensure_session_db()
+            if db is not None:
+                resolved_id = db.resolve_resume_session_id(session_id)
+                raw_msgs = db.get_messages_with_lineage(resolved_id) or []
+                for m in raw_msgs:
+                    role = m.get("role")
+                    if role not in ("user", "assistant", "tool"):
+                        continue
+                    messages.append({
+                        "role": role,
+                        "content": m.get("content") or "",
+                        "tool_name": m.get("tool_name"),
+                        "tool_call_id": m.get("tool_call_id"),
+                        "timestamp": m.get("timestamp"),
+                    })
+        except Exception as exc:
+            logger.debug("Failed to load session messages for %s: %s", session_id, exc)
+        return web.json_response({
+            "object": "list",
+            "session_id": resolved_id,
+            "data": messages,
         })
 
     async def _handle_chat_completions(self, request: "web.Request") -> "web.Response":
@@ -2206,6 +2377,7 @@ class APIServerAdapter(BasePlatformAdapter):
 
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
+        interactive_clarify = bool(body.get("interactive_clarify", False))
         conversation = body.get("conversation")
         store = body.get("store", True)
 
@@ -3151,6 +3323,17 @@ class APIServerAdapter(BasePlatformAdapter):
                 for key in ("tool_call_id", "result_preview", "result_chars"):
                     if kwargs.get(key) is not None:
                         event[key] = kwargs[key]
+                try:
+                    from easybci_lib.ui_events import extract_ui_card
+                    _ui_card = extract_ui_card(
+                        str(tool_name or ""),
+                        str(kwargs.get("result_preview") or ""),
+                        is_error=bool(kwargs.get("is_error", False)),
+                    )
+                    if _ui_card is not None:
+                        event["ui_card"] = _ui_card
+                except Exception:
+                    pass
                 _push(event)
             elif event_type == "reasoning.available":
                 _push({
@@ -3196,6 +3379,7 @@ class APIServerAdapter(BasePlatformAdapter):
 
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
+        interactive_clarify = bool(body.get("interactive_clarify", False))
 
         # Accept explicit conversation_history from the request body.
         # Precedence: explicit conversation_history > previous_response_id.
@@ -3285,9 +3469,17 @@ class APIServerAdapter(BasePlatformAdapter):
 
         event_cb = self._make_run_event_callback(run_id, loop)
 
-        # Also wire stream_delta_callback so message.delta events flow through.
+        # Also wire stream_delta_callback so message.delta and turn.boundary flow through.
         def _text_cb(delta: Optional[str]) -> None:
             if delta is None:
+                try:
+                    loop.call_soon_threadsafe(q.put_nowait, {
+                        "event": "turn.boundary",
+                        "run_id": run_id,
+                        "timestamp": time.time(),
+                    })
+                except Exception:
+                    pass
                 return
             try:
                 loop.call_soon_threadsafe(q.put_nowait, {
@@ -3409,16 +3601,89 @@ class APIServerAdapter(BasePlatformAdapter):
                         # is reachable. The fallback is cleared in `finally`
                         # so it doesn't bleed into the next session.
                         def _sse_clarify_callback(question: str, choices) -> str:
-                            return (
-                                "[SSE mode: cannot collect user input mid-turn. "
-                                "Per the pipeline skill Autonomy "
-                                "Contract (Phase 1 Steps 0-6), you MUST infer "
-                                "the answer yourself from inspect_data / "
-                                "deep_inspect output and proceed autonomously. "
-                                "Re-call propose_pipeline once you have a "
-                                "concrete proposal — the user will confirm "
-                                "via the standard Phase-1 Step-7 gate.]"
+                            if not interactive_clarify:
+                                return (
+                                    "[SSE mode: cannot collect user input mid-turn. "
+                                    "Per the pipeline skill Autonomy "
+                                    "Contract (Phase 1 Steps 0-6), you MUST infer "
+                                    "the answer yourself from inspect_data / "
+                                    "deep_inspect output and proceed autonomously. "
+                                    "Re-call propose_pipeline once you have a "
+                                    "concrete proposal — the user will confirm "
+                                    "via the standard Phase-1 Step-7 gate.]"
+                                )
+                            import threading as _th
+                            wait_evt = _th.Event()
+                            raw_ct = body.get("clarify_timeout")
+                            clarify_timeout_sec: Optional[float] = None
+                            if raw_ct is not None:
+                                try:
+                                    _parsed_ct = float(raw_ct)
+                                    if _parsed_ct > 0:
+                                        clarify_timeout_sec = _parsed_ct
+                                except (TypeError, ValueError):
+                                    clarify_timeout_sec = None
+                            slot: Dict[str, Any] = {
+                                "event": wait_evt,
+                                "answer": None,
+                                "question": question,
+                                "choices": list(choices or []),
+                            }
+                            self._pending_clarifies[run_id] = slot
+                            self._set_run_status(
+                                run_id,
+                                "waiting_for_clarify",
+                                last_event="clarify.request",
                             )
+                            try:
+                                loop.call_soon_threadsafe(
+                                    q.put_nowait,
+                                    {
+                                        "event": "clarify.request",
+                                        "run_id": run_id,
+                                        "timestamp": time.time(),
+                                        "question": question,
+                                        "choices": list(choices or []),
+                                        "timeout": clarify_timeout_sec,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                            # Wait indefinitely by default until the user replies
+                            # or the run is explicitly cancelled/stopped. Poll in
+                            # 1s slices so cancellation wakes immediately and the
+                            # run status heartbeat stays fresh for long reads.
+                            started_wait = time.monotonic()
+                            last_hb = started_wait
+                            answered = False
+                            while True:
+                                if wait_evt.wait(timeout=1.0):
+                                    answered = slot.get("answer") is not None
+                                    break
+                                if (
+                                    run_id not in self._pending_clarifies
+                                    or getattr(agent, "_interrupted", False)
+                                    or run_id not in self._active_run_tasks
+                                ):
+                                    break
+                                now_m = time.monotonic()
+                                if now_m - last_hb >= 10.0:
+                                    last_hb = now_m
+                                    st = self._run_statuses.get(run_id)
+                                    if isinstance(st, dict):
+                                        st["updated_at"] = time.time()
+                                if (
+                                    clarify_timeout_sec is not None
+                                    and now_m - started_wait >= clarify_timeout_sec
+                                ):
+                                    break
+                            self._pending_clarifies.pop(run_id, None)
+                            if not answered or slot.get("answer") is None:
+                                return (
+                                    "The user did not confirm (prompt cancelled or closed). "
+                                    "Do NOT auto-confirm or proceed — stop and wait for explicit user instructions."
+                                )
+                            return str(slot["answer"])
                         try:
                             agent.clarify_callback = _sse_clarify_callback
                         except Exception:
@@ -3612,6 +3877,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_agents.pop(run_id, None)
                 self._active_run_tasks.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
+                _clarify_slot = self._pending_clarifies.pop(run_id, None)
+                if _clarify_slot and _clarify_slot.get("event") is not None:
+                    try:
+                        _clarify_slot["event"].set()
+                    except Exception:
+                        pass
 
         task = asyncio.create_task(_run_and_close())
         self._active_run_tasks[run_id] = task
@@ -3823,6 +4094,59 @@ class APIServerAdapter(BasePlatformAdapter):
             "resolved": resolved,
         })
 
+    async def _handle_run_clarify(self, request: "web.Request") -> "web.Response":
+        """POST /v1/runs/{run_id}/clarify — resolve a pending interactive clarify prompt."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        run_id = request.match_info["run_id"]
+        if self._run_statuses.get(run_id) is None:
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+
+        answer = body.get("answer")
+        if answer is None or not str(answer).strip():
+            return web.json_response(
+                _openai_error("Missing non-empty 'answer' field", code="invalid_clarify_answer"),
+                status=400,
+            )
+
+        slot = self._pending_clarifies.get(run_id)
+        if not slot:
+            return web.json_response(
+                _openai_error(f"Run has no pending clarify prompt: {run_id}", code="clarify_not_pending"),
+                status=409,
+            )
+
+        slot["answer"] = str(answer)
+        slot["event"].set()
+        self._set_run_status(run_id, "running", last_event="clarify.responded")
+        q = self._run_streams.get(run_id)
+        if q is not None:
+            try:
+                q.put_nowait({
+                    "event": "clarify.responded",
+                    "run_id": run_id,
+                    "timestamp": time.time(),
+                    "answer": str(answer),
+                })
+            except Exception:
+                pass
+
+        return web.json_response({
+            "object": "easybci.run.clarify_response",
+            "run_id": run_id,
+            "resolved": True,
+        })
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -3904,6 +4228,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_agents.pop(run_id, None)
                 self._active_run_tasks.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
+                _clarify_slot = self._pending_clarifies.pop(run_id, None)
+                if _clarify_slot and _clarify_slot.get("event") is not None:
+                    try:
+                        _clarify_slot["event"].set()
+                    except Exception:
+                        pass
 
             stale_statuses = [
                 run_id
@@ -3924,7 +4254,14 @@ class APIServerAdapter(BasePlatformAdapter):
             wedged = [
                 run_id
                 for run_id, status in list(self._run_statuses.items())
-                if status.get("status") not in {"completed", "failed", "cancelled"}
+                if status.get("status")
+                not in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "waiting_for_clarify",
+                    "waiting_for_approval",
+                }
                 and now - float(status.get("updated_at", 0) or 0) > self._RUN_STATUS_TTL
             ]
             for run_id in wedged:
@@ -3949,6 +4286,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._active_run_agents.pop(run_id, None)
                 self._active_run_tasks.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
+                _clarify_slot = self._pending_clarifies.pop(run_id, None)
+                if _clarify_slot and _clarify_slot.get("event") is not None:
+                    try:
+                        _clarify_slot["event"].set()
+                    except Exception:
+                        pass
 
     # ------------------------------------------------------------------
     # BasePlatformAdapter interface
@@ -3967,7 +4310,11 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/health", self._handle_health)
             self._app.router.add_get("/health/detailed", self._handle_health_detailed)
             self._app.router.add_get("/v1/health", self._handle_health)
+            self._app.router.add_get("/v1/status", self._handle_status)
             self._app.router.add_get("/v1/models", self._handle_models)
+            self._app.router.add_get("/v1/commands", self._handle_commands)
+            self._app.router.add_get("/v1/sessions", self._handle_sessions)
+            self._app.router.add_get("/v1/sessions/{session_id}/messages", self._handle_session_messages)
             self._app.router.add_get("/v1/capabilities", self._handle_capabilities)
             self._app.router.add_post("/v1/chat/completions", self._handle_chat_completions)
             self._app.router.add_post("/v1/responses", self._handle_responses)
@@ -3978,6 +4325,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
+            self._app.router.add_post("/v1/runs/{run_id}/clarify", self._handle_run_clarify)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
             # Start background sweep to clean up orphaned (unconsumed) run streams
             sweep_task = asyncio.create_task(self._sweep_orphaned_runs())

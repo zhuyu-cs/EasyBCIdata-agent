@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # The canonical operator vocabulary — union of engine + codegen + skill executors.
 CANONICAL_OPERATORS: frozenset[str] = frozenset({
@@ -372,26 +372,81 @@ _CLIP_UNITS = {"uv": "uV", "mv": "mV", "nv": "nV", "v": "V", "pt": "pT", "ft": "
 _CLIP_KEY_UNIT = re.compile(r"(?:^|_)(uv|mv|nv|pt|ft|v|t)$")
 _KV_PARAM_OPERATORS: frozenset = frozenset({"reject_epochs", "reject_bad_segments"})
 
-# Multi-slot positional operators: dict params are placed by key name, never
-# by dict order (``{"high": 30, "low": 8}`` must give ``bandpass:8,30``).
-# Each slot lists the key aliases accepted for it.
+# Operators with explicit dict-key → positional-slot mapping so unrecognized
+# prior/documentation keys (e.g. notch.width, resample.npad, ica.n_components,
+# ica.threshold, scale.factor, drop_bads.reject_criteria, bandpass.filter_order)
+# are dropped with a warning instead of corrupting the executor parameter string.
 _POSITIONAL_SLOTS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
     "bandpass": (
         ("low", "l_freq", "lo", "low_hz", "lowcut", "f_low"),
         ("high", "h_freq", "hi", "high_hz", "highcut", "f_high"),
         ("route", "ch_type", "channel_type"),
     ),
+    "notch": (
+        ("freq", "freqs", "line_freq", "f", "mode"),
+    ),
+    "resample": (
+        ("sfreq", "target_sfreq", "rate", "fs", "freq", "mode"),
+    ),
+    "scale": (
+        ("method", "mode"),
+    ),
+    "fill_nan": (
+        ("method", "value", "fill_value"),
+    ),
+    "ica": (
+        ("method",),
+        ("reference", "ref", "eog_channels", "channels"),
+    ),
+    "drop_bads": (
+        ("channels", "bads", "mode"),
+    ),
+    "interpolate_bads": (),
 }
 
+_SCALE_METHODS = frozenset({"robust", "zscore", "minmax"})
+_ICA_DICT_METHODS = frozenset({"fastica", "infomax", "picard"})
 
-def _positional_params(op: str, params: Dict[str, Any]) -> List[Any]:
+
+def _positional_params(
+    op: str,
+    params: Dict[str, Any],
+    warnings_out: Optional[List[str]] = None,
+) -> List[Any]:
     slots = _POSITIONAL_SLOTS.get(op)
     if slots is None:
         return list(params.values())
     lowered = {str(k).strip().lower(): v for k, v in params.items()}
-    if not any(alias in lowered for slot in slots for alias in slot):
-        return list(params.values())
+    known_keys = {alias for slot in slots for alias in slot}
+    unknown = [k for k in lowered if k not in known_keys]
+    if unknown and warnings_out is not None:
+        warnings_out.append(
+            f"{op}: dropped unrecognized dict parameter(s) {sorted(unknown)}"
+        )
+    if not slots:
+        return []
+    if not any(k in known_keys for k in lowered):
+        # All keys were unrecognized for this executor — emit empty params
+        # rather than passing bogus values (e.g. scale:1e-06 or drop_bads:150).
+        return []
     values = [next((lowered[a] for a in slot if a in lowered), None) for slot in slots]
+    if op == "scale" and values:
+        m = str(values[0] or "").strip().lower()
+        if m and m not in _SCALE_METHODS:
+            if warnings_out is not None:
+                warnings_out.append(f"scale: unrecognized method {m!r}; dropped")
+            return []
+    if op == "ica":
+        out_ica: List[Any] = []
+        if values[0] not in (None, ""):
+            m = str(values[0]).strip().lower()
+            if m in _ICA_DICT_METHODS:
+                out_ica.append(m)
+            elif warnings_out is not None:
+                warnings_out.append(f"ica: unrecognized method {m!r}; dropped")
+        if len(values) > 1 and values[1] not in (None, ""):
+            out_ica.append(values[1])
+        return out_ica
     while values and values[-1] in (None, ""):
         values.pop()
     return values
@@ -428,19 +483,15 @@ def canonical_step_key(step: Any) -> str:
     return f"{op}:{','.join(out)}"
 
 
-def step_to_string(step: Any) -> str:
-    """Serialize a string- or dict-form step to ``operator[:param]``.
+def step_to_string_with_warnings(step: Any) -> Tuple[str, List[str]]:
+    """Serialize a string- or dict-form step to ``(operator[:param], warnings)``.
 
-    Dict form: ``{"operator"|"name": op, "params"|"parameters": {...}}``.
-    ``{"raw": "..."}`` params pass through verbatim; key=value operators
-    (``reject_epochs`` / ``reject_bad_segments``) keep their keys, with list
-    values joined by ``~`` (``window=3.5~7``); other operators join values
-    positionally, keeping empty slots so ``bandpass:,40`` stays a low-pass.
-    Multi-slot operators (``bandpass``) are ordered by key name, not dict
-    order. Integral floats render without ``.0``.
+    Drops unrecognized dict keys for operators in ``_POSITIONAL_SLOTS`` and
+    reports them in ``warnings`` instead of silently corrupting executor tokens.
     """
+    warnings_out: List[str] = []
     if not isinstance(step, dict):
-        return str(step or "").strip()
+        return str(step or "").strip(), warnings_out
     op = str(step.get("operator") or step.get("name") or "").strip()
     op = OPERATOR_RENAMES.get(op.lower(), op)
     params = step.get("params")
@@ -471,14 +522,23 @@ def step_to_string(step: Any) -> str:
                 for k, v in params.items() if v is not None and v != ""
             )
         else:
-            ps = ",".join(_param_value_str(v) for v in _positional_params(op.lower(), params))
+            ps = ",".join(
+                _param_value_str(v)
+                for v in _positional_params(op.lower(), params, warnings_out=warnings_out)
+            )
             if not ps.strip(","):
                 ps = ""
     elif isinstance(params, (list, tuple)):
         ps = _param_value_str(params)
     else:
         ps = _param_value_str(params)
-    return f"{op}:{ps}" if ps else op
+    return (f"{op}:{ps}" if ps else op), warnings_out
+
+
+def step_to_string(step: Any) -> str:
+    """Serialize a string- or dict-form step to ``operator[:param]``."""
+    s, _ = step_to_string_with_warnings(step)
+    return s
 
 
 def check_runnable(steps: List[Any]) -> List[Dict[str, Any]]:

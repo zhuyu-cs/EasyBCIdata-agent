@@ -5,10 +5,19 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import ArrayLike
 
-try:
-    from sklearn.metrics import balanced_accuracy_score as _bacc, r2_score as _r2
-except Exception:  # noqa: BLE001 — scikit-learn is in the neural extra
-    _bacc = _r2 = None
+_SKLEARN_METRICS_CACHE = None
+
+
+def _sklearn_metrics():
+    global _SKLEARN_METRICS_CACHE
+    if _SKLEARN_METRICS_CACHE is None:
+        try:
+            from sklearn.metrics import balanced_accuracy_score as _bacc, r2_score as _r2
+            _SKLEARN_METRICS_CACHE = (_bacc, _r2)
+        except Exception:  # noqa: BLE001 — scikit-learn is in the neural extra
+            _SKLEARN_METRICS_CACHE = (None, None)
+    return _SKLEARN_METRICS_CACHE
+
 
 # Plain accuracy matches how results are compared so far; balanced accuracy is still computed
 # (secondary_scores) and becomes the primary metric by setting "balanced_accuracy" here.
@@ -16,6 +25,7 @@ METRIC = {"classification": "accuracy", "regression": "r2"}
 
 
 def score(task: str, y_true: ArrayLike, y_pred: ArrayLike) -> float:
+    _bacc, _r2 = _sklearn_metrics()
     if _bacc is None or _r2 is None:
         raise RuntimeError("scikit-learn is required (pip install 'easybcidata-agent[neural]')")
     if task == "regression":
@@ -43,6 +53,7 @@ def secondary_scores(task: str, y_true: ArrayLike, y_pred: ArrayLike) -> dict:
     """Context for the primary metric: accuracy and balanced accuracy, what always guessing the majority
     class scores, the chance level of the primary metric, and the share of the most predicted class
     (1.0 = the decoder predicts one class only). Regression: the spread of the predictions."""
+    _bacc, _ = _sklearn_metrics()
     yt, yp = np.asarray(y_true), np.asarray(y_pred)
     if task == "regression":
         return {"prediction_std": float(np.std(yp.astype(float))) if yp.size else None, "chance_level": 0.0}

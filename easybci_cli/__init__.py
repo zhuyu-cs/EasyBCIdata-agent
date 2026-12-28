@@ -10,5 +10,5 @@ Provides subcommands for:
 - easybci status        - Show status of all components
 """
 
-__version__ = "0.2.0"
-__release_date__ = "2026.5.29"
+__version__ = "1.0.0"
+__release_date__ = "2026.12.29"

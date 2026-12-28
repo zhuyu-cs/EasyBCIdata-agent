@@ -24,15 +24,25 @@ from typing import Any, Iterable, Mapping, Optional
 # Lazy-guarded heavy imports. Documented CLAUDE.md exception:
 # pynwb is an optional heavy dep, only loaded when this module is used.
 try:
-    from pynwb import NWBFile, NWBHDF5IO
+    from pynwb import NWBFile, NWBHDF5IO, TimeSeries
     from pynwb.ecephys import ElectricalSeries
     from pynwb.file import Subject
 except ImportError:
     from easybci_lib.tools.lazy_deps import ensure as _ensure_lazy
     _ensure_lazy("neural.pynwb")
-    from pynwb import NWBFile, NWBHDF5IO  # noqa: E402
+    from pynwb import NWBFile, NWBHDF5IO, TimeSeries  # noqa: E402
     from pynwb.ecephys import ElectricalSeries  # noqa: E402
     from pynwb.file import Subject  # noqa: E402
+
+import math
+
+# Modality-to-NWB processing module & container registry (extensible table, no if/else chains).
+_MODALITY_CONTAINER_MAP: dict[str, tuple[str, str]] = {
+    "fnirs": ("nirs", "timeseries"),
+    "nirs": ("nirs", "timeseries"),
+    "optical": ("nirs", "timeseries"),
+}
+_DEFAULT_NWB_CONTAINER = ("ecephys", "electrical_series")
 
 logger = logging.getLogger(__name__)
 
@@ -232,33 +242,105 @@ def save_nwb(
         location="unspecified",
         device=device,
     )
-    nwb.add_electrode_column(name="channel_name", description="MNE channel name.")
-    nwb.add_electrode_column(name="channel_type", description="MNE channel type.")
+    nwb.add_electrode_column(name="channel_name", description="Channel name.")
+    nwb.add_electrode_column(name="channel_type", description="Channel type.")
+    nwb.add_electrode_column(name="bad", description="Whether channel was flagged bad during QC.")
+
+    # Extract optional 3D coordinates (meters) from meta['channel_positions'] or mne_info.
+    positions: dict[str, tuple[float, float, float]] = {}
+    if isinstance(meta, Mapping) and isinstance(meta.get("channel_positions"), Mapping):
+        for k, v in meta["channel_positions"].items():
+            if isinstance(v, (list, tuple)) and len(v) >= 3:
+                try:
+                    xyz = (float(v[0]), float(v[1]), float(v[2]))
+                    if all(math.isfinite(c) for c in xyz):
+                        positions[str(k)] = xyz
+                except (TypeError, ValueError):
+                    pass
+    if not positions and info is not None:
+        chs = _info_get(info, "chs") or []
+        for ch_d in chs:
+            try:
+                cname = str(ch_d["ch_name"])
+                loc = ch_d["loc"][:3]
+                xyz = (float(loc[0]), float(loc[1]), float(loc[2]))
+                if all(math.isfinite(c) for c in xyz) and any(c != 0.0 for c in xyz):
+                    positions[cname] = xyz
+            except Exception:
+                continue
+
+    bad_set = set(str(c) for c in (meta.get("bad_channels") or [])) if isinstance(meta, Mapping) else set()
+    filtering_desc = ", ".join(str(s) for s in (meta.get("steps") or [])) if isinstance(meta, Mapping) else "preprocessed"
+    ref_desc = str(meta.get("reference") or "unspecified") if isinstance(meta, Mapping) else "unspecified"
     for name, ctype in zip(ch_names, ch_types):
-        nwb.add_electrode(
-            location="unspecified",
-            group=electrode_group,
-            channel_name=name,
-            channel_type=str(ctype),
-        )
+        xyz = positions.get(str(name))
+        kw_el: dict[str, Any] = {
+            "location": "unspecified",
+            "group": electrode_group,
+            "channel_name": str(name),
+            "channel_type": str(ctype),
+            "filtering": filtering_desc or "preprocessed",
+            "bad": str(name) in bad_set,
+        }
+        if xyz is not None:
+            kw_el["x"], kw_el["y"], kw_el["z"] = xyz
+        nwb.add_electrode(**kw_el)
     electrode_region = nwb.create_electrode_table_region(
         region=list(range(n_ch)),
         description="All preprocessed channels",
     )
 
-    es = ElectricalSeries(
-        name="preprocessed",
-        data=data.T,
-        electrodes=electrode_region,
-        rate=sfreq,
-        starting_time=0.0,
-        description="Continuous post-pipeline signal",
-    )
-    nwb.add_acquisition(es)
-
     modality = ""
     if isinstance(meta, Mapping):
         modality = (meta.get("modality") or "").strip().lower()
+
+    # NWB 2.x standard compliance: preprocessed signals live inside a
+    # ProcessingModule (never raw acquisition).
+    proc_name, container_kind = _MODALITY_CONTAINER_MAP.get(modality, _DEFAULT_NWB_CONTAINER)
+    proc_mod = nwb.create_processing_module(
+        name=proc_name,
+        description=f"Preprocessed {modality or 'neural'} signals (ref={ref_desc}; steps={filtering_desc})",
+    )
+    if container_kind == "timeseries":
+        ts_obj = TimeSeries(
+            name="preprocessed",
+            data=data.T,
+            unit=str(meta.get("data_unit") or "a.u.") if isinstance(meta, Mapping) else "a.u.",
+            rate=sfreq,
+            starting_time=0.0,
+            description="Continuous post-pipeline signal",
+        )
+        proc_mod.add(ts_obj)
+    else:
+        es = ElectricalSeries(
+            name="preprocessed",
+            data=data.T,
+            electrodes=electrode_region,
+            rate=sfreq,
+            starting_time=0.0,
+            filtering=filtering_desc or "preprocessed",
+            description="Continuous post-pipeline signal",
+        )
+        proc_mod.add(es)
+
+    # Write standard NWB trials table when trial metadata is supplied.
+    trials_rows = payload.get("trials") if isinstance(payload, Mapping) else None
+    if trials_rows is None and isinstance(meta, Mapping):
+        trials_rows = meta.get("trials")
+    if isinstance(trials_rows, list) and trials_rows:
+        nwb.add_trial_column(name="label", description="Trial condition label.")
+        nwb.add_trial_column(name="raw_code", description="Original event trigger code.")
+        nwb.add_trial_column(name="kept", description="Whether trial passed QC.")
+        for tr in trials_rows:
+            if not isinstance(tr, Mapping):
+                continue
+            nwb.add_trial(
+                start_time=float(tr["start_time"]),
+                stop_time=float(tr["stop_time"]),
+                label=str(tr.get("label", "")),
+                raw_code=str(tr.get("raw_code", tr.get("label", ""))),
+                kept=bool(tr.get("kept", True)),
+            )
 
     # Self-contained provenance: the processing chain, modality and dropped
     # channels are NOT otherwise recoverable from the NWB (channels/rate/shape

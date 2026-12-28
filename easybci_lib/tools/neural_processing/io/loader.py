@@ -919,20 +919,34 @@ def _load_nwb(filepath: str, inspect_only: bool = False) -> Dict[str, Any]:
         has_intervals = "intervals" in f
         has_processing = "processing" in f
 
-        # Detect continuous signal data in acquisition
-        continuous_acquisition = None
-        if has_acquisition:
+        # Detect continuous signal data in processing/ (NWB 2.x standard) or acquisition/
+        continuous_h5_path = None
+        if has_processing:
+            for mod_name in f["processing"]:
+                mod_grp = f["processing"][mod_name]
+                if not isinstance(mod_grp, h5py.Group):
+                    continue
+                for key in mod_grp:
+                    item = mod_grp[key]
+                    if isinstance(item, h5py.Group) and "data" in item:
+                        ds = item["data"]
+                        if ds.ndim == 2 and ds.shape[0] > 100:
+                            continuous_h5_path = f"processing/{mod_name}/{key}"
+                            break
+                if continuous_h5_path:
+                    break
+        if continuous_h5_path is None and has_acquisition:
             for key in f["acquisition"]:
                 acq = f["acquisition"][key]
                 if isinstance(acq, h5py.Group) and "data" in acq:
                     ds = acq["data"]
                     if ds.ndim == 2 and ds.shape[0] > 100:
-                        continuous_acquisition = key
+                        continuous_h5_path = f"acquisition/{key}"
                         break
 
         # If we have continuous data → full NWB path
-        if continuous_acquisition:
-            return _load_nwb_continuous(f, filepath, continuous_acquisition,
+        if continuous_h5_path:
+            return _load_nwb_continuous(f, filepath, continuous_h5_path,
                                        has_intervals, has_processing, inspect_only)
 
         # Otherwise → spike-only path (original behavior)
@@ -973,7 +987,7 @@ def _load_nwb_continuous(
     inspect_only: bool,
 ) -> Dict[str, Any]:
     """Load continuous signal data from a full NWB file."""
-    acq = f["acquisition"][acquisition_key]
+    acq = f[acquisition_key] if "/" in acquisition_key else f["acquisition"][acquisition_key]
     ds = acq["data"]
 
     n_samples, n_channels = ds.shape

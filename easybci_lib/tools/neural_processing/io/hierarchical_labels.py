@@ -85,6 +85,7 @@ class HierarchicalLabels:
                 "Level '%s' not in %s — returning empty events.", level, self.levels,
             )
             return []
+        level_idx = self.levels.index(level)
         parent_levels = self.levels[:level_idx]
 
         events = []

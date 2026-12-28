@@ -24,6 +24,10 @@ from typing import Any, Dict, Iterable, List, Optional
 from easybci_lib import resource_budget
 from easybci_lib.tools import lazy_deps
 from easybci_lib.tools.neural_processing.decoder.catalog import find_entry
+from easybci_lib.tools.neural_processing.decoder.eval_protocols import (
+    paired_significance_gate,
+    resolve_protocol,
+)
 from easybci_lib.tools.neural_processing.decoder.eval_set import EvalSetError, build_eval_set, load_eval_set
 from easybci_lib.tools.neural_processing.decoder.profile import sha256_file, verify_frozen_files
 from easybci_lib.tools.neural_processing.decoder.runtime import classical, deep
@@ -280,13 +284,15 @@ class Search:
         return out
 
     def estimate(self, *, mode: str, budget: int, dimensions: Optional[List[str]], recipe: Optional[List[str]],
-                 adapter: Optional[str], deadline: Deadline, sessions: Any = None) -> Dict[str, Any]:
+                 adapter: Optional[str], deadline: Deadline, sessions: Any = None,
+                 evaluation_protocol: Optional[str] = None) -> Dict[str, Any]:
         if self.cfg and self.cfg.confirmed:
             raise SearchError("search_frozen", "this search is confirmed; pass restart=true to start over")
         rt = self._resolve_runtime(recipe, adapter)
         try:
             cfg = new_config(mode=mode, budget=budget, dimensions=list(dimensions or []),
-                             recipe=rt["recipe"], adapter=rt["adapter"], sessions=sessions)
+                             recipe=rt["recipe"], adapter=rt["adapter"], sessions=sessions,
+                             evaluation_protocol=evaluation_protocol)
         except ValueError as exc:
             raise SearchError("bad_setting", str(exc))
         cfg.inputs, cfg.subset = pick_sessions(self._full_routing, self.ctx.scenario, cfg.sessions_per_subject)
@@ -305,7 +311,8 @@ class Search:
         cfg.workers, cfg.workers_reason = decide_workers(configured=cfg.workers, peak_mb=pre.get("peak_rss_mb"))
         try:
             self.es = build_eval_set(self.ctx.work_dir, bdir, self.ctx.scenario, window_hull=list(space.hull()),
-                                     baseline_payloads=load_payloads(bdir), task=self.ctx.task)
+                                     baseline_payloads=load_payloads(bdir), task=self.ctx.task,
+                                     protocol=cfg.evaluation_protocol)
         except EvalSetError as exc:
             raise SearchError(exc.code, str(exc))
         self._check_classes()
@@ -465,10 +472,13 @@ class Search:
                 shutil.rmtree(d, ignore_errors=True)
         return fit
 
-    def _fit(self, payloads: Dict[str, Any], *, seed: int, fidelity: str, run: Path) -> Dict[str, Any]:
-        """Test predictions of one candidate: one model per group trained on its training trials."""
+    def _fit(self, payloads: Dict[str, Any], *, seed: int, fidelity: str, run: Path,
+             score_part: Optional[str] = None) -> Dict[str, Any]:
+        """Score predictions of one candidate: one model per group trained on its training trials."""
         cfg, task = self._cfg(), self.ctx.task
-        plan = split_plan(self._es(), task=task)
+        proto = resolve_protocol(getattr(cfg, "evaluation_protocol", "pooled_2way"))
+        target_part = score_part or proto.selection_part
+        plan = split_plan(self._es(), task=task, score_part=target_part)
         if self.ctx.kind == "classical":
             blocks = parse_recipe(cfg.recipe)
             fit = lambda tr, sc, _st: classical.fit_predict(blocks, tr, {"s": sc}, seed=seed)["s"]  # noqa: E731
@@ -781,11 +791,71 @@ class Search:
         best_id = ranking[0]["cand_id"]
         delta = self._delta(best_id, base_id) if best_id != base_id else 0.0
         adopt = best_id != base_id and better(delta)
+        proto = resolve_protocol(getattr(cfg, "evaluation_protocol", "pooled_2way"))
+        significance: Optional[Dict[str, Any]] = None
+        if proto.require_significance and adopt:
+            bp = self._predictions(base_id, "full")
+            wp = self._predictions(best_id, "full")
+            common_seeds = sorted(set(bp) & set(wp))
+            if common_seeds:
+                first_s = common_seeds[0]
+                detail_pair = self._detail([base_id, best_id])
+                significance = paired_significance_gate(
+                    bp[first_s]["y_pred"],
+                    wp[first_s]["y_pred"],
+                    bp[first_s]["y_true"],
+                    task=self.ctx.task,
+                    per_group_base=(detail_pair.get(base_id) or {}).get("per_session"),
+                    per_group_best=(detail_pair.get(best_id) or {}).get("per_session"),
+                    alpha=float(getattr(cfg, "significance_alpha", 0.05)),
+                )
+                if not significance["significant"]:
+                    adopt = False
+
+        locked_eval: Optional[Dict[str, Any]] = None
+        if proto.final_part:
+            # Unlock locked_test ONCE exclusively for (baseline, selected_winner).
+            winner_id = best_id if adopt else base_id
+            eval_cids = [base_id] if winner_id == base_id else [base_id, winner_id]
+            locked_scores: Dict[str, List[float]] = {}
+            for cid in eval_cids:
+                c = cands[cid]
+                cdir = self._dir(c)
+                pl = load_payloads(cdir)
+                s_vals = []
+                for seed in cfg.seeds:
+                    res = self._fit(pl, seed=seed, fidelity="full",
+                                    run=cdir / "runs" / f"locked_s{seed}",
+                                    score_part=proto.final_part)
+                    s_vals.append(float(score(self.ctx.task, res["y"], res["pred"])))
+                locked_scores[cid] = s_vals
+            base_test = mean(locked_scores[base_id])
+            win_test = mean(locked_scores[winner_id])
+            test_gain = win_test - base_test
+            val_gain = float(delta) if adopt and delta is not None else 0.0
+            locked_eval = {
+                "protocol": proto.name,
+                "final_part": proto.final_part,
+                "baseline_locked_test": round(base_test, 5),
+                "winner_locked_test": round(win_test, 5),
+                "locked_test_gain": round(test_gain, 5),
+                "val_gain": round(val_gain, 5),
+                "optimism": round(val_gain - test_gain, 5),
+                "evaluated_candidates": eval_cids,
+            }
+
         rep = _report.build_report(ctx=self.ctx, cfg=cfg, space=space, ledger=self.ledger, eval_set=self.es,
                                    ranking=ranking, base_id=base_id, best_id=best_id, adopt=adopt,
                                    candidates=cands, delta=delta, ablation=self._ablation_table(),
                                    signal=self._signal(base_id), detail=self._detail([base_id, best_id]),
                                    ineligible=[r for r in full_rank if "ineligible" in r])
+        rep["evaluation_protocol"] = proto.name
+        if significance is not None:
+            rep["significance"] = significance
+            if not significance["significant"]:
+                rep["adopt_blocked_reason"] = significance["reason"]
+        if locked_eval is not None:
+            rep["locked_test_evaluation"] = locked_eval
         self._adopt(rep, space, cands[best_id], adopt=adopt)
         rep["delivered"] = _report.delivered_scores(rep)
         _report.write_report(self.ctx.work_dir, rep, self.ledger.path)

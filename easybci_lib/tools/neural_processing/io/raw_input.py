@@ -249,8 +249,21 @@ def _load_input(path, target_hz=None):
             from pynwb import NWBHDF5IO
         with NWBHDF5IO(str(p), "r") as _io_nwb:
             _nwb = _io_nwb.read()
-            _es_name = "preprocessed" if "preprocessed" in _nwb.acquisition else next(iter(_nwb.acquisition))
-            _es = _nwb.acquisition[_es_name]
+            _es = None
+            if "ecephys" in _nwb.processing:
+                _pm = _nwb.processing["ecephys"]
+                if "preprocessed" in _pm.data_interfaces:
+                    _es = _pm.data_interfaces["preprocessed"]
+                elif _pm.data_interfaces:
+                    _es = next(iter(_pm.data_interfaces.values()))
+            if _es is None:
+                for _pm in _nwb.processing.values():
+                    if "preprocessed" in _pm.data_interfaces:
+                        _es = _pm.data_interfaces["preprocessed"]
+                        break
+            if _es is None:
+                _es_name = "preprocessed" if "preprocessed" in _nwb.acquisition else next(iter(_nwb.acquisition))
+                _es = _nwb.acquisition[_es_name]
             _dset_v = _es.data
             _fs = float(_es.rate)
             # Zero-copy, copy-on-write memmap onto the contiguous HDF5 region

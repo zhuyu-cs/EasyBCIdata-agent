@@ -114,7 +114,8 @@ def judge_dataset(records: List[Dict[str, Any]], *, modality: str, analysis_goal
                   eye_channels: Iterable[str], positions: Optional[str],
                   thresholds: Optional[Dict[str, float]] = None,
                   force_include: Iterable[str] = (), force_exclude: Iterable[str] = (),
-                  extra_bad_channels: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
+                  extra_bad_channels: Optional[Dict[str, List[str]]] = None,
+                  online_reference_channels: Iterable[str] = ()) -> Dict[str, Any]:
     """Judge every file's channels, and the file itself, against the whole dataset.
 
     ``records``: ``{file_id, subject_id, session_id, channels, sfreq, duration_s,
@@ -126,6 +127,7 @@ def judge_dataset(records: List[Dict[str, Any]], *, modality: str, analysis_goal
     """
     thr = {**DEFAULTS, **(thresholds or {})}
     eye = {c.lower() for c in eye_channels}
+    online_refs = set(online_reference_channels or ())
     extra = extra_bad_channels or {}
     include, exclude = set(force_include), set(force_exclude)
 
@@ -151,11 +153,13 @@ def judge_dataset(records: List[Dict[str, Any]], *, modality: str, analysis_goal
         m, chans, fid = r["metrics"], r["channels"], r["file_id"]
         bad: Dict[str, str] = dict(r.get("declared_bads") or {})
         for i, ch in enumerate(chans if m is not None else []):
+            if ch in online_refs:
+                continue
             reason = _hard_reason(m, i, thr)
             if reason:
                 bad.setdefault(ch, reason)
         # Within-file reference uses the channels that passed the hard rules.
-        alive = [i for i, ch in enumerate(chans) if ch not in bad]
+        alive = [i for i, ch in enumerate(chans) if ch not in bad and ch not in online_refs]
         within: Dict[str, Dict[int, tuple]] = {k: {} for k in _SIDES}
         if m is not None and len(alive) >= 4:
             for k in _SIDES:
@@ -163,7 +167,7 @@ def judge_dataset(records: List[Dict[str, Any]], *, modality: str, analysis_goal
                 for i, zv, dv in zip(alive, robust_z(arr), _deviation(arr)):
                     within[k][i] = (float(zv), float(dv))
         for i, ch in enumerate(chans if m is not None else []):
-            if ch in bad:
+            if ch in bad or ch in online_refs:
                 continue
             for k in _SIDES:
                 zd = dataset_z.get(fid, {}).get(ch, {}).get(k)
@@ -179,7 +183,8 @@ def judge_dataset(records: List[Dict[str, Any]], *, modality: str, analysis_goal
             if ch in chans:
                 bad.setdefault(ch, "requested")
         reasons: List[str] = []
-        frac = len(bad) / max(len(chans), 1)
+        denom_ch = max(len([c for c in chans if c not in online_refs]), 1)
+        frac = len(bad) / denom_ch
         if frac > thr["subject_bad_frac"]:
             reasons.append("bad_frac={:.2f}>{:.2f}".format(frac, thr["subject_bad_frac"]))
         if r["duration_s"] < thr["min_duration_s"]:
@@ -214,6 +219,7 @@ def judge_dataset(records: List[Dict[str, Any]], *, modality: str, analysis_goal
         by_subject.setdefault(f["subject_id"], []).append(f["excluded"])
     return {"files": files, "dataset_bad_channels": dataset_bad, "handling": handling,
             "final_channels": final, "positions": positions, "thresholds": thr,
+            "online_reference_candidates": sorted(online_refs),
             "excluded_subjects": sorted(s for s, ex in by_subject.items() if all(ex)),
             "n_files": len(files), "n_kept": len(kept)}
 

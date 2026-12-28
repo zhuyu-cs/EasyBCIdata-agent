@@ -50,6 +50,8 @@ class LayoutSpec:
         "web_evidence.json",
         "input_ref.json",
         "repair_report.json",
+        "provenance.json",
+        "baseline_ladder.json",
     )
     code_files_always: tuple[str, ...] = (
         "pipeline.py",
@@ -76,8 +78,8 @@ class LayoutSpec:
         "code/preprocessing/middle_process",
     )
     filename_disallowed_chars: tuple[str, ...] = (" ",)
-    preprocessed_ext_allowed: tuple[str, ...] = (".nwb",)
-    ai_ready_ext_allowed: tuple[str, ...] = (".pkl",)
+    preprocessed_ext_allowed: tuple[str, ...] = (".nwb", ".json")
+    ai_ready_ext_allowed: tuple[str, ...] = (".pkl", ".h5", ".parquet", ".csv")
     figures_ext_allowed: tuple[str, ...] = (".png",)
     transient_top_level: tuple[str, ...] = ("middle_process",)
     # What stays in middle_process/ after a successful export: the run's state
@@ -88,6 +90,7 @@ class LayoutSpec:
     middle_process_state: tuple[str, ...] = (
         "proposal.confirmed", "proposal.staged.json", "inputs_routing.json", "inspection_report.json",
         "inspect", "dataset_qc.json", "dataset_survey.json", "excluded_inputs.json",
+        "governance_audit.json", "governance_scope.json", "probes",
         "algorithm_profile.staged.json", "algorithm_research.json", "revision_history.jsonl",
         "batch_memory_plan.json", "format_downgrade.json", "search",
     )

@@ -541,17 +541,32 @@ def _qwen_portal_headers() -> dict:
 # the contract remains in the cached system prompt across all turns and
 # compression rebuilds.
 
-_PREPROCESSING_KEYWORDS: tuple[str, ...] = (
+_PREPROCESSING_VERBS: tuple[str, ...] = (
     # Chinese verbs
     "预处理", "处理这部分数据", "清洗数据", "数据预处理", "做预处理",
     # English verbs
     "preprocess", "preprocessing", "clean my eeg", "clean my meg",
     "run pipeline", "process eeg", "process meg", "process seeg",
+)
+
+_RAW_NEURAL_EXTS: tuple[str, ...] = (
     # Neural data file extensions (strong signal — user supplied a data path)
     ".cdt", ".edf", ".bdf", ".set", ".vhdr", ".eeg", ".vmrk",
     ".fif", ".xdf", ".nwb", ".nev", ".ns5", ".ns3", ".ns2",
     ".mefd", ".snirf", ".ncs", ".nse", ".plx", ".pl2",
     ".smr", ".smrx", ".rhd", ".rhs", ".continuous",
+)
+
+_PREPROCESSING_KEYWORDS: tuple[str, ...] = _PREPROCESSING_VERBS + _RAW_NEURAL_EXTS
+
+# Signals that the user wants downstream / post-governance analysis or custom
+# scientific coding rather than raw-data preprocessing.
+_OPEN_ANALYSIS_KEYWORDS: tuple[str, ...] = (
+    "流形", "manifold", "umap", "t-sne", "tsne", "cebra", "isomap",
+    "降维", "维度约简", "潜空间", "latent trajectory", "neural trajectory",
+    "私有分析", "自定义分析", "下游分析", "downstream analysis", "downstream",
+    "分析治理后", "分析预处理后", "治理后的数据", "预处理后的数据",
+    "preprocessed_output", "_preprocessed.nwb", "_epochs.pkl", "_epochs.h5",
 )
 
 
@@ -611,15 +626,45 @@ Trying to evade the guard via `cd $work_dir && python /tmp/script.py` is a known
 anti-pattern — the cwd-relative output still lands in the wrong shape, the user will
 have to throw it away, and the work was wasted.
 
+Scope boundary: this contract applies strictly to raw-data preprocessing inside
+`*_preprocess_work_dir/`. If the user asks for downstream analysis on governed
+outputs (e.g. neural manifolds, custom/private analysis pipelines) or general
+coding, read the data read-only and work freely in a separate workspace outside
+`*_preprocess_work_dir/` (such as `<name>_analysis_work_dir/`).
+
 If you don't know how a tool works, call skill_view('<tool-name>') first.
 """
 
 
-def _looks_like_preprocessing_request(text: str) -> bool:
-    """True iff the message text contains any keyword that signals a neural
-    data preprocessing task. Case-insensitive substring match.
+def _looks_like_open_analysis_request(text: str) -> bool:
+    """True when the user is asking for downstream/manifold/private analysis
+    rather than raw-data preprocessing.
     """
     if not text:
+        return False
+    lower = text.lower()
+    has_open_signal = any(kw in lower for kw in _OPEN_ANALYSIS_KEYWORDS)
+    if not has_open_signal:
+        return False
+    # If the user explicitly asks to preprocess raw data too (not merely referencing
+    # "预处理后" / "preprocessed_output" / "_preprocessed.nwb"), keep preprocessing active.
+    cleaned = lower
+    for tok in ("预处理后", "preprocessed_output", "_preprocessed.nwb", "preprocessed"):
+        cleaned = cleaned.replace(tok, " ")
+    explicit_preproc_verb = any(v in cleaned for v in _PREPROCESSING_VERBS)
+    return not explicit_preproc_verb
+
+
+def _looks_like_preprocessing_request(text: str) -> bool:
+    """True iff the message text signals a raw neural data preprocessing task.
+
+    Avoids false-positive activation when the user is requesting downstream
+    analysis on already-governed outputs (e.g. neural manifold discovery on
+    ``*_preprocessed.nwb`` or custom/private analysis pipelines).
+    """
+    if not text:
+        return False
+    if _looks_like_open_analysis_request(text):
         return False
     lower = text.lower()
     return any(kw.lower() in lower for kw in _PREPROCESSING_KEYWORDS)
@@ -11327,23 +11372,25 @@ class AIAgent:
         except Exception:
             logger.debug("whole-turn ETA emit failed", exc_info=True)
 
-        # Neural-preprocessing contract activation: if this turn's user
-        # message looks like a preprocessing request (keyword / file-ext
-        # match), flag the agent so _build_system_prompt appends the 14-
-        # step contract. Sticky on the agent instance — once activated
-        # it stays on for the session (and survives context compression
-        # rebuilds, because the flag is what triggers re-injection).
-        if not getattr(self, "_preprocessing_contract_active", False):
-            _candidate_text = persist_user_message or user_message or ""
-            if _looks_like_preprocessing_request(_candidate_text):
-                self._preprocessing_contract_active = True
-                # Invalidate the cached prompt so the next rebuild includes
-                # the contract. Without this, the cached prompt computed
-                # before activation would persist for the rest of the session.
-                try:
-                    self._cached_system_prompt = None
-                except Exception:
-                    pass
+        # Neural-preprocessing contract activation & turn-aware release:
+        # activates when the user asks for raw-data preprocessing, and cleanly
+        # releases when the user pivots mid-session to downstream/manifold/
+        # private analysis on governed outputs so the 14-step preprocessing
+        # contract does not block non-governance scientific coding.
+        _candidate_text = persist_user_message or user_message or ""
+        _currently_active = getattr(self, "_preprocessing_contract_active", False)
+        if not _currently_active and _looks_like_preprocessing_request(_candidate_text):
+            self._preprocessing_contract_active = True
+            try:
+                self._cached_system_prompt = None
+            except Exception:
+                pass
+        elif _currently_active and _looks_like_open_analysis_request(_candidate_text):
+            self._preprocessing_contract_active = False
+            try:
+                self._cached_system_prompt = None
+            except Exception:
+                pass
 
         self._ensure_db_session()
 
@@ -15002,148 +15049,6 @@ class AIAgent:
         """
         result = self.run_conversation(message, stream_callback=stream_callback)
         return result["final_response"]
-
-
-def main(
-    query: str = None,
-    ) -> Dict[str, Any]:
-        """Codex app-server runtime path. Hands the entire turn to a `codex
-        app-server` subprocess and projects its events back into EasyBCI'
-        messages list so memory/skill review keep working.
-
-        Called from run_conversation() when self.api_mode == "codex_app_server".
-        Returns the same dict shape as the chat_completions path.
-        """
-        from easybci_agent.transports.codex_app_server_session import CodexAppServerSession
-
-        # Lazy session: one CodexAppServerSession per AIAgent instance.
-        # Spawned on first turn, reused across turns, closed at AIAgent
-        # shutdown (see _cleanup hook).
-        if not hasattr(self, "_codex_session") or self._codex_session is None:
-            cwd = getattr(self, "session_cwd", None) or os.getcwd()
-            # Approval callback: defer to EasyBCI' standard prompt flow if a
-            # CLI thread has installed one. Gateway contexts get the
-            # codex-side fail-closed default.
-            try:
-                from easybci_lib.tools.terminal_tool import _get_approval_callback
-                approval_callback = _get_approval_callback()
-            except Exception:
-                approval_callback = None
-            self._codex_session = CodexAppServerSession(
-                cwd=cwd,
-                approval_callback=approval_callback,
-            )
-
-        # NOTE: the user message is ALREADY appended to messages by the
-        # standard run_conversation() flow (line ~11823) before the early
-        # return reaches us. Do NOT append again — that would duplicate.
-
-        try:
-            turn = self._codex_session.run_turn(user_input=user_message)
-        except Exception as exc:
-            logger.exception("codex app-server turn failed")
-            # Crash → unconditionally drop the session so the next turn
-            # respawns from scratch instead of reusing a dead client.
-            try:
-                self._codex_session.close()
-            except Exception:
-                pass
-            self._codex_session = None
-            return {
-                "final_response": (
-                    f"Codex app-server turn failed: {exc}. "
-                    f"Fall back to default runtime with `/codex-runtime auto`."
-                ),
-                "messages": messages,
-                "api_calls": 0,
-                "completed": False,
-                "partial": True,
-                "error": str(exc),
-            }
-
-        # If the turn signalled the underlying client is wedged (deadline
-        # blown, post-tool watchdog tripped, OAuth refresh died, subprocess
-        # exited), retire the session so the next turn respawns codex
-        # rather than riding the broken process. Mirrors openclaw beta.8's
-        # "retire timed-out app-server clients" fix.
-        if getattr(turn, "should_retire", False):
-            logger.warning(
-                "codex app-server session retired (turn error: %s)",
-                turn.error,
-            )
-            try:
-                self._codex_session.close()
-            except Exception:
-                pass
-            self._codex_session = None
-
-        # Splice projected messages into the conversation. The projector emits
-        # standard {role, content, tool_calls, tool_call_id} entries, which
-        # is exactly what curator.py / sessions DB expect.
-        if turn.projected_messages:
-            messages.extend(turn.projected_messages)
-
-        # Counter ticks for the self-improvement loop.
-        # _turns_since_memory and _user_turn_count are ALREADY incremented
-        # in the run_conversation() pre-loop block (lines ~11793-11817) so we
-        # do NOT touch them here — that would double-count.
-        # Only _iters_since_skill needs explicit increment, since the
-        # chat_completions loop bumps it per tool iteration (line ~12110)
-        # and that loop is bypassed on this path.
-        self._iters_since_skill = (
-            getattr(self, "_iters_since_skill", 0) + turn.tool_iterations
-        )
-
-        # Now check the skill nudge AFTER iters were incremented — same
-        # pattern the chat_completions path uses (line ~15432).
-        should_review_skills = False
-        if (
-            self._skill_nudge_interval > 0
-            and self._iters_since_skill >= self._skill_nudge_interval
-            and "skill_manage" in self.valid_tool_names
-        ):
-            should_review_skills = True
-            self._iters_since_skill = 0
-
-        # External memory provider sync (mirrors line ~15439). Skipped on
-        # interrupt/error to avoid feeding partial transcripts to memory.
-        if not turn.interrupted and turn.error is None:
-            try:
-                self._sync_external_memory_for_turn(
-                    original_user_message=original_user_message,
-                    final_response=turn.final_text,
-                    interrupted=False,
-                )
-            except Exception:
-                logger.debug("external memory sync raised", exc_info=True)
-
-        # Background review fork — same cadence + signature as the default
-        # path (line ~15449). Only fires when a trigger actually tripped AND
-        # we have a real final response.
-        if (
-            turn.final_text
-            and not turn.interrupted
-            and (should_review_memory or should_review_skills)
-        ):
-            try:
-                self._spawn_background_review(
-                    messages_snapshot=list(messages),
-                    review_memory=should_review_memory,
-                    review_skills=should_review_skills,
-                )
-            except Exception:
-                logger.debug("background review spawn raised", exc_info=True)
-
-        return {
-            "final_response": turn.final_text,
-            "messages": messages,
-            "api_calls": 1,  # one app-server "turn" maps to one logical API call
-            "completed": not turn.interrupted and turn.error is None,
-            "partial": turn.interrupted or turn.error is not None,
-            "error": turn.error,
-            "codex_thread_id": turn.thread_id,
-            "codex_turn_id": turn.turn_id,
-        }
 
 
 def _finalize_neural_work_dir(

@@ -22,7 +22,6 @@ from easybci_lib.tools.neural_processing.decoder.catalog import find_entry
 from easybci_lib.tools.neural_processing.decoder.eval_set import EvalSetError, apply_parts, load_eval_set
 from easybci_lib.tools.neural_processing.decoder.profile import load_profile
 from easybci_lib.tools.neural_processing.decoder.runtime import inline_runtime
-from easybci_lib.tools.neural_processing.decoder.runtime.metrics import METRIC
 from easybci_lib.tools.neural_processing.decoder.search.config import SEED, load_state
 from easybci_lib.tools.neural_processing.decoder.search.context import SEARCH_DIR
 from easybci_lib.tools.neural_processing.export.layout_spec import CANONICAL, validation_dir
@@ -358,13 +357,21 @@ def write_validation_bundle(work_dir: Any) -> List[str]:
     recipe = list(cfg.recipe or []) if cfg is not None and cfg.recipe else \
         list((find_entry(profile.get("name")) or {}).get("recipe") or [])
     if es is not None:
-        split = _split(es, scenario=scenario, metric=rep.get("metric"), task=task,
-                       seeds=list(rep.get("seeds") or cfg.seeds), compare=delivered_entry(rep, wd))
+        split = _split(
+            es,
+            scenario=scenario,
+            metric=rep.get("metric"),
+            task=task,
+            seeds=list(rep.get("seeds") or (cfg.seeds if cfg is not None else [SEED])),
+            compare=delivered_entry(rep, wd),
+        )
     else:
         try:
             es = _split_from_delivery(wd, scenario)
         except (EvalSetError, OSError, ValueError, KeyError):
             return []
+        from easybci_lib.tools.neural_processing.decoder.runtime.metrics import METRIC
+
         split = _split(es, scenario=scenario, metric=METRIC.get(task), task=task, seeds=[SEED], compare=None)
     if kind == "classical" and not recipe:
         return []

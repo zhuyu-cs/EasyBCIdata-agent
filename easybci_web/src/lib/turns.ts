@@ -1,4 +1,5 @@
 import type { SessionMessage } from "@/lib/api";
+import type { UiCard } from "@/lib/runsClient";
 
 /**
  * The conversation is rendered from one model: a list of turns, each a user
@@ -26,6 +27,8 @@ export interface Step {
   result?: string;
   /** Original length of the result. */
   resultChars?: number;
+  /** Canonical structured summary card (shared across CLI & WebUI). */
+  uiCard?: UiCard;
 }
 
 export type TurnItem =
@@ -143,11 +146,168 @@ function findLastIndex<T>(list: T[], pred: (x: T) => boolean): number {
   return -1;
 }
 
+/** Extract canonical UiCard from a stored or live JSON tool result (mirrors easybci_lib/ui_events.py). */
+export function extractUiCardFromResult(
+  tool: string,
+  result: string | undefined,
+  isError: boolean,
+): UiCard | undefined {
+  const raw = (result ?? "").trim();
+  if (!raw || !raw.startsWith("{")) return undefined;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+
+  const bl = obj.baseline_ladder;
+  if (bl && typeof bl === "object" && !Array.isArray(bl)) {
+    const b = bl as Record<string, unknown>;
+    const warnings: string[] = [];
+    if (b.unanchored) warnings.push("unanchored (raw representative unavailable)");
+    else if (b.beats_passthrough === false) warnings.push("proposed did not beat passthrough (crystallization blocked)");
+    const missed = Array.isArray(b.expectation_missed)
+      ? b.expectation_missed
+      : Array.isArray(obj.expectation_missed)
+        ? obj.expectation_missed
+        : [];
+    if (missed.length) warnings.push(`${missed.length} expected_effect missed`);
+    const metrics = [
+      { label: "goal", value: String(b.analysis_goal ?? "generic") },
+      { label: "beats_passthrough", value: b.beats_passthrough != null ? String(b.beats_passthrough) : "n/a" },
+    ];
+    if (typeof b.delta_vs_passthrough === "number") {
+      metrics.push({ label: "vs_passthrough", value: `${b.delta_vs_passthrough >= 0 ? "+" : ""}${b.delta_vs_passthrough.toFixed(3)}` });
+    }
+    if (typeof b.delta_vs_textbook === "number") {
+      metrics.push({ label: "vs_textbook", value: `${b.delta_vs_textbook >= 0 ? "+" : ""}${b.delta_vs_textbook.toFixed(3)}` });
+    }
+    return {
+      kind: "baseline_ladder",
+      tool,
+      title: "Research Baseline Ladder",
+      status: isError ? "error" : warnings.length ? "warn" : "ok",
+      metrics,
+      warnings,
+    };
+  }
+
+  const sc = obj.search_comparison;
+  if (sc && typeof sc === "object" && !Array.isArray(sc)) {
+    const s = sc as Record<string, unknown>;
+    const metrics = [{ label: "metric", value: String(s.metric ?? "score") }];
+    const before = s.before as Record<string, unknown> | undefined;
+    const after = s.after as Record<string, unknown> | undefined;
+    if (typeof before?.score === "number") metrics.push({ label: "before", value: before.score.toFixed(4) });
+    if (typeof after?.score === "number") metrics.push({ label: "after", value: after.score.toFixed(4) });
+    if (typeof s.optimism === "number") metrics.push({ label: "optimism", value: `${s.optimism >= 0 ? "+" : ""}${s.optimism.toFixed(4)}` });
+    const sig = s.signal as Record<string, unknown> | undefined;
+    const warnings = sig?.no_signal ? ["decoder detected no signal (crystallization blocked)"] : [];
+    return {
+      kind: "search_comparison",
+      tool,
+      title: "Decoder-Guided Search",
+      status: isError ? "error" : warnings.length ? "warn" : "ok",
+      metrics,
+      warnings,
+    };
+  }
+
+  const ga = obj.governance_audit;
+  if (ga && typeof ga === "object" && !Array.isArray(ga)) {
+    const a = ga as Record<string, unknown>;
+    const dups = (a.duplicates as Record<string, unknown> | undefined) ?? {};
+    const exactN = Array.isArray(dups.exact_duplicates) ? dups.exact_duplicates.length : 0;
+    const nearN = Array.isArray(dups.near_duplicates) ? dups.near_duplicates.length : 0;
+    const trig = (a.triggers as Record<string, unknown> | undefined) ?? {};
+    const trigN = typeof trig.n_issues === "number" ? trig.n_issues : 0;
+    const refs = (a.online_reference as Record<string, unknown> | undefined) ?? {};
+    const refCands = Array.isArray(refs.online_reference_candidates) ? refs.online_reference_candidates.map(String) : [];
+    const align = (a.alignment as Record<string, unknown> | undefined) ?? {};
+    const alignWarns = Array.isArray(align.warnings) ? align.warnings.length : 0;
+    const warnings: string[] = [];
+    if (exactN) warnings.push(`${exactN} exact duplicate file(s) blocked`);
+    if (nearN) warnings.push(`${nearN} near-duplicate candidate(s)`);
+    if (trigN) warnings.push(`${trigN} trigger anomaly/anomalies`);
+    if (alignWarns) warnings.push(`${alignWarns} weak evoked alignment warning(s)`);
+    return {
+      kind: "governance_audit",
+      tool,
+      title: "Stage-0 Data Forensics",
+      status: isError ? "error" : warnings.length ? "warn" : "ok",
+      metrics: [
+        { label: "exact_dups", value: String(exactN) },
+        { label: "trigger_issues", value: String(trigN) },
+        { label: "online_refs", value: refCands.slice(0, 4).join(", ") || "none" },
+      ],
+      warnings,
+    };
+  }
+
+  if (obj.probe_id) {
+    const metrics = [{ label: "probe_id", value: String(obj.probe_id) }];
+    if (typeof obj.elapsed_s === "number") metrics.push({ label: "elapsed", value: `${obj.elapsed_s.toFixed(2)}s` });
+    const warnings: string[] = [];
+    if (obj.scrubbed) warnings.push("raw waveform arrays scrubbed from stdout");
+    if (obj.error) warnings.push(String(obj.error).slice(0, 100));
+    return {
+      kind: "diagnostic_probe",
+      tool,
+      title: "Diagnostic Probe",
+      status: isError || obj.success === false ? "error" : "ok",
+      metrics,
+      warnings,
+    };
+  }
+
+  if (obj.governance_scope) {
+    const gs = obj.governance_scope as Record<string, unknown> | string;
+    const scopeName = typeof gs === "object" && gs !== null ? String(gs.scope ?? "") : String(gs);
+    const metrics = [{ label: "scope", value: scopeName }];
+    if (obj.work_dir) metrics.push({ label: "work_dir", value: String(obj.work_dir) });
+    return {
+      kind: "governance_scope",
+      tool,
+      title: "Governance Scope",
+      status: isError ? "error" : "ok",
+      metrics,
+      warnings: [],
+    };
+  }
+
+  const verdict = obj.verdict ?? obj.output_verdict;
+  if (verdict === "BIT_EXACT" || verdict === "NUMERICALLY_EQUIVALENT" || verdict === "DIVERGED") {
+    const metrics = [{ label: "verdict", value: String(verdict) }];
+    if (obj.n_files_compared != null) metrics.push({ label: "files", value: String(obj.n_files_compared) });
+    return {
+      kind: "reproducibility",
+      tool,
+      title: "Reproducibility Certificate",
+      status: isError || verdict === "DIVERGED" ? "error" : "ok",
+      metrics,
+      warnings: verdict === "DIVERGED" ? ["numerical divergence detected"] : [],
+    };
+  }
+
+  return undefined;
+}
+
 /** Pairs by tool_call_id; events without one match the newest running step of
  *  that tool. */
 export function completeStep(
   turn: Turn,
-  ev: { callId?: string; tool?: string; error: boolean; durationSec?: number; result?: string; resultChars?: number },
+  ev: {
+    callId?: string;
+    tool?: string;
+    error: boolean;
+    durationSec?: number;
+    result?: string;
+    resultChars?: number;
+    uiCard?: UiCard;
+  },
 ): Turn {
   const idx = findLastIndex(turn.items, (it) => {
     if (it.kind !== "step" || it.step.status !== "running") return false;
@@ -156,6 +316,7 @@ export function completeStep(
   if (idx < 0) return turn;
   const items = turn.items.slice();
   const prev = items[idx] as Extract<TurnItem, { kind: "step" }>;
+  const uiCard = ev.uiCard ?? extractUiCardFromResult(prev.step.tool, ev.result, ev.error);
   items[idx] = {
     kind: "step",
     step: {
@@ -164,6 +325,7 @@ export function completeStep(
       durationSec: ev.durationSec,
       result: ev.result,
       resultChars: ev.resultChars,
+      uiCard,
     },
   };
   return { ...turn, items };
@@ -233,6 +395,8 @@ const PRIMARY_ARG: Record<string, string> = {
   skill_view: "name", skills_list: "category",
   execute_code: "code", delegate_task: "goal",
   clarify: "question", skill_manage: "name",
+  run_diagnostic_probe: "purpose", scope_dataset: "scope",
+  scan_dataset: "data_dir", scan_dataset_quality: "data_dir",
 };
 const FALLBACK_ARGS = ["query", "text", "command", "path", "name", "prompt", "code", "goal", "data_path", "work_dir", "output_dir"];
 const PREVIEW_MAX = 120;
@@ -311,11 +475,13 @@ export function historyToTurns(sid: string, rows: SessionMessage[]): Turn[] {
     } else if (row.role === "tool") {
       const turn = current(row);
       const status: Step["status"] = row.tool_status === "error" ? "error" : "done";
+      const toolName = row.tool_name || "tool";
       const fill = {
         status,
         durationSec: row.tool_duration ?? undefined,
         result: row.content ?? undefined,
         resultChars: row.content?.length,
+        uiCard: extractUiCardFromResult(toolName, row.content ?? undefined, status === "error"),
       };
       // Oldest unfilled call first: results are stored in call order, which
       // matters when a provider repeats ids within a turn.

@@ -129,6 +129,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("verbose", "Cycle tool progress display: off -> new -> all -> verbose",
                "Configuration", cli_only=True,
                gateway_config_gate="display.tool_progress_command"),
+    CommandDef("expand", "Toggle expanded tool details (same as Ctrl+O)",
+               "Configuration", cli_only=True, aliases=("details",)),
     CommandDef("footer", "Toggle gateway runtime-metadata footer on final replies",
                "Configuration", args_hint="[on|off|status]",
                subcommands=("on", "off", "status")),
@@ -493,9 +495,12 @@ class SlashCommandCompleter(Completer):
         self,
         skill_commands_provider: Callable[[], Mapping[str, dict[str, Any]]] | None = None,
         command_filter: Callable[[str], bool] | None = None,
+        *,
+        include_skill_commands: bool = False,
     ) -> None:
         self._skill_commands_provider = skill_commands_provider
         self._command_filter = command_filter
+        self._include_skill_commands = include_skill_commands
         # Cached project file list for fuzzy @ completions
         self._file_cache: list[str] = []
         self._file_cache_time: float = 0.0
@@ -996,17 +1001,18 @@ class SlashCommandCompleter(Completer):
                     display_meta=desc,
                 )
 
-        for cmd, info in self._iter_skill_commands().items():
-            cmd_name = cmd[1:]
-            if cmd_name.startswith(word):
-                description = str(info.get("description", "Skill command"))
-                short_desc = description[:50] + ("..." if len(description) > 50 else "")
-                yield Completion(
-                    self._completion_text(cmd_name, word),
-                    start_position=-len(word),
-                    display=cmd,
-                    display_meta=f"⚡ {short_desc}",
-                )
+        if self._include_skill_commands:
+            for cmd, info in self._iter_skill_commands().items():
+                cmd_name = cmd[1:]
+                if cmd_name.startswith(word):
+                    description = str(info.get("description", "Skill command"))
+                    short_desc = description[:50] + ("..." if len(description) > 50 else "")
+                    yield Completion(
+                        self._completion_text(cmd_name, word),
+                        start_position=-len(word),
+                        display=cmd,
+                        display_meta=f"⚡ {short_desc}",
+                    )
 
         # Plugin-registered slash commands
         try:

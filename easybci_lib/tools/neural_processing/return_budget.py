@@ -44,7 +44,9 @@ _PROTECTED_KEYS = frozenset({
     "dataset_context", "dataset_understanding_hint", "unread_dataset_docs",
     "epoch_window_decision", "epoch_window_override_warning", "epoch_window_warning",
     "epoch_window_synced", "time_separability",
-    "data_rank", "ocular_artifact", "dataset_quality",
+    "data_rank", "ocular_artifact", "dataset_quality", "governance_audit",
+    "probe_id", "probe_summary", "governance_scope",
+    "baseline_ladder", "expectation_missed",
     "algorithm_profile", "algorithm_contract", "validation_scenario", "decoder_search_defaults",
     "search_summary", "search_comparison", "decoder_reproduced",
     # plan_pipeline(mode=suggest): its next_action tells the model to use these.

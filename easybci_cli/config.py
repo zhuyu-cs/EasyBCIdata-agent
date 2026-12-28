@@ -4618,3 +4618,21 @@ def _inject_platform_plugin_env_vars() -> None:
 
 # Eagerly inject so that platform plugin env vars show up in the setup wizard.
 _inject_platform_plugin_env_vars()
+
+
+def save_config_value(key_path: str, value: Any) -> bool:
+    """Atomically update a single dot-separated key in ~/.easybci/config.yaml."""
+    config_path = get_config_path()
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        from easybci_lib.utils import atomic_roundtrip_yaml_update
+
+        atomic_roundtrip_yaml_update(config_path, key_path, value)
+        try:
+            os.chmod(config_path, 0o600)
+        except (OSError, NotImplementedError):
+            pass
+        return True
+    except Exception as exc:
+        logger.error("Failed to save config value %s: %s", key_path, exc)
+        return False

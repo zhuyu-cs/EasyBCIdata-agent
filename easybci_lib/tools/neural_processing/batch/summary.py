@@ -275,9 +275,23 @@ def _populate_subject_metrics(
             from pynwb import NWBHDF5IO
             with NWBHDF5IO(str(path), "r") as _io:
                 _nwb = _io.read()
-                _acq = _nwb.acquisition
-                _es_name = "preprocessed" if "preprocessed" in _acq else next(iter(_acq))
-                _dset = _acq[_es_name].data  # h5py.Dataset, (n_samp, n_ch), lazy
+                _es = None
+                if "ecephys" in _nwb.processing:
+                    _pm = _nwb.processing["ecephys"]
+                    if "preprocessed" in _pm.data_interfaces:
+                        _es = _pm.data_interfaces["preprocessed"]
+                    elif _pm.data_interfaces:
+                        _es = next(iter(_pm.data_interfaces.values()))
+                if _es is None:
+                    for _pm in _nwb.processing.values():
+                        if "preprocessed" in _pm.data_interfaces:
+                            _es = _pm.data_interfaces["preprocessed"]
+                            break
+                if _es is None:
+                    _acq = _nwb.acquisition
+                    _es_name = "preprocessed" if "preprocessed" in _acq else next(iter(_acq))
+                    _es = _acq[_es_name]
+                _dset = _es.data  # h5py.Dataset, (n_samp, n_ch), lazy
                 metrics = compute_streaming_metrics(_dset)
             subject.channel_variance_mean = metrics.channel_variance_mean
             subject.channel_variance_std = metrics.channel_variance_std
@@ -569,10 +583,10 @@ def save_batch_summary(
         for subj in report.subjects:
             batch_results.append({
                 "subject_id": subj.subject_id,
-                "output_path": subj.output_path,
-                "success": subj.status == "success",
-                "frequency": subj.frequency if hasattr(subj, "frequency") else 0,
-                "channels": subj.channels if hasattr(subj, "channels") else [],
+                "output_path": getattr(subj, "output_path", ""),
+                "success": bool(getattr(subj, "passed", False)),
+                "frequency": getattr(subj, "frequency", 0),
+                "channels": getattr(subj, "channels", []),
             })
         if batch_results:
             qc_result = generate_batch_qc_figures(batch_results, output_dir)

@@ -547,13 +547,7 @@ class PluginContext:
 
     def register_platform(self, *args, **kwargs) -> None:
         """No-op — messaging platform adapters removed."""
-        pass
-        self._manager._plugin_platform_names.add(name)
-        logger.debug(
-            "Plugin %s registered platform: %s",
-            self.manifest.name,
-            name,
-        )
+        return None
 
     # -- hook registration --------------------------------------------------
 

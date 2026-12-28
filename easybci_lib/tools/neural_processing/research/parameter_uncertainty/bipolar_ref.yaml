@@ -5,4 +5,4 @@ parameters:
     research_trigger: user_only
     canonical_question: ""
     empirical_defaults:
-      _default: {value: null, origin: "user must specify anode/cathode pairs"}
+      _default: {value: null, origin: "optional explicit anode/cathode pairs; empty auto-pairs adjacent contacts"}

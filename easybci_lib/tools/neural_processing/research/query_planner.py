@@ -173,6 +173,19 @@ def _research_llm_max_tokens(default: int = 16384) -> int:
         return default
 
 
+def _research_llm_timeout(default: float = 60.0) -> float:
+    """Request timeout (seconds) for the query-planning LLM call.
+
+    Override via ``web.research.plan_timeout_sec``."""
+    try:
+        from easybci_cli.config import load_config
+
+        research = ((load_config() or {}).get("web") or {}).get("research") or {}
+        return max(5.0, float(research.get("plan_timeout_sec", default)))
+    except Exception:  # noqa: BLE001 — config read shouldn't be fatal
+        return default
+
+
 def _planner_enabled() -> bool:
     """``web.query_planner`` gate — default True. Escape hatch to force the
     template path."""

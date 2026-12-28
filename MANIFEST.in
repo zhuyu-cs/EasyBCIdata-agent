@@ -1,4 +1,6 @@
 graft skills
 graft optional-skills
+graft easybci_cli/web_dist
+graft easybci_cli/tui_dist
 global-exclude __pycache__
 global-exclude *.py[cod]

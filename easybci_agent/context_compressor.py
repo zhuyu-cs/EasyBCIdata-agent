@@ -19,6 +19,7 @@ Improvements over v2:
 import hashlib
 import json
 import logging
+from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -877,6 +878,95 @@ class ContextCompressor(ContextEngine):
                     out.append(val[:_PINNED_MAX_CHARS])
         return out
 
+    @staticmethod
+    def _extract_work_dirs_from_text(text: str) -> List[Path]:
+        """Discover existing ``*_preprocess_work_dir`` paths referenced in text."""
+        if not text or "_preprocess_work_dir" not in text:
+            return []
+        found: List[Path] = []
+        seen: set[str] = set()
+        for m in re.finditer(r"(/[^\s\"'`,;:\)\]]+?_preprocess_work_dirs?)", text):
+            raw = m.group(1).rstrip("/")
+            if raw in seen:
+                continue
+            p = Path(raw)
+            if p.is_dir():
+                seen.add(raw)
+                found.append(p)
+        return found
+
+    @staticmethod
+    def collect_work_dir_invariant_pins(work_dir: Path) -> List[str]:
+        """Build compact, deterministic invariant anchors from core state files on disk."""
+        wd = Path(work_dir)
+        mp = wd / "middle_process"
+        if not mp.is_dir():
+            return []
+        pins: List[str] = []
+        scope_p = mp / "governance_scope.json"
+        if scope_p.is_file():
+            try:
+                sc = json.loads(scope_p.read_text(encoding="utf-8"))
+                pins.append(
+                    f"INVARIANT[scope] work_dir={wd.name} scope={sc.get('scope')}"
+                )
+            except (OSError, ValueError):
+                pass
+        routing_p = mp / "inputs_routing.json"
+        if routing_p.is_file():
+            try:
+                rt = json.loads(routing_p.read_text(encoding="utf-8"))
+                n_in = len(rt.get("inputs") or [])
+                excl_p = mp / "excluded_inputs.json"
+                n_ex = 0
+                if excl_p.is_file():
+                    ex = json.loads(excl_p.read_text(encoding="utf-8"))
+                    if isinstance(ex, list):
+                        n_ex = len(ex)
+                pins.append(
+                    f"INVARIANT[routing] work_dir={wd.name} routed={n_in} excluded={n_ex}"
+                )
+            except (OSError, ValueError):
+                pass
+        audit_p = mp / "governance_audit.json"
+        if audit_p.is_file():
+            try:
+                au = json.loads(audit_p.read_text(encoding="utf-8"))
+                summary = au.get("summary") or {}
+                pins.append(
+                    f"INVARIANT[governance_audit] work_dir={wd.name} "
+                    f"duplicates={summary.get('n_duplicate_groups', 0)} "
+                    f"trigger_issues={summary.get('n_trigger_issues', 0)} "
+                    f"online_refs={summary.get('online_reference_candidates', [])}"
+                )
+            except (OSError, ValueError):
+                pass
+        confirm_p = mp / "proposal.confirmed"
+        if confirm_p.is_file():
+            try:
+                cf = json.loads(confirm_p.read_text(encoding="utf-8"))
+                steps = cf.get("steps") or []
+                pins.append(
+                    f"INVARIANT[proposal.confirmed] work_dir={wd.name} "
+                    f"goal={cf.get('analysis_goal')} n_steps={len(steps)} "
+                    f"deliverables={cf.get('deliverables')}"
+                )
+            except (OSError, ValueError):
+                pass
+        eval_p = mp / "search" / "eval_set.json"
+        if eval_p.is_file():
+            try:
+                ev = json.loads(eval_p.read_text(encoding="utf-8"))
+                sha = str(ev.get("sha256") or "")[:12]
+                pins.append(
+                    f"INVARIANT[eval_set] work_dir={wd.name} "
+                    f"scenario={ev.get('scenario')} protocol={ev.get('protocol', 'pooled_2way')} "
+                    f"sha256={sha}"
+                )
+            except (OSError, ValueError):
+                pass
+        return [p[:_PINNED_MAX_CHARS] for p in pins]
+
     def _collect_pinned_findings(
         self,
         turns: List[Dict[str, Any]],
@@ -885,8 +975,9 @@ class ContextCompressor(ContextEngine):
         """Gather deduped pins from prior summary + the turns being compacted.
 
         Prior-summary pins come first (stable ordering across compactions);
-        newly-marked pins from this round are appended. Deduped verbatim,
-        capped at :data:`_PINNED_MAX_ITEMS`.
+        newly-marked pins from this round are appended. Also auto-pins compact
+        invariant anchors for any active ``*_preprocess_work_dir`` referenced
+        in the compacted turns so long sessions never lose core state.
         """
         seen: set[str] = set()
         ordered: List[str] = []
@@ -898,9 +989,16 @@ class ContextCompressor(ContextEngine):
 
         for val in self._pins_from_rendered_section(previous_summary or ""):
             _add(val)
+        discovered_wds: List[Path] = []
         for msg in turns or []:
             _add_text = _content_text_for_contains(msg.get("content"))
             for val in self._extract_pins_from_text(_add_text):
+                _add(val)
+            for wd in self._extract_work_dirs_from_text(_add_text):
+                if wd not in discovered_wds:
+                    discovered_wds.append(wd)
+        for wd in discovered_wds:
+            for val in self.collect_work_dir_invariant_pins(wd):
                 _add(val)
         return ordered[:_PINNED_MAX_ITEMS]
 

@@ -98,7 +98,11 @@ def op_detect_artifact_spans(d, param):
         return _not_applied(d, op, "bad_shape", "needs (n_channels, n_samples) data and a rate")
     channels = list(d["channels"])
     types = _ch_types(d)
-    pad = int(0.1 * fs)
+    try:
+        win_s = float(cfg.get("window_s") or 0.2)
+    except (TypeError, ValueError):
+        win_s = 0.2
+    pad = max(0, int(round(0.5 * win_s * fs)))
     if method == "amplitude_iqr":
         thr = float(cfg["threshold"] or 6.0)
         x = data[_data_rows(d)]
@@ -194,7 +198,10 @@ def op_interpolate_artifact(d, param):
         rows = [i for i, c in enumerate(d["channels"]) if c.lower() in wanted]
     else:
         rows = _data_rows(d)
-    method = cfg["method"]
+    method = (cfg["method"] or "linear").strip().lower()
+    if method not in ("linear", "pchip"):
+        _warn_meta(out["meta"], "[interpolate_artifact] unknown method {!r}; falling back to 'linear'".format(method))
+        method = "linear"
     for a, b in segs:
         t = np.arange(a, b)
         if method == "pchip":

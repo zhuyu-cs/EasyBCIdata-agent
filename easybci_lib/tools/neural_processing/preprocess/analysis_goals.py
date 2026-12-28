@@ -10,7 +10,7 @@ Adding a new goal is one entry here, not a 3-file edit.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from .analysis_goals_loader import load_and_merge_third_party as _load_tp
 
@@ -40,7 +40,18 @@ class AnalysisGoalSpec:
     # fallback. None = no specific recommendation (e.g. exploratory /
     # generic goals where any downsample is user's call).
     min_sfreq_hz: Optional[float] = None
+    # Optional relative QC component weights for anchored baseline-ladder scoring
+    # (keys: snr, artifact, retention, consistency). None falls back to balanced defaults.
+    qc_weights: Optional[Dict[str, float]] = None
     notes: str = ""
+
+
+DEFAULT_QC_WEIGHTS: Dict[str, float] = {
+    "snr": 0.25,
+    "artifact": 0.25,
+    "retention": 0.30,
+    "consistency": 0.20,
+}
 
 
 REGISTRY: Dict[str, AnalysisGoalSpec] = {
@@ -59,6 +70,7 @@ REGISTRY: Dict[str, AnalysisGoalSpec] = {
         inject_drop_bads=False,
         inject_drop_nondata=False,
         min_sfreq_hz=250.0,
+        qc_weights={"snr": 0.20, "artifact": 0.20, "retention": 0.40, "consistency": 0.20},
         notes="Keep EOG / physio for source modelling.",
     ),
     "feature_extraction": AnalysisGoalSpec(
@@ -76,6 +88,7 @@ REGISTRY: Dict[str, AnalysisGoalSpec] = {
         inject_drop_bads=True,
         inject_drop_nondata=True,
         min_sfreq_hz=200.0,
+        qc_weights={"snr": 0.25, "artifact": 0.35, "retention": 0.25, "consistency": 0.15},
     ),
     "exploratory": AnalysisGoalSpec(
         name="exploratory",
@@ -103,6 +116,7 @@ REGISTRY: Dict[str, AnalysisGoalSpec] = {
         inject_drop_nondata=False,
         allow_aggressive_notch=False,
         min_sfreq_hz=500.0,
+        qc_weights={"snr": 0.15, "artifact": 0.20, "retention": 0.45, "consistency": 0.20},
         notes="Aggressive notch can distort phase; keep wide-band signal.",
     ),
     "phase_amplitude_coupling": AnalysisGoalSpec(
@@ -114,6 +128,7 @@ REGISTRY: Dict[str, AnalysisGoalSpec] = {
         allow_aggressive_notch=False,
         allow_ica=False,
         min_sfreq_hz=500.0,
+        qc_weights={"snr": 0.15, "artifact": 0.20, "retention": 0.45, "consistency": 0.20},
         notes="ICA may inadvertently strip PAC components.",
     ),
     "online_inference": AnalysisGoalSpec(
@@ -154,6 +169,17 @@ def is_valid_goal(goal: str) -> bool:
 def get_spec(goal: str) -> AnalysisGoalSpec:
     """Return spec or raise KeyError."""
     return REGISTRY[goal]
+
+
+def get_qc_weights(goal: str) -> Dict[str, float]:
+    """Return normalized anchored-QC component weights for *goal* (registry-driven)."""
+    spec = REGISTRY.get((goal or "").strip().lower())
+    raw = (spec.qc_weights if spec is not None and spec.qc_weights else DEFAULT_QC_WEIGHTS)
+    merged = {k: float(raw.get(k, DEFAULT_QC_WEIGHTS[k])) for k in DEFAULT_QC_WEIGHTS}
+    total = sum(merged.values())
+    if total <= 0:
+        return dict(DEFAULT_QC_WEIGHTS)
+    return {k: v / total for k, v in merged.items()}
 
 
 # ── per-operator capability overrides ─────────────────────────────────────

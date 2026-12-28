@@ -1858,12 +1858,16 @@ def terminal_tool(
                         "source": "terminal",
                         "remediation": [
                             "Do NOT run custom processing scripts inside the "
-                            "work directory. Use EasyBCI's standard tools instead.",
+                            "sealed preprocessing work directory. Use EasyBCI's standard tools instead.",
                             "If a proven skill exists: batch_process_adaptive.",
                             "Otherwise: follow the new_pipeline workflow "
                             "(skill_view('pipeline')).",
                             "Only tool-generated scripts (with EASYBCI_STEPS: "
                             "header) can be executed here.",
+                            "For downstream / custom analysis (e.g. neural manifolds, "
+                            "private analysis pipelines, general coding) on governed "
+                            "outputs, place and run your script in a separate directory "
+                            "outside *_preprocess_work_dir/ (such as <name>_analysis_work_dir/).",
                         ],
                     }, ensure_ascii=False)
         except Exception:
