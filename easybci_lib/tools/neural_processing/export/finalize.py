@@ -44,6 +44,8 @@ from typing import Optional
 
 from easybci_lib.tools.neural_processing.export.layout_spec import (
     CANONICAL,
+    code_dir as _code_dir,
+    is_finalized_clean_repo,
     is_middle_process_state,
     revised_since_export,
 )
@@ -147,15 +149,16 @@ def maybe_archive_completed_work_dir(
     """
     wd = Path(work_dir)
     record_path = wd / "plan" / "pipeline_record.json"
-    if not record_path.exists():
-        return None
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if record.get("status") != "ok":
-        return None
-    if revised_since_export(wd):
+    if record_path.exists():
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if record.get("status") != "ok":
+            return None
+        if revised_since_export(wd):
+            return None
+    elif not is_finalized_clean_repo(wd):
         return None
 
     if session_id and SessionDB is not None:
@@ -440,18 +443,15 @@ def _should_keep_middle_process() -> bool:
 
 
 def _cleanup_middle_process(wd: Path, status: str) -> None:
-    """Prune ``<wd>/middle_process/`` after a successful finalize.
+    """Remove ``<wd>/middle_process/`` after a successful finalize/export.
 
-    Keeps the run's state (``layout_spec.is_middle_process_state``: confirm marker,
-    routing table, inspection, decoder profile, search ledger / split / test
-    read) — the delivered scripts read the routing table and revise_proposal
-    continues a finished run from it — and removes everything else, including
-    the candidate pipelines under ``search/``.
+    Before removal, ensures ``middle_process/inputs_routing.json`` (if present)
+    is preserved under ``code_dir(wd)/inputs_routing.json`` so the standalone
+    delivered scripts remain fully runnable without ``middle_process/``.
 
     Only runs when ``status == "ok"`` — partial / migrated / failed runs keep
-    middle_process so the user can inspect crashed-pipeline artifacts.
-    Honours ``EASYBCI_KEEP_MIDDLE_PROCESS=1`` for forensic / opt-out cases.
-    Best-effort: any error is logged and swallowed, never re-raised.
+    ``middle_process/`` for diagnostics. Honours ``EASYBCI_KEEP_MIDDLE_PROCESS=1``
+    for forensic / in-place-revision opt-out cases. Best-effort: never raises.
     """
     if status != "ok":
         return
@@ -463,20 +463,72 @@ def _cleanup_middle_process(wd: Path, status: str) -> None:
     mp = wd / "middle_process"
     if not mp.exists() or not mp.is_dir():
         return
-    doomed = [p for p in mp.iterdir() if not is_middle_process_state(p.name)]
-    search = mp / "search"
-    if search.is_dir():
-        for pattern in CANONICAL.search_scratch_globs:
-            doomed += list(search.glob(pattern))
-    for p in doomed:
+    src_routing = mp / "inputs_routing.json"
+    if src_routing.is_file():
         try:
-            if p.is_dir() and not p.is_symlink():
-                shutil.rmtree(p)
-            else:
-                p.unlink()
+            cdir = _code_dir(wd)
+            if cdir.is_dir():
+                dst_routing = cdir / "inputs_routing.json"
+                if not dst_routing.is_file():
+                    shutil.copy2(str(src_routing), str(dst_routing))
         except OSError as exc:  # noqa: BLE001
-            logger.warning("finalize: failed to remove %s (%s) — leaving in place", p, exc)
-    logger.info("finalize: pruned %s after successful run (%d entries removed)", mp, len(doomed))
+            logger.debug("finalize: copying inputs_routing.json before cleanup failed: %s", exc)
+    try:
+        shutil.rmtree(mp)
+        logger.info("finalize: removed %s after successful run", mp)
+    except OSError as exc:  # noqa: BLE001
+        logger.warning("finalize: failed to remove %s (%s) — leaving in place", mp, exc)
+
+
+def _prune_plan_dir(wd: Path, status: str) -> int:
+    """Keep only ``plan/reasoning.md`` in a cleanly delivered repo.
+
+    All auxiliary JSON/YAML/JSONL sidecars written during planning/search/export
+    are removed once ``plan/reasoning.md`` is verified present and non-empty.
+    Honours ``EASYBCI_KEEP_MIDDLE_PROCESS=1`` to keep full ``plan/`` artifacts.
+    Best-effort: never raises. Returns count of removed entries.
+    """
+    if status != "ok" or _should_keep_middle_process():
+        return 0
+    plan_dir = wd / "plan"
+    reasoning = plan_dir / "reasoning.md"
+    if not plan_dir.is_dir() or not reasoning.is_file():
+        return 0
+    try:
+        if reasoning.stat().st_size == 0:
+            return 0
+    except OSError:
+        return 0
+    removed = 0
+    for entry in list(plan_dir.iterdir()):
+        if entry.name == "reasoning.md":
+            continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError as exc:  # noqa: BLE001
+            logger.warning("finalize: failed to remove %s (%s)", entry, exc)
+    if removed:
+        logger.info(
+            "finalize: pruned %s (%d auxiliary file(s) removed; kept reasoning.md)",
+            plan_dir, removed,
+        )
+    return removed
+
+
+def _prune_delivered_repo(wd: Path, status: str) -> dict:
+    """Final hygiene pass for a cleanly delivered repo: remove ``middle_process/``,
+    sweep orphaned subject debris, and prune ``plan/`` down to ``reasoning.md``."""
+    _cleanup_middle_process(wd, status)
+    _cleanup_orphaned_subject_debris(wd, status)
+    plan_removed = _prune_plan_dir(wd, status)
+    return {
+        "middle_process_removed": not (wd / "middle_process").exists(),
+        "plan_auxiliary_removed": plan_removed,
+    }
 
 
 def _cleanup_orphaned_subject_debris(wd: Path, status: str) -> None:
@@ -522,6 +574,12 @@ def finalize_work_dir(
     wd = Path(work_dir)
     if not wd.exists() or not wd.is_dir():
         return None
+    if status == "ok" and is_finalized_clean_repo(wd):
+        # Already finalized and pruned (plan/ has only reasoning.md,
+        # middle_process/ removed) — idempotent no-op so end-of-turn hooks
+        # never overwrite the delivered README/plan with a husk.
+        logger.info("finalize_work_dir: %s already finalized and clean — skipping", wd)
+        return {"status": "ok", "output_dir": str(wd), "already_finalized": True}
     if status == "ok" and revised_since_export(wd):
         # The user revised a finished run and the turn ended before the new
         # export: the record on disk describes the old plan. Leave the dir to
@@ -777,31 +835,11 @@ def finalize_work_dir(
             "finalize_work_dir: %s finalized (status=%s, reason=%s)",
             wd, status, partial_reason,
         )
-        # After a successful build, sweep transient debris so the final
-        # mini-repo matches the user-facing contract (plan/, code/,
-        # preprocessed_output/, README.md). Failures here are best-effort
-        # — never re-raise, the run is already considered successful.
-        try:
-            # Trust the requested status — when caller passed status="ok"
-            # and build_mini_repo returned without raising, the run is
-            # considered successful for cleanup purposes. build_mini_repo's
-            # own ``status`` field in the result reflects DIRECTORY-level
-            # status (was the mini-repo populated?), not run-level success.
-            if status == "ok" and result is not None:
-                _cleanup_middle_process(wd, "ok")
-                _cleanup_orphaned_subject_debris(wd, "ok")
-        except Exception as cleanup_exc:  # noqa: BLE001
-            logger.warning(
-                "finalize_work_dir: post-build cleanup failed for %s: %s",
-                wd, cleanup_exc,
-            )
         # === Final layout enforcement (defense in depth) ===
-        # build_mini_repo has already run _salvage_layout at its start. The
-        # verify_and_repair sweep here handles drift introduced BY
-        # build_mini_repo itself (unlikely) or by outside code paths that
-        # bypassed the tool path. allow_subprocess=True — finalize is not
-        # on a hot tool-return path; we can afford to re-run vis.py / qc.py
-        # if that's what it takes to satisfy the contract.
+        # Run verify_and_repair BEFORE pruning middle_process/ and plan/* so
+        # repair primitives can still read inputs_routing.json / proposal.json
+        # and re-run vis.py/qc.py if needed.
+        _repair_unrepairable: list = []
         try:
             from easybci_lib.tools.neural_processing.export.layout_repair import (
                 verify_and_repair,
@@ -810,6 +848,7 @@ def finalize_work_dir(
                 wd, analysis_goal=analysis_goal,
                 allow_subprocess=True, dry_run=False, write_report=True,
             )
+            _repair_unrepairable = list(repair_report.unrepairable or [])
             # Stamp a compact summary into pipeline_record.json for observability.
             rec_path = wd / "plan" / "pipeline_record.json"
             if rec_path.is_file():
@@ -831,6 +870,26 @@ def finalize_work_dir(
             logger.warning(
                 "finalize_work_dir: layout verify_and_repair failed for %s: %s",
                 wd, _repair_exc,
+            )
+
+        # After a clean build + layout verification, run the proven-pipeline
+        # flywheel while plan/ & middle_process/ metadata are still present,
+        # then prune middle_process/ and auxiliary plan/* files so the
+        # delivered repo keeps only plan/reasoning.md.
+        try:
+            if status == "ok" and result is not None and not _repair_unrepairable:
+                from easybci_lib.tools.neural_processing.export import contract_check as _cc
+                if _cc.validate_mini_repo(str(wd)).get("ok"):
+                    try:
+                        import datetime as _dt
+                        _cc.maybe_crystallize_proven(str(wd), _dt.datetime.now().strftime("%Y%m%d"))
+                    except Exception as _cryst_exc:  # noqa: BLE001
+                        logger.debug("finalize_work_dir: crystallization skipped: %s", _cryst_exc)
+                    _prune_delivered_repo(wd, "ok")
+        except Exception as cleanup_exc:  # noqa: BLE001
+            logger.warning(
+                "finalize_work_dir: post-build cleanup failed for %s: %s",
+                wd, cleanup_exc,
             )
         return result
     except Exception as exc:

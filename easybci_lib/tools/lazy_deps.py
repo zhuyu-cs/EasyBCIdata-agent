@@ -1,52 +1,10 @@
 """
 Lazy dependency installer for opt-in EasyBCI Agent backends.
 
-Many EasyBCI features (Honcho memory, Bedrock,
-Matrix, etc.) require Python packages that not every user needs. The
-historical approach was to bundle them all under ``pyproject.toml`` extras
-(``easybci-agent[all]``) and install them eagerly at setup time. That has
-two problems:
-
-1. **Fragility.** When one extra's transitive dependency becomes
-   unavailable on PyPI (quarantined for malware, yanked, broken upload),
-   the *entire* ``[all]`` resolve fails and fresh installs silently fall
-   back to a stripped tier — losing 10+ unrelated extras at once.
-
-2. **Bloat.** A user who only ever talks to one provider pulls hundreds
-   of packages they will never import.
-
-The lazy-install pattern fixes both. Backends call :func:`ensure` at the
-top of their first-import path. If the deps are missing, ``ensure`` checks
-the ``security.allow_lazy_installs`` config flag (default true) and runs
-a venv-scoped pip install. If the user has explicitly disabled lazy
-installs, ``ensure`` raises :class:`FeatureUnavailable` with a clear
-remediation hint pointing at ``easybci tools`` or the manual pip command.
-
-Security model:
-
-* **Venv-scoped only.** Installs target ``sys.executable`` in the active
-  venv. We never touch the system Python.
-* **PyPI by package name only.** Specs may be ``"package>=1.0,<2"`` etc.
-  We do NOT support ``--index-url`` overrides, ``git+https://``, file:
-  paths, or any other input that could be hijacked by a malicious config.
-* **Allowlist.** Only specs that appear in :data:`LAZY_DEPS` can be
-  installed via this path. A typo in feature name doesn't get the user
-  install-anything semantics.
-* **Opt-out.** Setting ``security.allow_lazy_installs: false`` in
-  ``config.yaml`` disables runtime installs. Users in restricted networks
-  or strict security postures can pin themselves to whatever was installed
-  at setup time.
-* **Offline detection.** If the install fails (offline, mirror down,
-  PyPI 404 / quarantine), we surface the failure as
-  :class:`FeatureUnavailable` with the actual pip stderr — no silent
-  retries, no caching of bad state.
-
-Adding a new backend:
-
-1. Add an entry to :data:`LAZY_DEPS` with the package specs.
-2. At the top of the backend module's import path, call
-   ``ensure("feature.name")`` inside a try/except that converts
-   :class:`FeatureUnavailable` to a useful runtime error.
+Backends call :func:`ensure` at first import. Missing packages are installed
+into the active venv via ``sys.executable`` if ``security.allow_lazy_installs``
+is enabled and the feature appears in :data:`LAZY_DEPS` or the persisted
+runtime allowlist; otherwise :class:`FeatureUnavailable` is raised.
 """
 
 from __future__ import annotations
@@ -60,7 +18,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -82,39 +40,16 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     # Native Anthropic SDK — needed when provider=anthropic (not via
     # OpenRouter / aggregators which use the openai SDK).
     "provider.anthropic": ("anthropic==0.111.0",),
-    # AWS Bedrock provider
-    "provider.bedrock": ("boto3==1.43.34",),
 
     # ─── Web search backends ───────────────────────────────────────────────
     "search.exa": ("exa-py==2.14.0",),
-    "search.firecrawl": ("firecrawl-py==4.30.2",),
-    "search.parallel": ("parallel-web==1.1.0",),
-
-    # ─── Image generation backends ─────────────────────────────────────────
-    "image.fal": ("fal-client==0.14.1",),
-
-    # ─── Memory providers ──────────────────────────────────────────────────
-    "memory.honcho": ("honcho-ai==2.1.2",),
-    "memory.hindsight": ("hindsight-client==0.8.3",),
-
-    # ─── Terminal backends ─────────────────────────────────────────────────
-    "terminal.modal": ("modal==1.5.0",),
-    "terminal.daytona": ("daytona==0.189.0",),
-    "terminal.vercel": ("vercel==0.5.9",),
-
-    # ─── Skills ────────────────────────────────────────────────────────────
-    "skill.google_workspace": (
-        "google-api-python-client==2.197.0",
-        "google-auth-oauthlib==1.4.0",
-        "google-auth-httplib2==0.4.0",
-    ),
-    "skill.youtube": ("youtube-transcript-api==1.2.4",),
 
     # ─── Neural processing (optional format support) ────────────────────────
     "neural.edflib": ("pyedflib==0.1.42",),
     "neural.pyxdf": ("pyxdf==1.17.5",),
     "neural.pandas": ("pandas==2.3.3",),
     "neural.pynwb": ("pynwb==3.1.3", "hdmf==4.3.1"),
+    "neural.nwbinspector": ("nwbinspector==0.7.2",),
     # Neuroscan Curry .cdt — MNE's Curry reader imports curryreader. Also
     # shipped in the base neural extra; this entry is a first-use safety net so
     # a session without the extra can still read .cdt without the raw-binary
@@ -128,8 +63,6 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     "neural.mdb": ("pandas-access==0.0.1",),
 
     # ─── Tools ─────────────────────────────────────────────────────────────
-    # ACP adapter (VS Code / Zed / JetBrains integration)
-    "tool.acp": ("agent-client-protocol==0.10.1",),
     # Dashboard (`easybci dashboard`)
     "tool.dashboard": (
         "fastapi==0.138.0",
@@ -148,17 +81,6 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
 }
 
 
-# =============================================================================
-# Runtime allowlist union (floor, not authority).
-#
-# LAZY_DEPS is the built-in *floor* — it is never enough (shared/00-principles
-# §二·五). The agent extends it at runtime via `request()` / the
-# request_dependency tool: safe, exact-pinned specs get merged into
-# `_RUNTIME_DEPS` (process-local) and persisted to
-# ``~/.easybci/runtime_lazy_deps.json`` so the next process treats them as
-# "built-in" too. All read paths below (feature_specs / feature_missing /
-# ensure / is_available) consult the UNION of LAZY_DEPS ∪ _RUNTIME_DEPS.
-# Built-in LAZY_DEPS always wins on key collision.
 # =============================================================================
 
 
@@ -275,10 +197,6 @@ def _spec_is_safe(spec: str) -> bool:
     return bool(_SAFE_SPEC.match(spec))
 
 
-# Agent-requested deps are held to a STRICTER bar than built-in LAZY_DEPS:
-# exact pin only (==X.Y.Z), no ranges/no bare names. This upholds the project's
-# exact-pinning hard constraint (shared/00-principles §三) — the runtime
-# allowlist must never smuggle in an unpinned/range spec.
 _SAFE_PINNED = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*"
                           r"(?:\[[A-Za-z0-9_,\-]+\])?"   # optional [extras]
                           r"==[A-Za-z0-9_.\-+]+$")
@@ -355,26 +273,6 @@ def _is_satisfied(spec: str) -> bool:
     except (InvalidSpecifier, InvalidVersion, Exception):
         # Malformed spec or installed version we can't parse — don't churn.
         return True
-
-
-def _is_present(spec: str) -> bool:
-    """Cheap presence-only check (package name installed at any version).
-
-    Used by :func:`active_features` to detect backends the user has
-    previously activated, regardless of whether the version pin moved.
-    """
-    pkg = _pkg_name_from_spec(spec)
-    try:
-        from importlib.metadata import PackageNotFoundError, version
-    except ImportError:
-        return False
-    try:
-        version(pkg)
-        return True
-    except PackageNotFoundError:
-        return False
-    except Exception:
-        return False
 
 
 def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _InstallResult:
@@ -603,104 +501,6 @@ def feature_install_command(feature: str) -> Optional[str]:
         return None
     specs = _specs_for(feature)
     return "uv pip install " + " ".join(repr(s) for s in specs)
-
-
-def active_features() -> list[str]:
-    """Return the list of features the user has ever lazy-installed.
-
-    A feature counts as "active" if at least one of its declared packages
-    is currently installed in the venv (presence check, ignoring version).
-    Features the user has never enabled stay quiet.
-
-    Used by ``easybci update`` to figure out which lazy backends need a
-    refresh pass when pins move in :data:`LAZY_DEPS`.
-    """
-    active = []
-    for feature, specs in LAZY_DEPS.items():
-        if any(_is_present(s) for s in specs):
-            active.append(feature)
-    return active
-
-
-def refresh_active_features(*, prompt: bool = False) -> dict[str, str]:
-    """Re-run ``ensure`` for every feature the user has previously activated.
-
-    Returns a ``{feature: status}`` map where status is one of:
-        ``"current"``  — pins already satisfied, no install run
-        ``"refreshed"`` — pins were stale, reinstall succeeded
-        ``"failed: <reason>"`` — install attempt failed; caller decides
-                                  whether to surface it (we don't raise)
-        ``"skipped: <reason>"`` — gated off (config flag, user decline)
-
-    Intended for ``easybci update``. Never raises; lazy-install failures
-    here must not block the rest of the update flow.
-    """
-    results: dict[str, str] = {}
-    for feature in active_features():
-        missing = feature_missing(feature)
-        if not missing:
-            results[feature] = "current"
-            continue
-        try:
-            ensure(feature, prompt=prompt)
-            results[feature] = "refreshed"
-        except FeatureUnavailable as e:
-            # Distinguish "user opted out" from "install failed" so the
-            # update command can render the right message.
-            if "lazy installs disabled" in str(e) or "declined" in str(e):
-                results[feature] = f"skipped: {e.reason}"
-            else:
-                results[feature] = f"failed: {e.reason}"
-        except Exception as e:
-            results[feature] = f"failed: {e}"
-    return results
-
-
-def ensure_and_bind(
-    feature: str,
-    importer: Callable[[], dict[str, Any]],
-    target_globals: dict,
-    *,
-    prompt: bool = False,
-) -> bool:
-    """Ensure a feature is installed, then rebind names into the caller's globals.
-
-    Combines :func:`ensure` with a post-install import step that rebinds
-    module-level names.  This eliminates the error-prone pattern of manually
-    listing every global that needs updating after lazy-install.
-
-    ``importer`` is a zero-arg callable that returns a dict of
-    ``{name: value}`` for all symbols the caller needs rebound.  It is called
-    only after :func:`ensure` succeeds (or if the packages are already
-    installed).
-
-    Returns True on success, False if deps couldn't be installed or imported.
-
-    Example usage in a feature adapter::
-
-        def check_anthropic_requirements() -> bool:
-            if ANTHROPIC_AVAILABLE:
-                return True
-            def _import():
-                import anthropic
-                return {
-                    "anthropic": anthropic,
-                    "ANTHROPIC_AVAILABLE": True,
-                }
-            return ensure_and_bind("provider.anthropic", _import, globals(), prompt=False)
-    """
-    try:
-        ensure(feature, prompt=prompt)
-    except (FeatureUnavailable, Exception):
-        return False
-
-    try:
-        bindings = importer()
-    except ImportError:
-        return False
-
-    target_globals.update(bindings)
-    return True
 
 
 # Load the persisted runtime allowlist once at import so agent-requested deps

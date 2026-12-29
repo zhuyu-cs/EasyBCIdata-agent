@@ -290,52 +290,6 @@ def _safe_skills_path(skills_dir: Path) -> str:
     return str(safe_dir)
 
 
-def iter_skills_files(
-    container_base: str = "/root/.easybci",
-) -> List[Dict[str, str]]:
-    """Yield individual (host_path, container_path) entries for skills files.
-
-    Includes both the local skills dir and any external dirs configured via
-    skills.external_dirs.  Skips symlinks entirely.  Preferred for backends
-    that upload files individually (Daytona, Modal) rather than mounting a
-    directory.
-    """
-    result: List[Dict[str, str]] = []
-
-    easybci_home = _resolve_easybci_home()
-    skills_dir = easybci_home / "skills"
-    if skills_dir.is_dir():
-        container_root = f"{container_base.rstrip('/')}/skills"
-        for item in skills_dir.rglob("*"):
-            if item.is_symlink() or not item.is_file():
-                continue
-            rel = item.relative_to(skills_dir)
-            result.append({
-                "host_path": str(item),
-                "container_path": f"{container_root}/{rel}",
-            })
-
-    # Include external skill dirs
-    try:
-        from easybci_agent.skill_utils import get_external_skills_dirs
-        for idx, ext_dir in enumerate(get_external_skills_dirs()):
-            if not ext_dir.is_dir():
-                continue
-            container_root = f"{container_base.rstrip('/')}/external_skills/{idx}"
-            for item in ext_dir.rglob("*"):
-                if item.is_symlink() or not item.is_file():
-                    continue
-                rel = item.relative_to(ext_dir)
-                result.append({
-                    "host_path": str(item),
-                    "container_path": f"{container_root}/{rel}",
-                })
-    except ImportError:
-        pass
-
-    return result
-
-
 # ---------------------------------------------------------------------------
 # Cache directory mounts (documents, images, audio, screenshots)
 # ---------------------------------------------------------------------------
@@ -371,65 +325,5 @@ def get_cache_directory_mounts(
                 "container_path": container_path,
             })
     return mounts
-
-
-def to_agent_visible_cache_path(
-    host_path: str,
-    container_base: str = "/root/.easybci",
-) -> str:
-    """Translate a host cache path to its mounted path inside the sandbox.
-
-    Returns the input unchanged if it is not under any auto-mounted cache
-    directory, or if the active terminal backend does not require path
-    translation (only Docker for now).
-    """
-    # Only Docker backend requires translation at this time.  Other backends
-    # (Modal, Daytona, Vercel) use different mount semantics and will be
-    # addressed separately if needed.  Backend is identified by TERMINAL_ENV
-    # (same env var tools/terminal_tool.py reads in _get_environment_config).
-    if os.environ.get("TERMINAL_ENV", "local") != "docker":
-        return host_path
-
-    path = Path(host_path)
-    for mount in get_cache_directory_mounts(container_base=container_base):
-        host_dir = Path(mount["host_path"])
-        try:
-            rel = path.relative_to(host_dir)
-            return str(Path(mount["container_path"]) / rel)
-        except ValueError:
-            continue
-    return host_path
-
-
-def iter_cache_files(
-    container_base: str = "/root/.easybci",
-) -> List[Dict[str, str]]:
-    """Return individual (host_path, container_path) entries for cache files.
-
-    Used by Modal to upload files individually and resync before each command.
-    Skips symlinks.  The container paths use the new ``cache/<subdir>`` layout.
-    """
-    from easybci_lib.constants import get_easybci_dir
-
-    result: List[Dict[str, str]] = []
-    for new_subpath, old_name in _CACHE_DIRS:
-        host_dir = get_easybci_dir(new_subpath, old_name)
-        if not host_dir.is_dir():
-            continue
-        container_root = f"{container_base.rstrip('/')}/{new_subpath}"
-        for item in host_dir.rglob("*"):
-            if item.is_symlink() or not item.is_file():
-                continue
-            rel = item.relative_to(host_dir)
-            result.append({
-                "host_path": str(item),
-                "container_path": f"{container_root}/{rel}",
-            })
-    return result
-
-
-def clear_credential_files() -> None:
-    """Reset the skill-scoped registry (e.g. on session reset)."""
-    _get_registered().clear()
 
 

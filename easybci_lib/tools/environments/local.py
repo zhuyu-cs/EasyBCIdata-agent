@@ -2,13 +2,11 @@
 
 import logging
 import os
-import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
-from pathlib import Path
 
 from easybci_lib.tools.environments.base import BaseEnvironment, _pipe_stdin
 
@@ -163,7 +161,6 @@ def _find_bash() -> str:
     )
 
 
-# Backward compat — process_registry.py imports this name
 _find_shell = _find_bash
 
 
@@ -204,7 +201,7 @@ def _make_run_env(env: dict) -> dict:
     # Inject ContextVar-based session vars into subprocess env.
     # ContextVars don't propagate to child processes, so we bridge them here.
     try:
-        from services.gateway.session_context import get_session_env, _UNSET, _VAR_MAP
+        from services.gateway.session_context import _UNSET, _VAR_MAP
         for var_name, var in _VAR_MAP.items():
             value = var.get()
             if value is not _UNSET and value:

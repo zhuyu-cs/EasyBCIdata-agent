@@ -49,7 +49,7 @@ CANONICAL_OPERATORS: frozenset[str] = frozenset({
     # segment / label ops
     "reject_by_labels",
     # spike ops (codegen standalone)
-    "threshold_spike", "mua_binning",
+    "threshold_spike", "mua_binning", "unit_qc",
     # feature extraction (epoched)
     "extract_psd_bands", "extract_csp", "extract_tfr", "extract_connectivity",
     # ── Extended (skill-documented) ──
@@ -78,7 +78,7 @@ CANONICAL_OPERATORS: frozenset[str] = frozenset({
     # executors in preprocess/ops/filter
     "zapline", "comb_filter",
     # executors in preprocess/ops/reference
-    "mastoid_reference", "laplacian_ref",
+    "mastoid_reference", "laplacian_ref", "common_median_ref",
     # executors in preprocess/ops/fnirs
     "optical_density", "modified_beer_lambert", "short_separation_regression",
 })
@@ -127,6 +127,7 @@ OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     # spike ops (codegen standalone only)
     "threshold_spike":       frozenset({CODEGEN}),
     "mua_binning":           frozenset({CODEGEN}),
+    "unit_qc":               frozenset({CODEGEN}),
     # feature extraction (epoched — engine only)
     "extract_psd_bands":     frozenset({ENGINE}),
     "extract_csp":           frozenset({ENGINE}),
@@ -200,6 +201,7 @@ OPERATOR_EXECUTORS: Dict[str, frozenset[str]] = {
     "comb_filter":           frozenset({CODEGEN}),
     "mastoid_reference":     frozenset({CODEGEN}),
     "laplacian_ref":         frozenset({CODEGEN}),
+    "common_median_ref":     frozenset({CODEGEN}),
     "optical_density":       frozenset({CODEGEN}),
     "modified_beer_lambert": frozenset({CODEGEN}),
     "short_separation_regression": frozenset({CODEGEN}),
@@ -247,6 +249,7 @@ def runnable_operators() -> List[str]:
 # coverage). Policies read these instead of keeping their own lists.
 REFERENCE_OPS: frozenset[str] = frozenset({
     "car", "bipolar_ref", "reref_channels", "mastoid_reference", "laplacian_ref",
+    "common_median_ref",
 })
 # Steps that read EOG / ECG / EMG channels, so the data-only cleanup must
 # come after the last of them. detect_artifact_spans counts only for its
@@ -312,7 +315,8 @@ _SUBSTITUTES: Dict[str, Tuple[Tuple[str, ...], str]] = {
     # channel
     "set_channel_types": ((), "channel types come from the loader; no step needed"),
     # spike
-    "spike_sorting": (("threshold_spike",), ""),
+    "spike_sorting": (("common_median_ref", "threshold_spike", "unit_qc"),
+                      "spike sorting runs outside governance (use Kilosort/SpikeInterface); use common_median_ref before sorting, unit_qc after sorting, or threshold_spike + mua_binning for MUA"),
     "bin_spikes": (("mua_binning",), ""),
     "firing_rate": (("mua_binning",), ""),
     "no_op": ((), "remove the step"),

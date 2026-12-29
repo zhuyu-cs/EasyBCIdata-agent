@@ -66,11 +66,6 @@ def _cached_dir_listing(scan_dir: Path) -> Optional[List[Path]]:
     return entries
 
 
-def clear_dir_cache() -> None:
-    """Clear the directory listing cache (useful in tests or between sessions)."""
-    _dir_listing_cache.clear()
-
-
 def detect_sidecar_files(
     data_path: str,
     scan_parent: bool = True,

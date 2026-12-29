@@ -1,13 +1,12 @@
 """
 Platform adapters for the EasyBCI gateway.
 
-Only the API server adapter is used (serves WebUI backend).
+Only the API server adapter is used (serves WebUI/TUI backend).
 """
 
-from .base import BasePlatformAdapter, MessageEvent, SendResult
+from .base import BasePlatformAdapter, SendResult
 
 __all__ = [
     "BasePlatformAdapter",
-    "MessageEvent",
     "SendResult",
 ]

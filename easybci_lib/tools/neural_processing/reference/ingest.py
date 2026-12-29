@@ -84,9 +84,6 @@ def ingest_reference(
         "qc_metrics": {"bad_channels_count": rp.n_bad_channels},
         "source_kind": "reference_import",
         "reference_origin": f"{Path(reference_dir).name}/{rp.stem}",
-        # Persist gold reject keywords so reject_by_labels can excise labelled
-        # windows per recording (component-3 adaptive reuse). Previously parsed
-        # then dropped — the reason whole recordings were discarded instead.
         "reject_keywords": list(rp.reject_keywords or []),
         "adaptation_slots": skel.adaptation_slots,
         "qc_baselines": baselines,

@@ -37,7 +37,6 @@ from easybci_lib.tools.binary_extensions import BINARY_EXTENSIONS
 from easybci_agent.file_safety import (
     build_write_denied_paths,
     build_write_denied_prefixes,
-    get_safe_write_root as _shared_get_safe_write_root,
     is_write_denied as _shared_is_write_denied,
 )
 
@@ -72,17 +71,6 @@ def _strip_terminal_fence_leaks(text: str) -> str:
             continue
         cleaned_lines.append(cleaned)
     return "".join(cleaned_lines)
-
-
-def _get_safe_write_root() -> Optional[str]:
-    """Return the resolved EASYBCI_WRITE_SAFE_ROOT path, or None if unset.
-
-    When set, all write_file/patch operations are constrained to this
-    directory tree.  Writes outside it are denied even if the target is
-    not on the static deny list.  Opt-in hardening for gateway/messaging
-    deployments that should only touch a workspace checkout.
-    """
-    return _shared_get_safe_write_root()
 
 
 def _is_write_denied(path: str) -> bool:
@@ -120,13 +108,6 @@ class WriteResult:
     bytes_written: int = 0
     dirs_created: bool = False
     lint: Optional[Dict[str, Any]] = None
-    # Semantic diagnostics from the LSP layer, when applicable.  Kept in
-    # its own field (not folded into ``lint``) so the model and any
-    # downstream parsers can read syntax errors and semantic errors as
-    # separate signals.  ``None`` when LSP is disabled, when the file
-    # isn't in a git workspace, or when no diagnostics were introduced
-    # by this edit.
-    lsp_diagnostics: Optional[str] = None
     error: Optional[str] = None
     warning: Optional[str] = None
 
@@ -143,8 +124,6 @@ class PatchResult:
     files_created: List[str] = field(default_factory=list)
     files_deleted: List[str] = field(default_factory=list)
     lint: Optional[Dict[str, Any]] = None
-    # See :class:`WriteResult.lsp_diagnostics`.
-    lsp_diagnostics: Optional[str] = None
     error: Optional[str] = None
     
     def to_dict(self) -> dict:
@@ -159,8 +138,6 @@ class PatchResult:
             result["files_deleted"] = self.files_deleted
         if self.lint:
             result["lint"] = self.lint
-        if self.lsp_diagnostics:
-            result["lsp_diagnostics"] = self.lsp_diagnostics
         if self.error:
             result["error"] = self.error
         return result
@@ -943,35 +920,15 @@ class ShellFileOperations(FileOperations):
         #   1. The lint-delta layer (for in-process linters like ast.parse
         #      and json.loads) needs the previous content to compute the
         #      set of NEW lint errors introduced by this write.
-        #   2. The LSP layer needs pre/post content to build a line-shift
-        #      map — pre-existing diagnostics below the edit point shift
-        #      when lines are added/removed, and the shift map remaps
-        #      baseline diagnostics into post-edit coordinates so the
-        #      strict (range-aware) delta key matches.
-        #
-        # The set of extensions we capture pre_content for is therefore
-        # the UNION of in-process lint coverage and LSP coverage.  For
-        # extensions outside both sets (binaries, opaque formats),
-        # skipping the read keeps the hot path fast.
         ext = os.path.splitext(path)[1].lower()
         pre_content: Optional[str] = None
-        want_pre = ext in LINTERS_INPROC or self._lsp_handles_extension(ext)
-        if want_pre:
+        if ext in LINTERS_INPROC:
             # Best-effort read; failure (file missing, permission) leaves
-            # pre_content as None which makes both downstream consumers
-            # degrade gracefully (lint reports all errors; LSP skips the
-            # shift map).
+            # pre_content as None so lint reports all errors.
             read_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
             read_result = self._exec(read_cmd)
             if read_result.exit_code == 0 and read_result.stdout:
                 pre_content = read_result.stdout
-
-        # Snapshot LSP diagnostics for this file (best-effort) so the
-        # post-write LSP layer can return only diagnostics introduced
-        # by this specific edit.  Mirrors claude-code's
-        # ``beforeFileEdited`` pattern but wired to the local LSP
-        # rather than an external IDE.
-        self._snapshot_lsp_baseline(path)
 
         # Create parent directories
         parent = os.path.dirname(path)
@@ -1003,25 +960,10 @@ class ShellFileOperations(FileOperations):
         # Post-write lint with delta refinement.
         lint_result = self._check_lint_delta(path, pre_content=pre_content, post_content=content)
 
-        # Semantic diagnostics from the LSP layer — separate channel.
-        # Only fired when the syntax tier reported clean (no point asking
-        # an LSP for a file that won't even parse).  Pass pre/post
-        # content so the LSP layer can build a line-shift map and
-        # remap baseline diagnostics into post-edit coordinates.
-        # Best-effort: ``""`` is returned for any failure path.
-        lsp_diagnostics: Optional[str] = None
-        if lint_result.success or lint_result.skipped:
-            block = self._maybe_lsp_diagnostics(
-                path, pre_content=pre_content, post_content=content
-            )
-            if block:
-                lsp_diagnostics = block
-
         return WriteResult(
             bytes_written=bytes_written,
             dirs_created=dirs_created,
             lint=lint_result.to_dict() if lint_result else None,
-            lsp_diagnostics=lsp_diagnostics,
         )
     
     # =========================================================================
@@ -1118,13 +1060,6 @@ class ShellFileOperations(FileOperations):
             diff=diff,
             files_modified=[path],
             lint=lint_result.to_dict() if lint_result else None,
-            # Propagate the LSP diagnostics already captured by the
-            # internal ``write_file`` call.  Its baseline was the
-            # pre-patch content (taken at the start of write_file via
-            # ``_snapshot_lsp_baseline``) so the delta is correct for
-            # the patch as a whole.  Keep the field separate from the
-            # syntax-check ``lint`` so the agent can read both signals.
-            lsp_diagnostics=write_result.lsp_diagnostics,
         )
     
     def patch_v4a(self, patch_content: str) -> PatchResult:
@@ -1316,139 +1251,6 @@ class ShellFileOperations(FileOperations):
                 "(pre-existing errors filtered out):\n" + "\n".join(post_lines)
             )
         )
-
-    def _lsp_local_only(self) -> bool:
-        """Return True iff this FileOperations is wired to a local backend.
-
-        LSP servers run on the host process — they need access to the
-        files they're linting.  Remote/sandboxed backends (Docker,
-        Modal, SSH, Daytona) keep files inside the sandbox where the
-        host-side LSP server can't reach them, so we skip the LSP
-        path for those entirely.
-        """
-        env = getattr(self, "env", None)
-        if env is None:
-            # Defensive: some tests construct ShellFileOperations via
-            # ``__new__`` without going through ``__init__``, so
-            # ``self.env`` may be missing.  No env = no LSP path.
-            return False
-        try:
-            from easybci_lib.tools.environments.local import LocalEnvironment
-        except Exception:  # noqa: BLE001
-            return False
-        return isinstance(env, LocalEnvironment)
-
-    def _lsp_handles_extension(self, ext: str) -> bool:
-        """Return True iff some registered LSP server claims this extension.
-
-        Used to decide whether to capture pre-write content for the
-        line-shift map.  Capturing is cheap (one ``cat`` on the host)
-        but pointless if no LSP would ever look at the file.
-
-        Safe to call on remote backends — the registry is purely
-        in-process metadata; we still gate the actual LSP path on
-        :meth:`_lsp_local_only`.
-        """
-        if not ext:
-            return False
-        try:
-            from easybci_agent.lsp.servers import SERVERS
-        except Exception:  # noqa: BLE001
-            return False
-        ext_lower = ext.lower()
-        for srv in SERVERS:
-            if ext_lower in srv.extensions:
-                return True
-        return False
-
-    def _snapshot_lsp_baseline(self, path: str) -> None:
-        """Capture pre-edit LSP diagnostics so the post-write delta is correct.
-
-        Best-effort.  Silent on every failure path — LSP is an
-        enrichment layer and must never break a write.
-
-        Skipped entirely on non-local backends (Docker, Modal, SSH,
-        etc.) — the server can't see files inside the sandbox.
-        """
-        if not self._lsp_local_only():
-            return
-        try:
-            from easybci_agent.lsp import get_service
-            svc = get_service()
-        except Exception:  # noqa: BLE001
-            return
-        if svc is None:
-            return
-        try:
-            svc.snapshot_baseline(path)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _maybe_lsp_diagnostics(
-        self,
-        path: str,
-        *,
-        pre_content: Optional[str] = None,
-        post_content: Optional[str] = None,
-    ) -> str:
-        """Best-effort LSP semantic diagnostics for ``path``.
-
-        Returns a formatted ``<diagnostics>`` block, or empty string
-        when LSP is unavailable / disabled / produced no errors.
-
-        When both ``pre_content`` and ``post_content`` are provided,
-        a line-shift map is built and passed to the LSPService so
-        baseline diagnostics are remapped into post-edit coordinates
-        before the set-difference.  Without this, edits that delete
-        or insert lines surface every pre-existing diagnostic below
-        the edit point as "introduced by this edit".
-
-        Wraps everything in a try/except so a misbehaving LSP server
-        can't break a write.  This intentionally swallows all errors
-        — the calling tier already returned a clean syntax result, so
-        ``""`` here just means "no extra info to add".
-
-        Skipped entirely on non-local backends (Docker, Modal, SSH,
-        etc.) — same reasoning as ``_snapshot_lsp_baseline``.
-        """
-        if not self._lsp_local_only():
-            return ""
-        try:
-            from easybci_agent.lsp import get_service
-        except Exception:  # noqa: BLE001
-            return ""
-        try:
-            svc = get_service()
-        except Exception:  # noqa: BLE001
-            return ""
-        if svc is None or not svc.enabled_for(path):
-            return ""
-
-        # Build a line-shift map when we have both pre and post — it
-        # remaps baseline diagnostics into post-edit coordinates so
-        # the strict (range-aware) delta key matches correctly.
-        line_shift = None
-        if pre_content is not None and post_content is not None and pre_content != post_content:
-            try:
-                from easybci_agent.lsp.range_shift import build_line_shift
-                line_shift = build_line_shift(pre_content, post_content)
-            except Exception:  # noqa: BLE001
-                line_shift = None
-
-        try:
-            diagnostics = svc.get_diagnostics_sync(path, delta=True, line_shift=line_shift)
-        except Exception:  # noqa: BLE001
-            return ""
-        if not diagnostics:
-            return ""
-        try:
-            from easybci_agent.lsp.reporter import report_for_file, truncate
-            block = report_for_file(path, diagnostics)
-            if not block:
-                return ""
-            return truncate("LSP diagnostics introduced by this edit:\n" + block)
-        except Exception:  # noqa: BLE001
-            return ""
     
     # =========================================================================
     # SEARCH Implementation

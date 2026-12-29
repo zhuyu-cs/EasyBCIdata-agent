@@ -18,11 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
-import shlex
-import ssl
 import stat
-import sys
 import base64
 import hashlib
 import subprocess
@@ -33,17 +29,14 @@ import webbrowser
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlencode, urlparse
+from typing import Any, Dict, List, Optional
 
 import httpx
-import yaml
 
 from easybci_cli.config import get_easybci_home, get_config_path, read_raw_config
 from easybci_lib.constants import OPENROUTER_BASE_URL
-from easybci_lib.utils import atomic_replace, atomic_yaml_write, is_truthy_value
+from easybci_lib.utils import atomic_replace, atomic_yaml_write
 
 logger = logging.getLogger(__name__)
 
@@ -73,31 +66,7 @@ STEPFUN_STEP_PLAN_CN_BASE_URL = "https://api.stepfun.com/step_plan/v1"
 QWEN_OAUTH_CLIENT_ID = "f0304373b74a44d2b584a3fb70ca9e56"
 QWEN_OAUTH_TOKEN_URL = "https://chat.qwen.ai/api/v1/oauth2/token"
 QWEN_ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 120
-DEFAULT_SPOTIFY_ACCOUNTS_BASE_URL = "https://accounts.spotify.com"
-DEFAULT_SPOTIFY_API_BASE_URL = "https://api.spotify.com/v1"
-DEFAULT_SPOTIFY_REDIRECT_URI = "http://127.0.0.1:43827/spotify/callback"
-SPOTIFY_DOCS_URL = "https://docs.easybci.dev/features/spotify"
-SPOTIFY_DASHBOARD_URL = "https://developer.spotify.com/dashboard"
-SPOTIFY_ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 120
-DEFAULT_SPOTIFY_SCOPE = " ".join((
-    "user-modify-playback-state",
-    "user-read-playback-state",
-    "user-read-currently-playing",
-    "user-read-recently-played",
-    "playlist-read-private",
-    "playlist-read-collaborative",
-    "playlist-modify-public",
-    "playlist-modify-private",
-    "user-library-read",
-    "user-library-modify",
-))
-SERVICE_PROVIDER_NAMES: Dict[str, str] = {
-    "spotify": "Spotify",
-}
-
-# Google Gemini OAuth (google-gemini-cli provider, Cloud Code Assist backend)
-DEFAULT_GEMINI_CLOUDCODE_BASE_URL = "cloudcode-pa://google"
-GEMINI_OAUTH_ACCESS_TOKEN_REFRESH_SKEW_SECONDS = 60  # refresh 60s before expiry
+SERVICE_PROVIDER_NAMES: Dict[str, str] = {}
 
 # LM Studio's default no-auth mode still requires *some* non-empty bearer for
 # the API-key code paths (auxiliary_client, runtime resolver) to treat the
@@ -133,12 +102,6 @@ PROVIDER_REGISTRY: Dict[str, ProviderConfig] = {
         name="Qwen OAuth",
         auth_type="oauth_external",
         inference_base_url=DEFAULT_QWEN_BASE_URL,
-    ),
-    "google-gemini-cli": ProviderConfig(
-        id="google-gemini-cli",
-        name="Google Gemini (OAuth)",
-        auth_type="oauth_external",
-        inference_base_url=DEFAULT_GEMINI_CLOUDCODE_BASE_URL,
     ),
     "lmstudio": ProviderConfig(
         id="lmstudio",
@@ -456,7 +419,6 @@ def _resolve_kimi_base_url(api_key: str, default_url: str, env_override: str) ->
     return default_url
 
 
-
 _PLACEHOLDER_SECRET_VALUES = {
     "*",
     "**",
@@ -652,31 +614,6 @@ def format_auth_error(error: Exception) -> str:
         return f"{error} Please retry in a few seconds."
 
     return str(error)
-
-
-def _token_fingerprint(token: Any) -> Optional[str]:
-    """Return a short hash fingerprint for telemetry without leaking token bytes."""
-    if not isinstance(token, str):
-        return None
-    cleaned = token.strip()
-    if not cleaned:
-        return None
-    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
-
-
-def _oauth_trace_enabled() -> bool:
-    raw = os.getenv("EASYBCI_OAUTH_TRACE", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _oauth_trace(event: str, *, sequence_id: Optional[str] = None, **fields: Any) -> None:
-    if not _oauth_trace_enabled():
-        return
-    payload: Dict[str, Any] = {"event": event}
-    if sequence_id:
-        payload["sequence_id"] = sequence_id
-    payload.update(fields)
-    logger.info("oauth_trace %s", json.dumps(payload, sort_keys=True, ensure_ascii=False))
 
 
 # =============================================================================
@@ -935,22 +872,6 @@ def _save_provider_state(auth_store: Dict[str, Any], provider_id: str, state: Di
     auth_store["active_provider"] = provider_id
 
 
-def _store_provider_state(
-    auth_store: Dict[str, Any],
-    provider_id: str,
-    state: Dict[str, Any],
-    *,
-    set_active: bool = True,
-) -> None:
-    providers = auth_store.setdefault("providers", {})
-    if not isinstance(providers, dict):
-        auth_store["providers"] = {}
-        providers = auth_store["providers"]
-    providers[provider_id] = state
-    if set_active:
-        auth_store["active_provider"] = provider_id
-
-
 def is_known_auth_provider(provider_id: str) -> bool:
     normalized = (provider_id or "").strip().lower()
     return normalized in PROVIDER_REGISTRY or normalized in SERVICE_PROVIDER_NAMES
@@ -1128,9 +1049,6 @@ def is_provider_explicitly_configured(provider_id: str) -> bool:
     except Exception:
         pass
 
-    # 3. Check provider-specific env vars
-    # Exclude CLAUDE_CODE_OAUTH_TOKEN — it's set by Claude Code itself,
-    # not by the user explicitly configuring anthropic in EasyBCI.
     _IMPLICIT_ENV_VARS = {"CLAUDE_CODE_OAUTH_TOKEN"}
     pconfig = PROVIDER_REGISTRY.get(normalized)
     if pconfig and pconfig.auth_type == "api_key":
@@ -1260,7 +1178,7 @@ def resolve_provider(
         "claude": "anthropic", "claude-code": "anthropic",
         "aigateway": "ai-gateway", "vercel": "ai-gateway", "vercel-ai-gateway": "ai-gateway",
         "opencode": "opencode-zen", "zen": "opencode-zen",
-        "qwen-portal": "qwen-oauth", "qwen-cli": "qwen-oauth", "qwen-oauth": "qwen-oauth", "google-gemini-cli": "google-gemini-cli", "gemini-cli": "google-gemini-cli", "gemini-oauth": "google-gemini-cli",
+        "qwen-portal": "qwen-oauth", "qwen-cli": "qwen-oauth", "qwen-oauth": "qwen-oauth",
         "hf": "huggingface", "hugging-face": "huggingface", "huggingface-hub": "huggingface",
         "mimo": "xiaomi", "xiaomi-mimo": "xiaomi",
         "tencent": "tencent-tokenhub", "tokenhub": "tencent-tokenhub",
@@ -1338,64 +1256,12 @@ def resolve_provider(
             if has_usable_secret(os.getenv(env_var, "")):
                 return pid
 
-    # AWS Bedrock — detect via boto3 credential chain (IAM roles, SSO, env vars).
-    # This runs after API-key providers so explicit keys always win.
-    try:
-        from easybci_agent.bedrock_adapter import has_aws_credentials
-        if has_aws_credentials():
-            return "bedrock"
-    except ImportError:
-        pass  # boto3 not installed — skip Bedrock auto-detection
-
     raise AuthError(
         "No inference provider configured. Run 'easybci model' to choose a "
         "provider and model, or set an API key (OPENROUTER_API_KEY, "
         "OPENAI_API_KEY, etc.) in ~/.easybci/.env.",
         code="no_provider_configured",
     )
-
-
-# =============================================================================
-# Timestamp / TTL helpers
-# =============================================================================
-
-def _parse_iso_timestamp(value: Any) -> Optional[float]:
-    if not isinstance(value, str) or not value:
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except Exception:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.timestamp()
-
-
-def _is_expiring(expires_at_iso: Any, skew_seconds: int) -> bool:
-    expires_epoch = _parse_iso_timestamp(expires_at_iso)
-    if expires_epoch is None:
-        return True
-    return expires_epoch <= (time.time() + skew_seconds)
-
-
-def _coerce_ttl_seconds(expires_in: Any) -> int:
-    try:
-        ttl = int(expires_in)
-    except Exception:
-        ttl = 0
-    return max(0, ttl)
-
-
-def _optional_base_url(value: Any) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip().rstrip("/")
-    return cleaned if cleaned else None
 
 
 def _decode_jwt_claims(token: Any) -> Dict[str, Any]:
@@ -1409,7 +1275,6 @@ def _decode_jwt_claims(token: Any) -> Dict[str, Any]:
     except Exception:
         return {}
     return claims if isinstance(claims, dict) else {}
-
 
 
 def _qwen_cli_auth_path() -> Path:
@@ -1614,662 +1479,10 @@ def get_qwen_auth_status() -> Dict[str, Any]:
 # Actual HTTP traffic goes to https://cloudcode-pa.googleapis.com/v1internal:*.
 # =============================================================================
 
-def resolve_gemini_oauth_runtime_credentials(
-    *,
-    force_refresh: bool = False,
-) -> Dict[str, Any]:
-    """Resolve runtime OAuth creds for google-gemini-cli."""
-    try:
-        from easybci_agent.google_oauth import (
-            GoogleOAuthError,
-            _credentials_path,
-            get_valid_access_token,
-            load_credentials,
-        )
-    except ImportError as exc:
-        raise AuthError(
-            f"easybci_agent.google_oauth is not importable: {exc}",
-            provider="google-gemini-cli",
-            code="google_oauth_module_missing",
-        ) from exc
 
-    try:
-        access_token = get_valid_access_token(force_refresh=force_refresh)
-    except GoogleOAuthError as exc:
-        raise AuthError(
-            str(exc),
-            provider="google-gemini-cli",
-            code=exc.code,
-        ) from exc
-
-    creds = load_credentials()
-    base_url = DEFAULT_GEMINI_CLOUDCODE_BASE_URL
-    return {
-        "provider": "google-gemini-cli",
-        "base_url": base_url,
-        "api_key": access_token,
-        "source": "google-oauth",
-        "expires_at_ms": (creds.expires_ms if creds else None),
-        "auth_file": str(_credentials_path()),
-        "email": (creds.email if creds else "") or "",
-        "project_id": (creds.project_id if creds else "") or "",
-    }
-
-
-def get_gemini_oauth_auth_status() -> Dict[str, Any]:
-    """Return a status dict for `easybci auth list` / `easybci status`."""
-    try:
-        from easybci_agent.google_oauth import _credentials_path, load_credentials
-    except ImportError:
-        return {"logged_in": False, "error": "easybci_agent.google_oauth unavailable"}
-    auth_path = _credentials_path()
-    creds = load_credentials()
-    if creds is None or not creds.access_token:
-        return {
-            "logged_in": False,
-            "auth_file": str(auth_path),
-            "error": "not logged in",
-        }
-    return {
-        "logged_in": True,
-        "auth_file": str(auth_path),
-        "source": "google-oauth",
-        "api_key": creds.access_token,
-        "expires_at_ms": creds.expires_ms,
-        "email": creds.email,
-        "project_id": creds.project_id,
-    }
 # Spotify auth — PKCE tokens stored in ~/.easybci/auth.json
 # =============================================================================
 
-
-def _spotify_scope_list(raw_scope: Optional[str] = None) -> List[str]:
-    scope_text = (raw_scope or DEFAULT_SPOTIFY_SCOPE).strip()
-    scopes = [part for part in scope_text.split() if part]
-    seen: set[str] = set()
-    ordered: List[str] = []
-    for scope in scopes:
-        if scope not in seen:
-            seen.add(scope)
-            ordered.append(scope)
-    return ordered
-
-
-def _spotify_scope_string(raw_scope: Optional[str] = None) -> str:
-    return " ".join(_spotify_scope_list(raw_scope))
-
-
-def _spotify_client_id(
-    explicit: Optional[str] = None,
-    state: Optional[Dict[str, Any]] = None,
-) -> str:
-    from easybci_cli.config import get_env_value
-
-    candidates = (
-        explicit,
-        get_env_value("EASYBCI_SPOTIFY_CLIENT_ID"),
-        get_env_value("SPOTIFY_CLIENT_ID"),
-        state.get("client_id") if isinstance(state, dict) else None,
-    )
-    for candidate in candidates:
-        cleaned = str(candidate or "").strip()
-        if cleaned:
-            return cleaned
-    raise AuthError(
-        "Spotify client_id is required. Set EASYBCI_SPOTIFY_CLIENT_ID or pass --client-id.",
-        provider="spotify",
-        code="spotify_client_id_missing",
-    )
-
-
-def _spotify_redirect_uri(
-    explicit: Optional[str] = None,
-    state: Optional[Dict[str, Any]] = None,
-) -> str:
-    from easybci_cli.config import get_env_value
-
-    candidates = (
-        explicit,
-        get_env_value("EASYBCI_SPOTIFY_REDIRECT_URI"),
-        get_env_value("SPOTIFY_REDIRECT_URI"),
-        state.get("redirect_uri") if isinstance(state, dict) else None,
-        DEFAULT_SPOTIFY_REDIRECT_URI,
-    )
-    for candidate in candidates:
-        cleaned = str(candidate or "").strip()
-        if cleaned:
-            return cleaned
-    return DEFAULT_SPOTIFY_REDIRECT_URI
-
-
-def _spotify_api_base_url(state: Optional[Dict[str, Any]] = None) -> str:
-    from easybci_cli.config import get_env_value
-
-    candidates = (
-        get_env_value("EASYBCI_SPOTIFY_API_BASE_URL"),
-        state.get("api_base_url") if isinstance(state, dict) else None,
-        DEFAULT_SPOTIFY_API_BASE_URL,
-    )
-    for candidate in candidates:
-        cleaned = str(candidate or "").strip().rstrip("/")
-        if cleaned:
-            return cleaned
-    return DEFAULT_SPOTIFY_API_BASE_URL
-
-
-def _spotify_accounts_base_url(state: Optional[Dict[str, Any]] = None) -> str:
-    from easybci_cli.config import get_env_value
-
-    candidates = (
-        get_env_value("EASYBCI_SPOTIFY_ACCOUNTS_BASE_URL"),
-        state.get("accounts_base_url") if isinstance(state, dict) else None,
-        DEFAULT_SPOTIFY_ACCOUNTS_BASE_URL,
-    )
-    for candidate in candidates:
-        cleaned = str(candidate or "").strip().rstrip("/")
-        if cleaned:
-            return cleaned
-    return DEFAULT_SPOTIFY_ACCOUNTS_BASE_URL
-
-
-def _spotify_code_verifier(length: int = 64) -> str:
-    raw = base64.urlsafe_b64encode(os.urandom(length)).decode("ascii")
-    return raw.rstrip("=")[:128]
-
-
-def _spotify_code_challenge(code_verifier: str) -> str:
-    digest = hashlib.sha256(code_verifier.encode("utf-8")).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-
-
-def _spotify_build_authorize_url(
-    *,
-    client_id: str,
-    redirect_uri: str,
-    scope: str,
-    state: str,
-    code_challenge: str,
-    accounts_base_url: str,
-) -> str:
-    query = urlencode({
-        "client_id": client_id,
-        "response_type": "code",
-        "redirect_uri": redirect_uri,
-        "scope": scope,
-        "state": state,
-        "code_challenge_method": "S256",
-        "code_challenge": code_challenge,
-    })
-    return f"{accounts_base_url}/authorize?{query}"
-
-
-def _spotify_validate_redirect_uri(redirect_uri: str) -> tuple[str, int, str]:
-    parsed = urlparse(redirect_uri)
-    if parsed.scheme != "http":
-        raise AuthError(
-            "Spotify PKCE redirect_uri must use http://localhost or http://127.0.0.1.",
-            provider="spotify",
-            code="spotify_redirect_invalid",
-        )
-    host = parsed.hostname or ""
-    if host not in {"127.0.0.1", "localhost"}:
-        raise AuthError(
-            "Spotify PKCE redirect_uri must point to localhost or 127.0.0.1.",
-            provider="spotify",
-            code="spotify_redirect_invalid",
-        )
-    if not parsed.port:
-        raise AuthError(
-            "Spotify PKCE redirect_uri must include an explicit localhost port.",
-            provider="spotify",
-            code="spotify_redirect_invalid",
-        )
-    return host, parsed.port, parsed.path or "/"
-
-
-def _make_spotify_callback_handler(expected_path: str) -> tuple[type[BaseHTTPRequestHandler], dict[str, Any]]:
-    result: dict[str, Any] = {
-        "code": None,
-        "state": None,
-        "error": None,
-        "error_description": None,
-    }
-
-    class _SpotifyCallbackHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            if parsed.path != expected_path:
-                self.send_response(404)
-                self.end_headers()
-                self.wfile.write(b"Not found.")
-                return
-
-            params = parse_qs(parsed.query)
-            result["code"] = params.get("code", [None])[0]
-            result["state"] = params.get("state", [None])[0]
-            result["error"] = params.get("error", [None])[0]
-            result["error_description"] = params.get("error_description", [None])[0]
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            if result["error"]:
-                body = "<html><body><h1>Spotify authorization failed.</h1>You can close this tab.</body></html>"
-            else:
-                body = "<html><body><h1>Spotify authorization received.</h1>You can close this tab.</body></html>"
-            self.wfile.write(body.encode("utf-8"))
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
-            return
-
-    return _SpotifyCallbackHandler, result
-
-
-def _spotify_wait_for_callback(
-    redirect_uri: str,
-    *,
-    timeout_seconds: float = 180.0,
-) -> dict[str, Any]:
-    host, port, path = _spotify_validate_redirect_uri(redirect_uri)
-    handler_cls, result = _make_spotify_callback_handler(path)
-
-    class _ReuseHTTPServer(HTTPServer):
-        allow_reuse_address = True
-
-    try:
-        server = _ReuseHTTPServer((host, port), handler_cls)
-    except OSError as exc:
-        raise AuthError(
-            f"Could not bind Spotify callback server on {host}:{port}: {exc}",
-            provider="spotify",
-            code="spotify_callback_bind_failed",
-        ) from exc
-
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + max(5.0, timeout_seconds)
-    try:
-        while time.monotonic() < deadline:
-            if result["code"] or result["error"]:
-                return result
-            time.sleep(0.1)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=1.0)
-    raise AuthError(
-        "Spotify authorization timed out waiting for the local callback.",
-        provider="spotify",
-        code="spotify_callback_timeout",
-    )
-
-
-def _spotify_token_payload_to_state(
-    token_payload: Dict[str, Any],
-    *,
-    client_id: str,
-    redirect_uri: str,
-    requested_scope: str,
-    accounts_base_url: str,
-    api_base_url: str,
-    previous_state: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    now = datetime.now(timezone.utc)
-    expires_in = _coerce_ttl_seconds(token_payload.get("expires_in", 0))
-    expires_at = datetime.fromtimestamp(now.timestamp() + expires_in, tz=timezone.utc)
-    state = dict(previous_state or {})
-    state.update({
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "accounts_base_url": accounts_base_url,
-        "api_base_url": api_base_url,
-        "scope": requested_scope,
-        "granted_scope": str(token_payload.get("scope") or requested_scope).strip(),
-        "token_type": str(token_payload.get("token_type", "Bearer") or "Bearer").strip() or "Bearer",
-        "access_token": str(token_payload.get("access_token", "") or "").strip(),
-        "refresh_token": str(
-            token_payload.get("refresh_token")
-            or state.get("refresh_token")
-            or ""
-        ).strip(),
-        "obtained_at": now.isoformat(),
-        "expires_at": expires_at.isoformat(),
-        "expires_in": expires_in,
-        "auth_type": "oauth_pkce",
-    })
-    return state
-
-
-def _spotify_exchange_code_for_tokens(
-    *,
-    client_id: str,
-    code: str,
-    redirect_uri: str,
-    code_verifier: str,
-    accounts_base_url: str,
-    timeout_seconds: float = 20.0,
-) -> Dict[str, Any]:
-    try:
-        response = httpx.post(
-            f"{accounts_base_url}/api/token",
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={
-                "client_id": client_id,
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "code_verifier": code_verifier,
-            },
-            timeout=timeout_seconds,
-        )
-    except Exception as exc:
-        raise AuthError(
-            f"Spotify token exchange failed: {exc}",
-            provider="spotify",
-            code="spotify_token_exchange_failed",
-        ) from exc
-
-    if response.status_code >= 400:
-        detail = response.text.strip()
-        raise AuthError(
-            "Spotify token exchange failed."
-            + (f" Response: {detail}" if detail else ""),
-            provider="spotify",
-            code="spotify_token_exchange_failed",
-        )
-    payload = response.json()
-    if not isinstance(payload, dict) or not str(payload.get("access_token", "") or "").strip():
-        raise AuthError(
-            "Spotify token response did not include an access_token.",
-            provider="spotify",
-            code="spotify_token_exchange_invalid",
-        )
-    return payload
-
-
-def _refresh_spotify_oauth_state(
-    state: Dict[str, Any],
-    *,
-    timeout_seconds: float = 20.0,
-) -> Dict[str, Any]:
-    refresh_token = str(state.get("refresh_token", "") or "").strip()
-    if not refresh_token:
-        raise AuthError(
-            "Spotify refresh token missing. Run `easybci auth spotify` again.",
-            provider="spotify",
-            code="spotify_refresh_token_missing",
-            relogin_required=True,
-        )
-
-    client_id = _spotify_client_id(state=state)
-    accounts_base_url = _spotify_accounts_base_url(state)
-    try:
-        response = httpx.post(
-            f"{accounts_base_url}/api/token",
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-            },
-            timeout=timeout_seconds,
-        )
-    except Exception as exc:
-        raise AuthError(
-            f"Spotify token refresh failed: {exc}",
-            provider="spotify",
-            code="spotify_refresh_failed",
-        ) from exc
-
-    if response.status_code >= 400:
-        detail = response.text.strip()
-        raise AuthError(
-            "Spotify token refresh failed. Run `easybci auth spotify` again."
-            + (f" Response: {detail}" if detail else ""),
-            provider="spotify",
-            code="spotify_refresh_failed",
-            relogin_required=True,
-        )
-
-    payload = response.json()
-    if not isinstance(payload, dict) or not str(payload.get("access_token", "") or "").strip():
-        raise AuthError(
-            "Spotify refresh response did not include an access_token.",
-            provider="spotify",
-            code="spotify_refresh_invalid",
-            relogin_required=True,
-        )
-
-    return _spotify_token_payload_to_state(
-        payload,
-        client_id=client_id,
-        redirect_uri=_spotify_redirect_uri(state=state),
-        requested_scope=str(state.get("scope") or DEFAULT_SPOTIFY_SCOPE),
-        accounts_base_url=accounts_base_url,
-        api_base_url=_spotify_api_base_url(state),
-        previous_state=state,
-    )
-
-
-def resolve_spotify_runtime_credentials(
-    *,
-    force_refresh: bool = False,
-    refresh_if_expiring: bool = True,
-    refresh_skew_seconds: int = SPOTIFY_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
-) -> Dict[str, Any]:
-    with _auth_store_lock():
-        auth_store = _load_auth_store()
-        state = _load_provider_state(auth_store, "spotify")
-        if not state:
-            raise AuthError(
-                "Spotify is not authenticated. Run `easybci auth spotify` first.",
-                provider="spotify",
-                code="spotify_auth_missing",
-                relogin_required=True,
-            )
-
-        should_refresh = bool(force_refresh)
-        if not should_refresh and refresh_if_expiring:
-            should_refresh = _is_expiring(state.get("expires_at"), refresh_skew_seconds)
-        if should_refresh:
-            state = _refresh_spotify_oauth_state(state)
-            _store_provider_state(auth_store, "spotify", state, set_active=False)
-            _save_auth_store(auth_store)
-
-    access_token = str(state.get("access_token", "") or "").strip()
-    if not access_token:
-        raise AuthError(
-            "Spotify access token missing. Run `easybci auth spotify` again.",
-            provider="spotify",
-            code="spotify_access_token_missing",
-            relogin_required=True,
-        )
-
-    return {
-        "provider": "spotify",
-        "access_token": access_token,
-        "api_key": access_token,
-        "token_type": str(state.get("token_type", "Bearer") or "Bearer"),
-        "base_url": _spotify_api_base_url(state),
-        "scope": str(state.get("granted_scope") or state.get("scope") or "").strip(),
-        "client_id": _spotify_client_id(state=state),
-        "redirect_uri": _spotify_redirect_uri(state=state),
-        "expires_at": state.get("expires_at"),
-        "refresh_token": str(state.get("refresh_token", "") or "").strip(),
-    }
-
-
-def get_spotify_auth_status() -> Dict[str, Any]:
-    state = get_provider_auth_state("spotify")
-    if not state:
-        return {"logged_in": False}
-
-    expires_at = state.get("expires_at")
-    refresh_token = str(state.get("refresh_token", "") or "").strip()
-    return {
-        "logged_in": bool(refresh_token or not _is_expiring(expires_at, 0)),
-        "auth_type": state.get("auth_type", "oauth_pkce"),
-        "client_id": state.get("client_id"),
-        "redirect_uri": state.get("redirect_uri"),
-        "scope": state.get("granted_scope") or state.get("scope"),
-        "expires_at": expires_at,
-        "api_base_url": state.get("api_base_url"),
-        "has_refresh_token": bool(refresh_token),
-    }
-
-
-def _spotify_interactive_setup(redirect_uri_hint: str) -> str:
-    """Walk the user through creating a Spotify developer app, persist the
-    resulting client_id to ~/.easybci/.env, and return it.
-
-    Raises SystemExit if the user aborts or submits an empty value.
-    """
-    from easybci_cli.config import save_env_value
-
-    print()
-    print("=" * 70)
-    print("Spotify first-time setup")
-    print("=" * 70)
-    print()
-    print("Spotify requires every user to register their own lightweight")
-    print("developer app. This takes about two minutes and only has to be")
-    print("done once per machine.")
-    print()
-    print(f"Full guide: {SPOTIFY_DOCS_URL}")
-    print()
-    print("Steps:")
-    print(f"  1. Opening {SPOTIFY_DASHBOARD_URL} in your browser...")
-    print("  2. Click 'Create app' and fill in:")
-    print("       App name:     anything (e.g. easybci-agent)")
-    print("       Description:  anything")
-    print(f"       Redirect URI: {redirect_uri_hint}")
-    print("       API/SDK:      Web API")
-    print("  3. Agree to the terms, click Save.")
-    print("  4. Open the app's Settings page and copy the Client ID.")
-    print("  5. Paste it below.")
-    print()
-
-    if not _is_remote_session():
-        try:
-            webbrowser.open(SPOTIFY_DASHBOARD_URL)
-        except Exception:
-            pass
-
-    try:
-        raw = input("Spotify Client ID: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        raise SystemExit("Spotify setup cancelled.")
-
-    if not raw:
-        print()
-        print(f"No Client ID entered. See {SPOTIFY_DOCS_URL} for the full guide.")
-        raise SystemExit("Spotify setup cancelled: empty Client ID.")
-
-    # Persist so subsequent `easybci auth spotify` runs skip the wizard.
-    save_env_value("EASYBCI_SPOTIFY_CLIENT_ID", raw)
-    # Only persist the redirect URI if it's non-default, to avoid pinning
-    # users to a value the default might later change to.
-    if redirect_uri_hint and redirect_uri_hint != DEFAULT_SPOTIFY_REDIRECT_URI:
-        save_env_value("EASYBCI_SPOTIFY_REDIRECT_URI", redirect_uri_hint)
-
-    print()
-    print("Saved EASYBCI_SPOTIFY_CLIENT_ID to ~/.easybci/.env")
-    print()
-    return raw
-
-
-def login_spotify_command(args) -> None:
-    existing_state = get_provider_auth_state("spotify") or {}
-
-    # Interactive wizard: if no client_id is configured anywhere, walk the
-    # user through creating the Spotify developer app instead of crashing
-    # with "EASYBCI_SPOTIFY_CLIENT_ID is required".
-    explicit_client_id = getattr(args, "client_id", None)
-    try:
-        client_id = _spotify_client_id(explicit_client_id, existing_state)
-    except AuthError as exc:
-        if getattr(exc, "code", "") != "spotify_client_id_missing":
-            raise
-        client_id = _spotify_interactive_setup(
-            redirect_uri_hint=getattr(args, "redirect_uri", None) or DEFAULT_SPOTIFY_REDIRECT_URI,
-        )
-
-    redirect_uri = _spotify_redirect_uri(getattr(args, "redirect_uri", None), existing_state)
-    scope = _spotify_scope_string(getattr(args, "scope", None) or existing_state.get("scope"))
-    accounts_base_url = _spotify_accounts_base_url(existing_state)
-    api_base_url = _spotify_api_base_url(existing_state)
-    open_browser = not getattr(args, "no_browser", False)
-
-    code_verifier = _spotify_code_verifier()
-    code_challenge = _spotify_code_challenge(code_verifier)
-    state_nonce = uuid.uuid4().hex
-    authorize_url = _spotify_build_authorize_url(
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        scope=scope,
-        state=state_nonce,
-        code_challenge=code_challenge,
-        accounts_base_url=accounts_base_url,
-    )
-
-    print("Starting Spotify PKCE login...")
-    print(f"Client ID: {client_id}")
-    print(f"Redirect URI: {redirect_uri}")
-    print("Make sure this redirect URI is allow-listed in your Spotify app settings.")
-    print()
-    print("Open this URL to authorize EasyBCI:")
-    print(authorize_url)
-    print()
-    print(f"Full setup guide: {SPOTIFY_DOCS_URL}")
-    print()
-
-    if open_browser and not _is_remote_session():
-        try:
-            opened = webbrowser.open(authorize_url)
-        except Exception:
-            opened = False
-        if opened:
-            print("Browser opened for Spotify authorization.")
-        else:
-            print("Could not open the browser automatically; use the URL above.")
-
-    callback = _spotify_wait_for_callback(
-        redirect_uri,
-        timeout_seconds=float(getattr(args, "timeout", None) or 180.0),
-    )
-    if callback.get("error"):
-        detail = callback.get("error_description") or callback["error"]
-        raise SystemExit(f"Spotify authorization failed: {detail}")
-    if callback.get("state") != state_nonce:
-        raise SystemExit("Spotify authorization failed: state mismatch.")
-
-    token_payload = _spotify_exchange_code_for_tokens(
-        client_id=client_id,
-        code=str(callback.get("code") or ""),
-        redirect_uri=redirect_uri,
-        code_verifier=code_verifier,
-        accounts_base_url=accounts_base_url,
-        timeout_seconds=float(getattr(args, "timeout", None) or 20.0),
-    )
-    spotify_state = _spotify_token_payload_to_state(
-        token_payload,
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        requested_scope=scope,
-        accounts_base_url=accounts_base_url,
-        api_base_url=api_base_url,
-    )
-
-    with _auth_store_lock():
-        auth_store = _load_auth_store()
-        _store_provider_state(auth_store, "spotify", spotify_state, set_active=False)
-        saved_to = _save_auth_store(auth_store)
-
-    print("Spotify login successful!")
-    print(f"  Auth state: {saved_to}")
-    print("  Provider state saved under providers.spotify")
-    print(f"  Docs: {SPOTIFY_DOCS_URL}")
 
 # =============================================================================
 # SSH / remote session detection
@@ -2278,194 +1491,6 @@ def login_spotify_command(args) -> None:
 def _is_remote_session() -> bool:
     """Detect if running in an SSH session where webbrowser.open() won't work."""
     return bool(os.getenv("SSH_CLIENT") or os.getenv("SSH_TTY"))
-
-
-# =============================================================================
-
-# =============================================================================
-# TLS verification helper
-# =============================================================================
-
-def _default_verify() -> bool | ssl.SSLContext:
-    """Platform-aware default SSL verify for httpx clients.
-
-    On macOS with Homebrew Python, the system OpenSSL cannot locate the
-    system trust store and valid public certs fail verification. When
-    certifi is importable we pin its bundle explicitly; elsewhere we
-    defer to httpx's built-in default (certifi via its own dependency).
-    Mirrors the weixin fix in 3a0ec1d93.
-    """
-    if sys.platform == "darwin":
-        try:
-            import certifi
-            return ssl.create_default_context(cafile=certifi.where())
-        except ImportError:
-            pass
-    return True
-
-
-def _resolve_verify(
-    *,
-    insecure: Optional[bool] = None,
-    ca_bundle: Optional[str] = None,
-    auth_state: Optional[Dict[str, Any]] = None,
-) -> bool | ssl.SSLContext:
-    tls_state = auth_state.get("tls") if isinstance(auth_state, dict) else {}
-    tls_state = tls_state if isinstance(tls_state, dict) else {}
-
-    effective_insecure = (
-        is_truthy_value(insecure, default=False) if insecure is not None
-        else is_truthy_value(tls_state.get("insecure", False), default=False)
-    )
-    effective_ca = (
-        ca_bundle
-        or tls_state.get("ca_bundle")
-        or os.getenv("EASYBCI_CA_BUNDLE")
-        or os.getenv("SSL_CERT_FILE")
-        or os.getenv("REQUESTS_CA_BUNDLE")
-    )
-
-    if effective_insecure:
-        return False
-    if effective_ca:
-        ca_path = str(effective_ca)
-        if not os.path.isfile(ca_path):
-            logger.warning(
-                "CA bundle path does not exist: %s — falling back to default certificates",
-                ca_path,
-            )
-            return _default_verify()
-        return ssl.create_default_context(cafile=ca_path)
-    return _default_verify()
-
-
-# =============================================================================
-# OAuth Device Code Flow — generic, parameterized by provider
-# =============================================================================
-
-def _request_device_code(
-    client: httpx.Client,
-    portal_base_url: str,
-    client_id: str,
-    scope: Optional[str],
-) -> Dict[str, Any]:
-    """POST to the device code endpoint. Returns device_code, user_code, etc."""
-    response = client.post(
-        f"{portal_base_url}/api/oauth/device/code",
-        data={
-            "client_id": client_id,
-            **({"scope": scope} if scope else {}),
-        },
-    )
-    response.raise_for_status()
-    data = response.json()
-
-    required_fields = [
-        "device_code", "user_code", "verification_uri",
-        "verification_uri_complete", "expires_in", "interval",
-    ]
-    missing = [f for f in required_fields if f not in data]
-    if missing:
-        raise ValueError(f"Device code response missing fields: {', '.join(missing)}")
-    return data
-
-
-def _poll_for_token(
-    client: httpx.Client,
-    portal_base_url: str,
-    client_id: str,
-    device_code: str,
-    expires_in: int,
-    poll_interval: int,
-) -> Dict[str, Any]:
-    """Poll the token endpoint until the user approves or the code expires."""
-    deadline = time.monotonic() + max(1, expires_in)
-    current_interval = max(1, min(poll_interval, DEVICE_AUTH_POLL_INTERVAL_CAP_SECONDS))
-
-    while time.monotonic() < deadline:
-        response = client.post(
-            f"{portal_base_url}/api/oauth/token",
-            data={
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                "client_id": client_id,
-                "device_code": device_code,
-            },
-        )
-
-        if response.status_code == 200:
-            payload = response.json()
-            if "access_token" not in payload:
-                raise ValueError("Token response did not include access_token")
-            return payload
-
-        try:
-            error_payload = response.json()
-        except Exception:
-            response.raise_for_status()
-            raise RuntimeError("Token endpoint returned a non-JSON error response")
-
-        error_code = error_payload.get("error", "")
-        if error_code == "authorization_pending":
-            time.sleep(current_interval)
-            continue
-        if error_code == "slow_down":
-            current_interval = min(current_interval + 1, 30)
-            time.sleep(current_interval)
-            continue
-
-        description = error_payload.get("error_description") or "Unknown authentication error"
-        raise RuntimeError(f"{error_code}: {description}")
-
-    raise TimeoutError("Timed out waiting for device authorization")
-
-
-# =============================================================================
-# BCI Team Portal — REMOVED (stubs for backward compatibility)
-# =============================================================================
-
-
-def fetch_bci_team_models(
-    *,
-    api_key: Optional[str] = None,
-    base_url: Optional[str] = None,
-    timeout_seconds: float = 15.0,
-) -> List[str]:
-    """Stub — BCI Team Portal support has been removed. Returns empty list."""
-    return []
-
-
-def resolve_bci_team_access_token(
-    *,
-    timeout_seconds: float = 15.0,
-    auth_store: Optional[Dict[str, Any]] = None,
-) -> Optional[str]:
-    """Stub — BCI Team Portal support has been removed. Returns None."""
-    return None
-
-
-def resolve_bci_team_runtime_credentials(
-    *,
-    min_key_ttl_seconds: int = 300,
-    timeout_seconds: float = 15.0,
-    auth_store: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Stub — BCI Team Portal support has been removed. Returns empty dict."""
-    return {}
-
-
-def get_bci_team_auth_status() -> Dict[str, Any]:
-    """Stub — BCI Team Portal support has been removed."""
-    return {"logged_in": False, "provider": "bci_team"}
-
-
-def invalidate_bci_team_auth_status_cache() -> None:
-    """Stub — BCI Team Portal support has been removed. No-op."""
-    pass
-
-
-def persist_bci_team_credentials(state: Dict[str, Any], *, label: str = "") -> None:
-    """Stub — BCI Team Portal support has been removed. No-op."""
-    pass
 
 
 def get_api_key_provider_status(provider_id: str) -> Dict[str, Any]:
@@ -2499,47 +1524,17 @@ def get_api_key_provider_status(provider_id: str) -> Dict[str, Any]:
     }
 
 
-def get_external_process_provider_status(provider_id: str) -> Dict[str, Any]:
-    """Status snapshot for providers that run a local subprocess."""
-    pconfig = PROVIDER_REGISTRY.get(provider_id)
-    if not pconfig or pconfig.auth_type != "external_process":
-        return {"configured": False}
-
-    base_url = os.getenv(pconfig.base_url_env_var, "").strip() if pconfig.base_url_env_var else ""
-    if not base_url:
-        base_url = pconfig.inference_base_url
-
-    return {
-        "configured": bool(base_url),
-        "provider": provider_id,
-        "name": pconfig.name,
-        "base_url": base_url,
-        "logged_in": bool(base_url),
-    }
-
-
 def get_auth_status(provider_id: Optional[str] = None) -> Dict[str, Any]:
     """Generic auth status dispatcher."""
     target = provider_id or get_active_provider()
-    if target == "spotify":
-        return get_spotify_auth_status()
     if target == "qwen-oauth":
         return get_qwen_auth_status()
-    if target == "google-gemini-cli":
-        return get_gemini_oauth_auth_status()
     if target == "minimax-oauth":
         return get_minimax_oauth_auth_status()
     # API-key providers
     pconfig = PROVIDER_REGISTRY.get(target)
     if pconfig and pconfig.auth_type == "api_key":
         return get_api_key_provider_status(target)
-    # AWS SDK providers (Bedrock) — check via boto3 credential chain
-    if pconfig and pconfig.auth_type == "aws_sdk":
-        try:
-            from easybci_agent.bedrock_adapter import has_aws_credentials
-            return {"logged_in": has_aws_credentials(), "provider": target}
-        except ImportError:
-            return {"logged_in": False, "provider": target, "error": "boto3 not installed"}
     return {"logged_in": False}
 
 
@@ -3021,8 +2016,6 @@ def _minimax_poll_token(
     client: httpx.Client, *, portal_base_url: str, client_id: str,
     user_code: str, code_verifier: str, expired_in: int, interval_ms: Optional[int],
 ) -> Dict[str, Any]:
-    # OpenClaw treats expired_in as a unix-ms timestamp (Date.now() < expireTimeMs).
-    # Defensive parsing: if it's small enough to be a duration, treat as seconds.
     import time as _time
     now_ms = int(_time.time() * 1000)
     raw = int(expired_in)

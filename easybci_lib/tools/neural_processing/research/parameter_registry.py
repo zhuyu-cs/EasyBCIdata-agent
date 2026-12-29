@@ -79,19 +79,6 @@ class DefaultEntry:
 
 
 @dataclass(frozen=True)
-class EvidenceBundle:
-    """Returned by lookup_with_evidence — value + full origin metadata."""
-    value: Any
-    origin_citation: str
-    origin_url: Optional[str]
-    origin_doi: Optional[str]
-    origin_arxiv_id: Optional[str]
-    confidence_tier: str
-    last_verified: Optional[str]
-    notes: str
-
-
-@dataclass(frozen=True)
 class ParamEntry:
     operator: str
     parameter: str
@@ -263,33 +250,3 @@ def registry_version_hash() -> str:
     if _REGISTRY_CACHE is None:
         load_registry()
     return _REGISTRY_HASH or ""
-
-
-def lookup_with_evidence(
-    *,
-    operator: str,
-    parameter: str,
-    paradigm: str,
-    modality: str = "",
-) -> Optional[EvidenceBundle]:
-    """Return EvidenceBundle for (operator, parameter, paradigm).
-
-    Falls back to ``_default`` if paradigm-specific entry not present. Returns
-    None if operator or parameter is unknown.
-    """
-    entry = lookup(operator, parameter)
-    if entry is None:
-        return None
-    default = entry.get_default(modality=modality, paradigm=paradigm)
-    if default is None or default.value is None:
-        return None
-    return EvidenceBundle(
-        value=default.value,
-        origin_citation=default.origin_citation,
-        origin_url=default.origin_url,
-        origin_doi=default.origin_doi,
-        origin_arxiv_id=default.origin_arxiv_id,
-        confidence_tier=default.confidence_tier,
-        last_verified=default.last_verified,
-        notes=default.notes,
-    )

@@ -76,27 +76,6 @@ def _is_overly_broad_dir(resolved: str) -> bool:
     return False
 
 
-class SourceDataViolation(Exception):
-    """Raised when an operation would modify or delete protected source data."""
-
-    def __init__(self, path: str, operation: str = "write"):
-        self.path = path
-        self.operation = operation
-        try:
-            from easybci_agent.i18n import t
-            msg = t(
-                "source_guard.blocked_file_write",
-                path=path, operation=operation,
-            )
-        except Exception:
-            msg = (
-                f"BLOCKED: Source data is immutable. Cannot {operation} '{path}'. "
-                "This path is registered as original research data and cannot be "
-                "modified or deleted under any circumstances."
-            )
-        super().__init__(msg)
-
-
 def register_source_path(path: str, *, protect_parent: bool = True) -> None:
     """Register a file path as protected source data.
 
@@ -205,43 +184,6 @@ def is_source_data(path: str) -> bool:
 
     with _lock:
         return resolved in _protected_paths
-
-
-def is_source_data_or_parent(path: str) -> bool:
-    """Return True if path IS source data, or if a write to path could
-    destroy source data (e.g. truncating the parent directory, or writing
-    to the exact source file under a different access path).
-
-    This is stricter than ``is_source_data`` — use it for operations like
-    ``rm -rf`` on directories that might contain source data.
-    """
-    if not path:
-        return False
-    try:
-        resolved = os.path.realpath(os.path.expanduser(path))
-    except (OSError, ValueError):
-        resolved = path
-
-    with _lock:
-        if resolved in _protected_paths:
-            return True
-        resolved_with_sep = resolved + os.sep
-        for protected in _protected_paths:
-            if protected.startswith(resolved_with_sep):
-                return True
-    return False
-
-
-def assert_not_source_data(path: str, operation: str = "write") -> None:
-    """Raise SourceDataViolation if path is protected source data OR inside a
-    protected source directory.
-
-    Call this before any mutating operation on a path.
-    """
-    if is_source_data(path):
-        raise SourceDataViolation(path, operation)
-    if is_inside_protected_dir(path):
-        raise SourceDataViolation(path, operation)
 
 
 def check_output_path(output_path: str) -> Optional[str]:

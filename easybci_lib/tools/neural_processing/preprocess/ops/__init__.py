@@ -13,7 +13,7 @@ import ast
 import importlib
 import inspect
 
-OPS_INLINE_MODULES: tuple[str, ...] = ("_common", "channel", "artifact", "filter", "reference", "meg", "fnirs", "timeaxis")
+OPS_INLINE_MODULES: tuple[str, ...] = ("_common", "channel", "artifact", "filter", "reference", "meg", "fnirs", "timeaxis", "spike")
 
 
 def _tag(module_name: str) -> str:

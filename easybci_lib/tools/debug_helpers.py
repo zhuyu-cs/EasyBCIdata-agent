@@ -1,8 +1,7 @@
 """Shared debug session infrastructure for EasyBCI tools.
 
 Replaces the identical DEBUG_MODE / _log_debug_call / _save_debug_log /
-get_debug_session_info boilerplate previously duplicated across web_tools,
-vision_tools, and mixture_of_agents_tool.
+get_debug_session_info boilerplate previously duplicated across web_tools and vision_tools.
 
 Usage in a tool module:
 

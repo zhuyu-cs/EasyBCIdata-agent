@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import glob as _glob
 import os
-from typing import Dict, List, Sequence
+from typing import List, Sequence
 
 
 def _anchor_dir(pattern: str) -> str:
@@ -33,12 +33,6 @@ def _anchor_dir(pattern: str) -> str:
     if os.path.isfile(anchor):
         return os.path.dirname(anchor) or "."
     return anchor
-
-
-def _extensions(paths: Sequence[str]) -> List[str]:
-    """Lower-cased distinct extensions present in ``paths`` (e.g. ['.eeg'])."""
-    exts = {os.path.splitext(p)[1].lower() for p in paths if os.path.splitext(p)[1]}
-    return sorted(exts)
 
 
 def pattern_extensions(pattern: str) -> List[str]:
@@ -148,69 +142,3 @@ def enumerate_signal_inputs(
     # Lazy import keeps this module's top-level import cheap (loader pulls numpy).
     from easybci_lib.tools.neural_processing.io.loader import filter_signal_files
     return sorted(set(filter_signal_files(found)))
-
-
-def detect_uncovered_inputs(
-    pattern: str, matched: Sequence[str], scan_root: str | None = None
-) -> Dict[str, object]:
-    """Report same-extension files under a scan root that ``matched`` missed.
-
-    Parameters
-    ----------
-    pattern : str
-        The glob pattern passed to the batch tool.
-    matched : sequence of str
-        Paths the glob actually returned.
-    scan_root : str, optional
-        Directory to scan recursively for same-extension files. When given
-        (typically the source directory the user pointed at), this catches
-        *sibling-subtree* gaps — e.g. a ``A/NKT/EEG2100/*.EEG`` pattern that
-        silently ignores ``A/SEEG/NKT/EEG2100/*.EEG``. When omitted, defaults
-        to the pattern's fixed anchor directory, which catches only
-        *same-tree-deeper* gaps (a non-recursive ``dir/*.EEG`` missing
-        ``dir/sub/*.EEG``).
-
-    Returns
-    -------
-    dict with keys:
-        anchor       — the recursive scan root actually used
-        extensions   — the extensions considered (derived from ``matched``)
-        matched_count — len(matched)
-        uncovered    — sorted list of same-extension files not in ``matched``
-        gap_count    — len(uncovered)
-
-    When ``matched`` has no discernible extension (can't scope the scan safely),
-    returns a zero-gap report rather than guessing.
-    """
-    exts = _extensions(matched)
-    matched_norm = {os.path.abspath(p) for p in matched}
-    if not exts:
-        return {
-            "anchor": scan_root or _anchor_dir(pattern), "extensions": [],
-            "matched_count": len(matched), "uncovered": [], "gap_count": 0,
-        }
-
-    anchor = scan_root if scan_root else _anchor_dir(pattern)
-    uncovered: List[str] = []
-    for dirpath, _dirs, files in os.walk(anchor):
-        for name in files:
-            if os.path.splitext(name)[1].lower() not in exts:
-                continue
-            full = os.path.join(dirpath, name)
-            if os.path.abspath(full) not in matched_norm:
-                uncovered.append(full)
-
-    # Companion/sidecar files (e.g. NK .21E next to the .EEG signal) are not
-    # independent inputs — drop them so a coverage "gap" never re-introduces a
-    # sidecar the batch router would choke on. Lazy import keeps this module's
-    # top-level import cheap (loader.py pulls numpy).
-    from easybci_lib.tools.neural_processing.io.loader import filter_signal_files
-    uncovered = [u for u in filter_signal_files(uncovered)
-                 if os.path.abspath(u) not in matched_norm]
-
-    uncovered.sort()
-    return {
-        "anchor": anchor, "extensions": exts,
-        "matched_count": len(matched), "uncovered": uncovered,
-        "gap_count": len(uncovered),
-    }

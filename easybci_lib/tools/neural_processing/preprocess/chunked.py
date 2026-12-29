@@ -10,8 +10,7 @@ Neuropixels), this module provides:
 
 import logging
 import os
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict
 
 import numpy as np
 
@@ -134,132 +133,6 @@ def calculate_chunk_params(
         "overlap_seconds": _OVERLAP_SECONDS,
         "memory_per_chunk_mb": round(chunk_duration * memory_per_second_mb, 1),
     }
-
-
-def process_chunked(
-    data: np.ndarray,
-    frequency: float,
-    steps: List[str],
-    channels: Optional[List[str]] = None,
-    chunk_duration_s: float = 60.0,
-    overlap_s: float = _OVERLAP_SECONDS,
-    progress_callback=None,
-) -> Dict[str, Any]:
-    """Process large data in chunks with overlap-add for filter continuity.
-
-    Parameters
-    ----------
-    data : ndarray, shape (n_channels, n_samples)
-        Full continuous data array.
-    frequency : float
-        Sampling rate.
-    steps : list of str
-        Pipeline steps to apply.
-    channels : list of str, optional
-        Channel names.
-    chunk_duration_s : float
-        Duration of each processing chunk.
-    overlap_s : float
-        Overlap between chunks (for filter edge effects).
-    progress_callback : callable, optional
-        Called with (chunk_idx, n_chunks) for progress tracking.
-
-    Returns
-    -------
-    dict with processed "data", "frequency", "channels", "meta".
-    """
-    from easybci_lib.tools.neural_processing.preprocess.pipeline import preprocess
-
-    n_channels, n_samples = data.shape
-    chunk_samples = int(chunk_duration_s * frequency)
-    overlap_samples = int(overlap_s * frequency)
-
-    # Separate filter steps (need overlap-add) from non-filter steps
-    filter_steps, other_steps = _classify_steps(steps)
-
-    # For non-filter steps that don't need overlap, process full data
-    # For filter steps, use overlap-add
-    if not filter_steps:
-        # No filter steps — process normally
-        data_dict = {
-            "data": data,
-            "frequency": frequency,
-            "channels": channels or [f"Ch{i}" for i in range(n_channels)],
-            "meta": {},
-        }
-        return preprocess(data_dict, steps=steps)
-
-    # --- Chunked processing with overlap-add ---
-    output_chunks = []
-    chunk_start = 0
-    chunk_idx = 0
-    n_chunks = max(1, int(np.ceil(n_samples / chunk_samples)))
-
-    while chunk_start < n_samples:
-        chunk_end = min(chunk_start + chunk_samples, n_samples)
-
-        # Extended chunk with overlap on both sides
-        ext_start = max(0, chunk_start - overlap_samples)
-        ext_end = min(n_samples, chunk_end + overlap_samples)
-        chunk_data = data[:, ext_start:ext_end]
-
-        # Process this chunk through filter steps
-        chunk_dict = {
-            "data": chunk_data.copy(),
-            "frequency": frequency,
-            "channels": channels or [f"Ch{i}" for i in range(n_channels)],
-            "meta": {},
-        }
-        result = preprocess(chunk_dict, steps=filter_steps)
-        processed_chunk = result["data"]
-
-        # Trim overlap regions (keep only the valid center portion)
-        trim_start = chunk_start - ext_start
-        trim_end = trim_start + (chunk_end - chunk_start)
-        valid_chunk = processed_chunk[:, trim_start:trim_end]
-        output_chunks.append(valid_chunk)
-
-        if progress_callback:
-            progress_callback(chunk_idx, n_chunks)
-
-        chunk_start = chunk_end
-        chunk_idx += 1
-
-    # Concatenate processed chunks
-    processed_data = np.concatenate(output_chunks, axis=1)
-
-    # Apply non-filter steps on the full processed result
-    out_dict = {
-        "data": processed_data,
-        "frequency": frequency,
-        "channels": channels or [f"Ch{i}" for i in range(n_channels)],
-        "meta": {"chunked_processing": True, "n_chunks": chunk_idx},
-    }
-
-    if other_steps:
-        out_dict = preprocess(out_dict, steps=other_steps)
-
-    out_dict.setdefault("meta", {})["processing_mode"] = "chunked"
-    out_dict["meta"]["chunk_duration_s"] = chunk_duration_s
-    out_dict["meta"]["n_chunks_processed"] = chunk_idx
-
-    return out_dict
-
-
-_FILTER_STEP_NAMES = {"notch", "bandpass", "hilbert"}
-
-
-def _classify_steps(steps: List[str]) -> Tuple[List[str], List[str]]:
-    """Split steps into filter steps (need overlap-add) and others."""
-    filter_steps = []
-    other_steps = []
-    for step in steps:
-        name = step.split(":")[0]
-        if name in _FILTER_STEP_NAMES:
-            filter_steps.append(step)
-        else:
-            other_steps.append(step)
-    return filter_steps, other_steps
 
 
 def _get_available_memory_mb() -> float:

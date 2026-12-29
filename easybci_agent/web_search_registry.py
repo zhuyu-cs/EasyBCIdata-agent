@@ -44,13 +44,24 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import os
 import re
 import threading
 import time
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from easybci_agent.determinism import get_determinism_config
 from easybci_agent.web_search_provider import WebSearchProvider
+from easybci_agent.web_snapshot import (
+    WebSnapshotStore,
+    canonicalize_extract_outcome,
+    canonicalize_search_response,
+    record_touched_extract,
+    record_touched_search,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +105,7 @@ def register_provider(provider: WebSearchProvider) -> None:
     with _lock:
         existing = _providers.get(name)
         _providers[name] = provider
+        _verified_providers.discard(name)
     if existing is not None:
         logger.debug(
             "Web provider '%s' re-registered (was %r)",
@@ -394,11 +406,94 @@ _PERSISTENT_FAILURE_RE = re.compile(
 )
 _COOLDOWN_SECONDS = 1800.0
 _cooldown_until: Dict[str, float] = {}
+_default_cooldown_dict = _cooldown_until
+_cooldown_disk_loaded = False
+_verified_providers: Set[str] = set()
+_probe_locks: Dict[str, threading.Lock] = {}
 
 _NO_PROVIDER_ERROR = (
     "No web {capability} provider configured. Set EXA_API_KEY or "
     "TAVILY_API_KEY (check with `easybci doctor websearch`)."
 )
+
+
+def _cooldown_file_path() -> Optional[Path]:
+    """Path to persisted cross-session provider cooldown state."""
+    try:
+        from easybci_lib.constants import get_easybci_home
+
+        return get_easybci_home() / "web_provider_cooldown.json"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ensure_cooldowns_loaded_locked(now: float) -> None:
+    """Lazy-load persisted provider cooldowns once into the default dict.
+
+    Skipped when tests monkeypatch ``_cooldown_until`` to an isolated dict.
+    """
+    global _cooldown_disk_loaded
+    if _cooldown_disk_loaded or _cooldown_until is not _default_cooldown_dict:
+        return
+    _cooldown_disk_loaded = True
+    path = _cooldown_file_path()
+    if path is None or not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for name, until in data.items():
+                if (
+                    isinstance(name, str)
+                    and isinstance(until, (int, float))
+                    and float(until) > now
+                ):
+                    _cooldown_until[name] = float(until)
+    except Exception as exc:  # noqa: BLE001 — unreadable state must never break dispatch
+        logger.debug("Could not load web provider cooldowns from %s: %s", path, exc)
+
+
+def _persist_cooldowns(snapshot: Dict[str, float]) -> None:
+    """Best-effort atomic write of active cooldowns to disk."""
+    path = _cooldown_file_path()
+    if path is None:
+        return
+    now = time.time()
+    active = {k: v for k, v in snapshot.items() if v > now}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not active:
+            path.unlink(missing_ok=True)
+            return
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(active, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not persist web provider cooldowns to %s: %s", path, exc)
+
+
+def _get_probe_lock(name: str) -> threading.Lock:
+    with _lock:
+        lock = _probe_locks.get(name)
+        if lock is None:
+            lock = threading.Lock()
+            _probe_locks[name] = lock
+        return lock
+
+
+def _is_cooled_locked(name: str, now: float) -> bool:
+    until = _cooldown_until.get(name, 0.0)
+    if until > now:
+        return True
+    if name in _cooldown_until:
+        _cooldown_until.pop(name, None)
+    return False
+
+
+def _has_non_cooled_fallback_locked(
+    remaining: List[WebSearchProvider], now: float
+) -> bool:
+    return any(not _is_cooled_locked(p.name, now) for p in remaining)
 
 
 def _is_available(provider: WebSearchProvider) -> bool:
@@ -423,8 +518,9 @@ def failover_providers(capability: str) -> List[WebSearchProvider]:
         _read_config_key("web", f"{capability}_backend")
         or _read_config_key("web", "backend")
     )
-    now = time.monotonic()
+    now = time.time()
     with _lock:
+        _ensure_cooldowns_loaded_locked(now)
         snapshot = dict(_providers)
         cooling = {name for name, until in _cooldown_until.items() if until > now}
     rank = {name: i for i, name in enumerate(_LEGACY_PREFERENCE)}
@@ -446,44 +542,135 @@ def failover_providers(capability: str) -> List[WebSearchProvider]:
 
 def _record_outcome(name: str, error: Optional[str]) -> None:
     """Clear *name*'s cooldown on success; start one on a persistent failure."""
+    now = time.time()
+    persist_snapshot: Optional[Dict[str, float]] = None
+    newly = False
     with _lock:
+        _ensure_cooldowns_loaded_locked(now)
         if error is None:
-            _cooldown_until.pop(name, None)
-            return
-        if not _PERSISTENT_FAILURE_RE.search(error):
-            return
-        newly = _cooldown_until.get(name, 0.0) <= time.monotonic()
-        _cooldown_until[name] = time.monotonic() + _COOLDOWN_SECONDS
-    if newly:
-        logger.warning(
+            _verified_providers.add(name)
+            removed = _cooldown_until.pop(name, None) is not None
+            if removed and _cooldown_until is _default_cooldown_dict:
+                persist_snapshot = dict(_cooldown_until)
+        else:
+            _verified_providers.discard(name)
+            if _PERSISTENT_FAILURE_RE.search(error):
+                newly = _cooldown_until.get(name, 0.0) <= now
+                _cooldown_until[name] = now + _COOLDOWN_SECONDS
+                if _cooldown_until is _default_cooldown_dict:
+                    persist_snapshot = dict(_cooldown_until)
+    if persist_snapshot is not None:
+        _persist_cooldowns(persist_snapshot)
+    if newly and error is not None:
+        first_line = error.splitlines()[0].strip() if error else error
+        logger.info(
             "Web provider %s failed with a quota/auth error; trying it last for "
-            "%d min: %s", name, int(_COOLDOWN_SECONDS // 60), error[:200],
+            "%d min: %s", name, int(_COOLDOWN_SECONDS // 60), first_line[:200],
         )
 
 
 def search_with_failover(query: str, limit: int = 5) -> Dict[str, Any]:
-    """Search with the first provider that succeeds.
+    """Search with the first provider that succeeds, honoring determinism web_mode.
 
     Returns the provider's response plus ``provider`` (who answered) and,
     when earlier providers failed, ``failed_providers``. When every provider
     fails: ``{"success": False, "error": "<name>: <error>; ...",
     "failed_providers": [...]}``. Never raises.
     """
+    det = get_determinism_config()
+    mode = det.web_mode
+    if mode in ("frozen", "off"):
+        return {
+            "success": False,
+            "error": f"Web search disabled (web_mode={mode})",
+            "web_mode": mode,
+        }
+
+    store: Optional[WebSnapshotStore] = None
+    if mode in ("record", "replay"):
+        store = WebSnapshotStore()
+        cached = store.get_search(query, limit)
+        if cached is not None:
+            out = canonicalize_search_response(cached)
+            out["from_snapshot"] = True
+            out["web_mode"] = mode
+            record_touched_search(query, limit, out)
+            return out
+        if mode == "replay":
+            return {
+                "success": False,
+                "error": f"Web snapshot miss in replay mode for query: {query[:120]}",
+                "snapshot_miss": True,
+                "web_mode": mode,
+            }
+
     providers = failover_providers("search")
     if not providers:
         return {"success": False, "error": _NO_PROVIDER_ERROR.format(capability="search")}
     failures: List[Dict[str, str]] = []
-    for provider in providers:
-        try:
-            response = provider.search(query, limit)
-        except Exception as exc:  # noqa: BLE001 — move on to the next provider
-            response = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    for idx, provider in enumerate(providers):
+        remaining = providers[idx + 1:]
+
+        def _invoke_search(p: WebSearchProvider = provider) -> Any:
+            try:
+                return p.search(query, limit)
+            except Exception as exc:  # noqa: BLE001 — move on to the next provider
+                return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        with _lock:
+            now = time.time()
+            _ensure_cooldowns_loaded_locked(now)
+            needs_probe = (
+                provider.name not in _verified_providers
+                and not _is_cooled_locked(provider.name, now)
+                and _has_non_cooled_fallback_locked(remaining, now)
+            )
+
+        response: Any = None
+        recorded_in_probe = False
+        if needs_probe:
+            with _get_probe_lock(provider.name):
+                with _lock:
+                    now = time.time()
+                    if (
+                        _is_cooled_locked(provider.name, now)
+                        and _has_non_cooled_fallback_locked(remaining, now)
+                    ):
+                        # Another concurrent caller just probed and cooled this provider.
+                        continue
+                    already_verified = provider.name in _verified_providers
+                if not already_verified:
+                    response = _invoke_search()
+                    if isinstance(response, dict) and response.get("success"):
+                        _record_outcome(provider.name, None)
+                    else:
+                        err = (
+                            str(response.get("error") or "unknown error")
+                            if isinstance(response, dict)
+                            else f"unexpected response {type(response).__name__}"
+                        )
+                        if err == "Interrupted":
+                            return {"success": False, "error": "Interrupted"}
+                        _record_outcome(provider.name, err)
+                        failures.append({"provider": provider.name, "error": err[:300]})
+                        continue
+                    recorded_in_probe = True
+            if not recorded_in_probe:
+                response = _invoke_search()
+        else:
+            response = _invoke_search()
+
         if isinstance(response, dict) and response.get("success"):
-            _record_outcome(provider.name, None)
-            out = dict(response)
+            if not recorded_in_probe:
+                _record_outcome(provider.name, None)
+            out = canonicalize_search_response(response)
             out["provider"] = provider.name
+            out["web_mode"] = mode
             if failures:
                 out["failed_providers"] = failures
+            if store is not None and mode == "record":
+                store.put_search(query, limit, out)
+            record_touched_search(query, limit, out)
             return out
         if isinstance(response, dict):
             error = str(response.get("error") or "unknown error")
@@ -493,9 +680,11 @@ def search_with_failover(query: str, limit: int = 5) -> Dict[str, Any]:
             return {"success": False, "error": "Interrupted"}
         _record_outcome(provider.name, error)
         failures.append({"provider": provider.name, "error": error[:300]})
+    joined = "; ".join(f"{f['provider']}: {f['error']}" for f in failures)
+    logger.warning("All web search providers failed: %s", joined[:300])
     return {
         "success": False,
-        "error": "; ".join(f"{f['provider']}: {f['error']}" for f in failures),
+        "error": joined,
         "failed_providers": failures,
     }
 
@@ -519,6 +708,38 @@ def extract_with_failover(urls: List[str], **kwargs: Any) -> Dict[str, Any]:
     Async ``extract()`` implementations run under :func:`asyncio.run`, so
     call this from a thread without a running event loop.
     """
+    det = get_determinism_config()
+    mode = det.web_mode
+    fmt = kwargs.get("format")
+    if mode in ("frozen", "off"):
+        return {
+            "provider": None,
+            "results": [],
+            "failed_providers": [],
+            "error": f"Web extract disabled (web_mode={mode})",
+            "web_mode": mode,
+        }
+
+    store: Optional[WebSnapshotStore] = None
+    if mode in ("record", "replay"):
+        store = WebSnapshotStore()
+        cached = store.get_extract(urls, fmt=fmt)
+        if cached is not None:
+            out = canonicalize_extract_outcome(cached)
+            out["from_snapshot"] = True
+            out["web_mode"] = mode
+            record_touched_extract(urls, out, fmt=fmt)
+            return out
+        if mode == "replay":
+            return {
+                "provider": None,
+                "results": [],
+                "failed_providers": [],
+                "error": "Web extract snapshot miss in replay mode",
+                "snapshot_miss": True,
+                "web_mode": mode,
+            }
+
     providers = failover_providers("extract")
     if not providers:
         return {
@@ -527,25 +748,78 @@ def extract_with_failover(urls: List[str], **kwargs: Any) -> Dict[str, Any]:
         }
     failures: List[Dict[str, str]] = []
     results: Any = []
-    for provider in providers:
-        try:
-            if inspect.iscoroutinefunction(provider.extract):
-                results = asyncio.run(provider.extract(urls, **kwargs))
-            else:
-                results = provider.extract(urls, **kwargs)
-            error = _batch_error(results)
-        except Exception as exc:  # noqa: BLE001 — move on to the next provider
-            error = f"{type(exc).__name__}: {exc}"
-            results = [
-                {"url": u, "title": "", "content": "", "error": f"{provider.name}: {error}"}
-                for u in urls
-            ]
+    for idx, provider in enumerate(providers):
+        remaining = providers[idx + 1:]
+
+        def _invoke_extract(p: WebSearchProvider = provider) -> Tuple[Any, Optional[str]]:
+            try:
+                if inspect.iscoroutinefunction(p.extract):
+                    res = asyncio.run(p.extract(urls, **kwargs))
+                else:
+                    res = p.extract(urls, **kwargs)
+                return res, _batch_error(res)
+            except Exception as exc:  # noqa: BLE001 — move on to the next provider
+                err = f"{type(exc).__name__}: {exc}"
+                res = [
+                    {"url": u, "title": "", "content": "", "error": f"{p.name}: {err}"}
+                    for u in urls
+                ]
+                return res, err
+
+        with _lock:
+            now = time.time()
+            _ensure_cooldowns_loaded_locked(now)
+            needs_probe = (
+                provider.name not in _verified_providers
+                and not _is_cooled_locked(provider.name, now)
+                and _has_non_cooled_fallback_locked(remaining, now)
+            )
+
+        error: Optional[str] = None
+        recorded_in_probe = False
+        if needs_probe:
+            with _get_probe_lock(provider.name):
+                with _lock:
+                    now = time.time()
+                    if (
+                        _is_cooled_locked(provider.name, now)
+                        and _has_non_cooled_fallback_locked(remaining, now)
+                    ):
+                        continue
+                    already_verified = provider.name in _verified_providers
+                if not already_verified:
+                    results, error = _invoke_extract()
+                    if error == "Interrupted":
+                        return {
+                            "provider": provider.name,
+                            "results": results,
+                            "failed_providers": failures,
+                        }
+                    _record_outcome(provider.name, error)
+                    recorded_in_probe = True
+            if not recorded_in_probe:
+                results, error = _invoke_extract()
+        else:
+            results, error = _invoke_extract()
+
         if error == "Interrupted":
             return {"provider": provider.name, "results": results, "failed_providers": failures}
-        _record_outcome(provider.name, error)
+        if not recorded_in_probe:
+            _record_outcome(provider.name, error)
         if error is None:
-            return {"provider": provider.name, "results": results, "failed_providers": failures}
+            out = canonicalize_extract_outcome({
+                "provider": provider.name,
+                "results": results,
+                "failed_providers": failures,
+                "web_mode": mode,
+            })
+            if store is not None and mode == "record":
+                store.put_extract(urls, out, fmt=fmt)
+            record_touched_extract(urls, out, fmt=fmt)
+            return out
         failures.append({"provider": provider.name, "error": error[:300]})
+    joined = "; ".join(f"{f['provider']}: {f['error']}" for f in failures)
+    logger.warning("All web extract providers failed: %s", joined[:300])
     return {"provider": providers[-1].name, "results": results, "failed_providers": failures}
 
 
@@ -576,6 +850,10 @@ def get_active_crawl_provider() -> Optional[WebSearchProvider]:
 
 def _reset_for_tests() -> None:
     """Clear the registry and provider cooldowns. **Test-only.**"""
+    global _cooldown_disk_loaded
     with _lock:
         _providers.clear()
         _cooldown_until.clear()
+        _verified_providers.clear()
+        _probe_locks.clear()
+        _cooldown_disk_loaded = False

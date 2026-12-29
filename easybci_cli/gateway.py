@@ -167,7 +167,8 @@ def probe_running_gateway(port: int, timeout: float = 1.0) -> Optional[GatewayPr
 
     probe = GatewayProbe(port=port)
     try:
-        with urllib.request.urlopen(
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(
             f"http://127.0.0.1:{port}/health/detailed", timeout=timeout
         ) as r:
             payload = _json.loads(r.read().decode("utf-8"))
@@ -220,12 +221,3 @@ def gateway_command(*args, **kwargs):
 
 def get_service_name(*args, **kwargs):
     return "easybci-gateway"
-
-
-def kill_gateway_processes(*args, **kwargs):
-    pass
-
-
-def find_gateway_pids(*args, **kwargs) -> List[int]:
-    snap = get_gateway_runtime_snapshot()
-    return snap.gateway_pids

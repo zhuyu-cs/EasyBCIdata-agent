@@ -63,19 +63,6 @@ _NEEDS_DIFFERENT_CREDS: Dict[str, str] = {
     "skills_hub": "uses function-calling tool schemas; a tool-capable model may differ from main",
 }
 
-# Known vision-capable model name patterns, ordered from MOST PREFERRED
-# (top of list) to least preferred. Used to scan a provider's
-# /v1/models response and suggest a candidate for auxiliary.vision.model
-# when the main provider has multimodal SKUs available.
-#
-# Within a pattern, the suggester prefers the SHORTEST model id (often
-# the smallest variant — e.g. ``qwen3-vl-8b-instruct`` over
-# ``qwen3-vl-235b-a22b-thinking``), which also aligns with the "weaker
-# is better for testing" preference.
-#
-# Patterns are deliberately specific (e.g. ``qwen-vl-max`` instead of
-# bare ``vl`` or ``minimax-vl`` instead of ``minimax-m``) so plain
-# text-only chat models don't get suggested as vision backends.
 _VISION_MODEL_PATTERNS: Tuple[str, ...] = (
     # Tier 1 — preferred: open-source / mid-tier (latest first within family)
     "qwen3-vl", "qwen2.5-vl", "qwen2-vl", "qwen-vl-max",
@@ -357,7 +344,6 @@ def _interactive_vision_picker(
                 provider = main["provider"] or "custom"
                 return provider, candidates[idx - 1]
         print(f"  ↳ '{raw}' is not a valid choice. Try again or 's' to skip.")
-
 
 
 def _sync_aux_and_delegation(cfg, main: Dict[str, str]) -> Tuple[int, int, List[str]]:

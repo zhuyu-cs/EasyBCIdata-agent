@@ -280,10 +280,30 @@ def _load_input(path, target_hz=None):
             except Exception:
                 _mm_v = None
             _data_arr = _mm_v.T if _mm_v is not None else np.asarray(_dset_v[:]).T.astype(np.float32)
+            _ch_names_v = None
             try:
-                _df = _nwb.electrodes.to_dataframe()
-                _ch_names_v = list(_df["channel_name"]) if "channel_name" in _df.columns else ["Ch{}".format(i) for i in range(_data_arr.shape[0])]
+                if _nwb.electrodes is not None:
+                    _df = _nwb.electrodes.to_dataframe()
+                    if "channel_name" in _df.columns:
+                        _ch_names_v = list(_df["channel_name"])
             except Exception:
+                _ch_names_v = None
+            if _ch_names_v is None:
+                try:
+                    import json as _json_nwb
+                    _prov_s = _nwb.scratch.get("easybci_provenance")
+                    if _prov_s is not None:
+                        _raw_v = _prov_s.data if hasattr(_prov_s, "data") else _prov_s
+                        if hasattr(_raw_v, "shape") and getattr(_raw_v, "shape", None) == ():
+                            _raw_v = _raw_v[()]
+                        if isinstance(_raw_v, (bytes, bytearray)):
+                            _raw_v = _raw_v.decode("utf-8")
+                        _prov_d = _json_nwb.loads(str(_raw_v))
+                        if isinstance(_prov_d, dict) and isinstance(_prov_d.get("channel_names"), list):
+                            _ch_names_v = [str(c) for c in _prov_d["channel_names"]]
+                except Exception:
+                    _ch_names_v = None
+            if _ch_names_v is None or len(_ch_names_v) != _data_arr.shape[0]:
                 _ch_names_v = ["Ch{}".format(i) for i in range(_data_arr.shape[0])]
         return {"data": _data_arr, "frequency": _fs, "channels": _ch_names_v, "meta": {"format": "nwb", "source_file": str(p)}}
     raise ValueError("Unsupported input format: {}".format(p))

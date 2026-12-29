@@ -402,74 +402,6 @@ class ExperienceStore:
             "n_negative_lessons": len(lessons),
         }
 
-    def distill_knowledge(
-        self, modality: Optional[str] = None, paradigm: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """Extract actionable knowledge from accumulated records.
-
-        Returns patterns like:
-        - Most common successful pipeline sequences
-        - Most common failure modes and their fixes
-        - Steps that frequently get added during retries
-        - Parameter values that work best for this data type
-        """
-        records = self.load_records(modality=modality, paradigm=paradigm, limit=500)
-        if len(records) < 3:
-            return {"insufficient_data": True, "n_records": len(records)}
-
-        # Most common successful pipelines
-        successful_pipelines = []
-        retry_patterns = {}
-        step_frequency = {}
-
-        for rec in records:
-            final_steps = rec.get("pipeline", {}).get("final", [])
-            outcome = rec.get("outcome", {})
-
-            if outcome.get("success"):
-                steps_key = " → ".join(final_steps)
-                successful_pipelines.append(steps_key)
-
-            # Track which steps get added during retries
-            added = rec.get("pipeline", {}).get("added", [])
-            for step in added:
-                step_name = step.split(":")[0]
-                retry_patterns[step_name] = retry_patterns.get(step_name, 0) + 1
-
-            for step in final_steps:
-                step_name = step.split(":")[0]
-                step_frequency[step_name] = step_frequency.get(step_name, 0) + 1
-
-        # Find most common pipelines
-        from collections import Counter
-        pipeline_counts = Counter(successful_pipelines)
-        top_pipelines = pipeline_counts.most_common(5)
-
-        # Common retry additions
-        top_retry_steps = sorted(retry_patterns.items(), key=lambda x: x[1], reverse=True)[:5]
-
-        # QC failure patterns
-        qc_issues_freq = {}
-        for rec in records:
-            for issue in rec.get("qc", {}).get("issues", []):
-                qc_issues_freq[issue] = qc_issues_freq.get(issue, 0) + 1
-        top_qc_issues = sorted(qc_issues_freq.items(), key=lambda x: x[1], reverse=True)[:5]
-
-        return {
-            "n_records_analyzed": len(records),
-            "top_successful_pipelines": [
-                {"pipeline": p, "count": c} for p, c in top_pipelines
-            ],
-            "common_retry_additions": [
-                {"step": s, "count": c} for s, c in top_retry_steps
-            ],
-            "common_qc_issues": [
-                {"issue": i, "count": c} for i, c in top_qc_issues
-            ],
-            "step_usage_frequency": dict(sorted(step_frequency.items(), key=lambda x: x[1], reverse=True)[:10]),
-            "negative_lessons": self.get_negative_lessons(modality=modality, paradigm=paradigm),
-        }
-
     def _append_lessons(self, lessons: List[str], record: ProcessingRecord) -> None:
         """Persist negative lessons with context."""
         existing = []
@@ -588,7 +520,6 @@ def _extract_negative_lessons(record: ProcessingRecord) -> List[str]:
     """Identify negative lessons from a processing record."""
     lessons = []
 
-    # Lesson: step was removed because it caused problems
     for step in record.steps_removed:
         step_name = step.split(":")[0]
         lessons.append(

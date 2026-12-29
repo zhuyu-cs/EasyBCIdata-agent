@@ -26,11 +26,10 @@ import re
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed, BrokenExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from easybci_lib.tools.neural_processing.preprocess.memory_strategy import (
     compute_execution_strategy,
-    format_strategy_report,
 )
 
 MAX_WORKERS_HARD_LIMIT = 8
@@ -52,15 +51,6 @@ def _expand_braces(pattern: str) -> List[str]:
     for alt in alternatives:
         expanded.extend(_expand_braces(prefix + alt.strip() + suffix))
     return expanded
-
-
-def _estimate_file_memory_mb(filepath: str) -> float:
-    """Estimate memory footprint of loading a neural data file (MB)."""
-    try:
-        size_bytes = os.path.getsize(filepath)
-        return (size_bytes * 8) / (1024 * 1024)  # 8x overhead: raw + MNE + ICA + peaks
-    except OSError:
-        return 500.0
 
 
 def _compute_safe_workers(files: List[str], max_workers: int) -> int:
@@ -90,7 +80,6 @@ def _process_one_file(args_tuple) -> Dict[str, Any]:
         data_dict = load_neural(filepath, modality=modality)
 
         # Capture before-snippet for figure generation (first 5s, ALL channels)
-        import numpy as np
         raw_data = data_dict["data"]
         before_freq = data_dict.get("frequency", 256.0)
         channels = list(data_dict.get("channels", []))

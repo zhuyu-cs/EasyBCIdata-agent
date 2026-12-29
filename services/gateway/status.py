@@ -212,14 +212,6 @@ def consume_takeover_marker_for_self() -> bool:
     return False
 
 
-def write_planned_stop_marker(target_pid: Optional[int] = None) -> None:
-    data = {"target_pid": target_pid or get_running_pid(), "time": time.time()}
-    try:
-        _planned_stop_marker().write_text(json.dumps(data), encoding="utf-8")
-    except OSError:
-        pass
-
-
 def consume_planned_stop_marker_for_self() -> bool:
     try:
         text = _planned_stop_marker().read_text(encoding="utf-8")

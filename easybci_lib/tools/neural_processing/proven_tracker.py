@@ -9,14 +9,11 @@ Extends the proven pipeline system with:
 Storage: ~/.easybci/proven_stats.json (persistent across sessions)
 """
 
-import hashlib
 import json
 import logging
-import re
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 try:
     from easybci_lib.constants import get_easybci_home as _get_easybci_home
@@ -24,27 +21,6 @@ except Exception:  # noqa: BLE001
     _get_easybci_home = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class PipelineVersion:
-    """A single version in a pipeline's evolution chain."""
-    version: int
-    name: str
-    steps: List[str]
-    created_at: float = 0.0
-    parent_version: int = 0
-    change_reason: str = ""
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "version": self.version,
-            "name": self.name,
-            "steps": self.steps,
-            "created_at": self.created_at,
-            "parent_version": self.parent_version,
-            "change_reason": self.change_reason,
-        }
 
 
 @dataclass
@@ -107,128 +83,7 @@ class ProvenPipelineTracker:
             json.dump(self._data, f, indent=2, ensure_ascii=False)
         tmp.rename(self.store_path)
 
-    # --- Version Tracking ---
-
-    def register_version(
-        self,
-        base_name: str,
-        steps: List[str],
-        parent_name: Optional[str] = None,
-        change_reason: str = "",
-    ) -> PipelineVersion:
-        """Register a new version of a proven pipeline.
-
-        Parameters
-        ----------
-        base_name : str
-            Base pipeline name (without version suffix).
-        steps : list of str
-            Pipeline steps for this version.
-        parent_name : str, optional
-            Name of the parent version this was derived from.
-        change_reason : str
-            Why this new version was created.
-
-        Returns
-        -------
-        PipelineVersion with assigned version number.
-        """
-        versions = self._data.setdefault("versions", {})
-        chain = versions.setdefault(base_name, [])
-
-        version_num = len(chain) + 1
-        parent_ver = 0
-        if parent_name and chain:
-            for v in chain:
-                if v.get("name") == parent_name:
-                    parent_ver = v["version"]
-                    break
-            if parent_ver == 0:
-                parent_ver = len(chain)
-
-        new_version = PipelineVersion(
-            version=version_num,
-            name=f"{base_name}-v{version_num}",
-            steps=steps,
-            created_at=time.time(),
-            parent_version=parent_ver,
-            change_reason=change_reason,
-        )
-
-        chain.append(new_version.to_dict())
-        self._save()
-
-        logger.debug("Registered %s v%d (parent: v%d)", base_name, version_num, parent_ver)
-        return new_version
-
-    def get_version_chain(self, base_name: str) -> List[Dict[str, Any]]:
-        """Get the full version history for a pipeline."""
-        return self._data.get("versions", {}).get(base_name, [])
-
-    def get_latest_version(self, base_name: str) -> Optional[Dict[str, Any]]:
-        """Get the most recent version of a pipeline."""
-        chain = self.get_version_chain(base_name)
-        return chain[-1] if chain else None
-
     # --- Success Rate Tracking ---
-
-    def record_usage(self, pipeline_name: str, qc_passed: bool) -> PipelineStats:
-        """Record a usage of a proven pipeline and update stats.
-
-        Parameters
-        ----------
-        pipeline_name : str
-            Name of the pipeline that was used.
-        qc_passed : bool
-            Whether QC passed for this usage.
-
-        Returns
-        -------
-        Updated PipelineStats.
-        """
-        stats_dict = self._data.setdefault("stats", {})
-        entry = stats_dict.setdefault(pipeline_name, {
-            "pipeline_name": pipeline_name,
-            "total_uses": 0,
-            "qc_passed": 0,
-            "qc_failed": 0,
-            "last_used": 0.0,
-            "is_deprecated": False,
-            "deprecation_reason": "",
-        })
-
-        entry["total_uses"] += 1
-        if qc_passed:
-            entry["qc_passed"] += 1
-        else:
-            entry["qc_failed"] += 1
-        entry["last_used"] = time.time()
-
-        total = entry["total_uses"]
-        entry["pass_rate"] = entry["qc_passed"] / total if total > 0 else 1.0
-
-        # Auto-deprecate if pass rate drops below threshold after enough uses
-        if total >= 5 and entry["pass_rate"] < 0.4 and not entry["is_deprecated"]:
-            entry["is_deprecated"] = True
-            entry["deprecation_reason"] = (
-                f"Auto-deprecated: QC pass rate {entry['pass_rate']:.0%} "
-                f"after {total} uses (below 40% threshold)"
-            )
-            logger.info("Auto-deprecated pipeline '%s': pass rate %.0f%%",
-                        pipeline_name, entry["pass_rate"] * 100)
-
-        self._save()
-
-        return PipelineStats(
-            pipeline_name=pipeline_name,
-            total_uses=entry["total_uses"],
-            qc_passed=entry["qc_passed"],
-            qc_failed=entry["qc_failed"],
-            last_used=entry["last_used"],
-            pass_rate=entry["pass_rate"],
-            is_deprecated=entry["is_deprecated"],
-            deprecation_reason=entry["deprecation_reason"],
-        )
 
     def get_stats(self, pipeline_name: str) -> Optional[PipelineStats]:
         """Get usage statistics for a pipeline."""
@@ -237,22 +92,6 @@ class ProvenPipelineTracker:
             return None
         return PipelineStats(**{k: v for k, v in entry.items() if k != "pass_rate"},
                              pass_rate=entry.get("pass_rate", 1.0))
-
-    def get_all_stats(self) -> List[PipelineStats]:
-        """Get stats for all tracked pipelines."""
-        results = []
-        for name, entry in self._data.get("stats", {}).items():
-            results.append(PipelineStats(
-                pipeline_name=name,
-                total_uses=entry.get("total_uses", 0),
-                qc_passed=entry.get("qc_passed", 0),
-                qc_failed=entry.get("qc_failed", 0),
-                last_used=entry.get("last_used", 0),
-                pass_rate=entry.get("pass_rate", 1.0),
-                is_deprecated=entry.get("is_deprecated", False),
-                deprecation_reason=entry.get("deprecation_reason", ""),
-            ))
-        return results
 
     def get_similarity_weight(self, pipeline_name: str) -> float:
         """Get a weight factor based on success rate.
@@ -304,37 +143,3 @@ class ProvenPipelineTracker:
             name for name, entry in self._data.get("stats", {}).items()
             if entry.get("is_deprecated")
         ]
-
-
-    def get_summary(self) -> Dict[str, Any]:
-        """Get overall summary of proven pipeline tracking."""
-        stats = self._data.get("stats", {})
-        versions = self._data.get("versions", {})
-
-        total_pipelines = len(stats)
-        deprecated = sum(1 for s in stats.values() if s.get("is_deprecated"))
-        total_uses = sum(s.get("total_uses", 0) for s in stats.values())
-        total_versions = sum(len(v) for v in versions.values())
-
-        return {
-            "total_tracked_pipelines": total_pipelines,
-            "total_versions": total_versions,
-            "total_uses_recorded": total_uses,
-            "deprecated_pipelines": deprecated,
-            "active_pipelines": total_pipelines - deprecated,
-            "version_chains": len(versions),
-        }
-
-
-def extract_base_name(pipeline_name: str) -> str:
-    """Extract base name from a versioned pipeline name.
-
-    Examples:
-        "eeg-motor_imagery-64ch-256hz-v2" → "eeg-motor_imagery-64ch-256hz"
-        "my-pipeline-v3" → "my-pipeline"
-        "simple-pipeline" → "simple-pipeline"
-    """
-    match = re.match(r"^(.+?)-v(\d+)$", pipeline_name)
-    if match:
-        return match.group(1)
-    return pipeline_name

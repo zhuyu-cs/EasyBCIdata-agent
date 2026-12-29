@@ -26,7 +26,6 @@ from typing import Callable, Optional
 from easybci_lib.tools.neural_processing.export.layout_spec import (
     CANONICAL,
     README_STUB_HEADING,
-    LayoutSpec,
     ResolvedLayoutSpec,
     code_dir,
     is_split_layout,

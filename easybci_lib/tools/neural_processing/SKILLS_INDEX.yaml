@@ -206,6 +206,9 @@ layers:
       description: Index of all L2 domain skills by group + analysis_goal → skill
         matrix
       path: paradigms/SKILL.md
+    - name: psg
+      description: ''
+      path: paradigms/modality/psg/SKILL.md
     - name: spike_lfp
       description: ''
       path: paradigms/modality/spike_lfp/SKILL.md
@@ -551,6 +554,18 @@ layers:
       modalities:
       - eeg
       - ecog
+    - name: common_median_ref
+      description: Common Median Reference (CMR) — outlier-robust spatial median re-referencing
+        (global or per-shank)
+      path: operators/reference/common_median_ref/SKILL.md
+      step_string: common_median_ref
+      modalities:
+      - spike
+      - seeg
+      - ecog
+      - eeg
+      analysis_goal_forbidden:
+      - source_localization
     - name: laplacian_ref
       description: Surface Laplacian (CSD) — focal source enhancement, complementary
         to CAR
@@ -1236,6 +1251,16 @@ layers:
       - clinical_screening
       - connectivity
       - phase_amplitude_coupling
+    - name: unit_qc
+      description: Post-sort extracellular unit quality control (ISI violation rate,
+        presence ratio, amplitude cutoff)
+      path: operators/spike/unit_qc/SKILL.md
+      step_string: unit_qc
+      modalities:
+      - spike
+      analysis_goal_forbidden:
+      - source_localization
+      - online_inference
     - name: waveform_snippet
       description: Extract per-spike waveform windows (-0.5 to +1.5 ms) around threshold-detected
         events for QC / offline-sorting bootstrap

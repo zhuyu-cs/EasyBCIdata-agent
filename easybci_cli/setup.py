@@ -11,19 +11,13 @@ Config files are stored in ~/.easybci/ for easy access.
 """
 
 import importlib.util
-import json
 import logging
-import os
 import re
-import shutil
 import sys
 import copy
 from pathlib import Path
 from typing import Optional, Dict, Any
 
-from easybci_cli.bci_team_subscription import get_bci_team_subscription_features
-from easybci_lib.tools.tool_backend_helpers import managed_bci_team_tools_enabled
-from easybci_lib.utils import base_url_hostname
 from easybci_lib.constants import get_optional_skills_dir
 
 logger = logging.getLogger(__name__)
@@ -31,15 +25,6 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 
 _DOCS_BASE = "https://easybci-agent.com/docs"
-
-
-def _model_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
-    current_model = config.get("model")
-    if isinstance(current_model, dict):
-        return dict(current_model)
-    if isinstance(current_model, str) and current_model.strip():
-        return {"default": current_model.strip()}
-    return {}
 
 
 def _get_credential_pool_strategies(config: Dict[str, Any]) -> Dict[str, str]:
@@ -92,23 +77,6 @@ _DEFAULT_PROVIDER_MODELS = {
         "deepseek-ai/DeepSeek-V3.2", "moonshotai/Kimi-K2.5",
     ],
 }
-
-
-def _current_reasoning_effort(config: Dict[str, Any]) -> str:
-    agent_cfg = config.get("agent")
-    if isinstance(agent_cfg, dict):
-        return str(agent_cfg.get("reasoning_effort") or "").strip().lower()
-    return ""
-
-
-def _set_reasoning_effort(config: Dict[str, Any], effort: str) -> None:
-    agent_cfg = config.get("agent")
-    if not isinstance(agent_cfg, dict):
-        agent_cfg = {}
-        config["agent"] = agent_cfg
-    agent_cfg["reasoning_effort"] = effort
-
-
 
 
 # Import config helpers
@@ -229,7 +197,6 @@ def _curses_prompt_choice(question: str, choices: list, default: int = 0, descri
     """Single-select menu using curses. Delegates to curses_radiolist."""
     from easybci_cli.curses_ui import curses_radiolist
     return curses_radiolist(question, choices, selected=default, cancel_returns=-1, description=description)
-
 
 
 def prompt_choice(question: str, choices: list, default: int = 0, description: str | None = None) -> int:
@@ -377,7 +344,6 @@ def _print_setup_summary(config: dict, easybci_home):
     print_header("Tool Availability Summary")
 
     tool_status = []
-    subscription_features = get_bci_team_subscription_features(config)
 
     # Vision — use the same runtime resolver as the actual vision tools
     try:
@@ -392,24 +358,8 @@ def _print_setup_summary(config: dict, easybci_home):
     else:
         tool_status.append(("Vision (image analysis)", False, "run 'easybci setup' to configure"))
 
-    # Mixture of Agents — requires OpenRouter specifically (calls multiple models)
-    if get_env_value("OPENROUTER_API_KEY"):
-        tool_status.append(("Mixture of Agents", True, None))
-    else:
-        tool_status.append(("Mixture of Agents", False, "OPENROUTER_API_KEY"))
-
     # Web tools (Tavily / Exa)
     tool_status.append(_web_search_status())
-
-    if subscription_features.modal.managed_by_bci_team:
-        tool_status.append(("Modal Execution (managed gateway)", True, None))
-    elif cfg_get(config, "terminal", "backend") == "modal":
-        if subscription_features.modal.direct_override:
-            tool_status.append(("Modal Execution (direct Modal)", True, None))
-        else:
-            tool_status.append(("Modal Execution", False, "run 'easybci setup terminal'"))
-    elif managed_bci_team_tools_enabled() and subscription_features.bci_team_auth_present:
-        tool_status.append(("Modal Execution (optional)", True, None))
 
     # Skills Hub
     if get_env_value("GITHUB_TOKEN"):
@@ -512,144 +462,6 @@ def _print_setup_summary(config: dict, easybci_home):
     print()
 
 
-def _prompt_container_resources(config: dict):
-    """Prompt for container resource settings (Docker, Singularity, Modal, Daytona)."""
-    terminal = config.setdefault("terminal", {})
-
-    print()
-    print_info("Container Resource Settings:")
-
-    # Persistence
-    current_persist = terminal.get("container_persistent", True)
-    persist_label = "yes" if current_persist else "no"
-    print_info("  Persistent filesystem keeps files between sessions.")
-    print_info("  Set to 'no' for ephemeral sandboxes that reset each time.")
-    persist_str = prompt(
-        "  Persist filesystem across sessions? (yes/no)", persist_label
-    )
-    terminal["container_persistent"] = persist_str.lower() in {"yes", "true", "y", "1"}
-
-    # CPU
-    current_cpu = terminal.get("container_cpu", 1)
-    cpu_str = prompt("  CPU cores", str(current_cpu))
-    try:
-        terminal["container_cpu"] = float(cpu_str)
-    except ValueError:
-        pass
-
-    # Memory
-    current_mem = terminal.get("container_memory", 5120)
-    mem_str = prompt("  Memory in MB (5120 = 5GB)", str(current_mem))
-    try:
-        terminal["container_memory"] = int(mem_str)
-    except ValueError:
-        pass
-
-    # Disk
-    current_disk = terminal.get("container_disk", 51200)
-    disk_str = prompt("  Disk in MB (51200 = 50GB)", str(current_disk))
-    try:
-        terminal["container_disk"] = int(disk_str)
-    except ValueError:
-        pass
-
-
-def _prompt_vercel_sandbox_settings(config: dict):
-    """Prompt for Vercel Sandbox settings without exposing unsupported disk sizing."""
-    terminal = config.setdefault("terminal", {})
-
-    print()
-    print_info("Vercel Sandbox settings:")
-    print_info("  Filesystem persistence uses Vercel snapshots.")
-    print_info("  Snapshots restore files only; live processes do not continue after sandbox recreation.")
-
-    from easybci_lib.tools.terminal_tool import _SUPPORTED_VERCEL_RUNTIMES
-
-    current_runtime = terminal.get("vercel_runtime") or "node24"
-    supported_label = ", ".join(_SUPPORTED_VERCEL_RUNTIMES)
-    runtime = prompt(f"  Runtime ({supported_label})", current_runtime).strip() or current_runtime
-    if runtime not in _SUPPORTED_VERCEL_RUNTIMES:
-        print_warning(f"Unsupported Vercel runtime '{runtime}', keeping {current_runtime}.")
-        runtime = current_runtime if current_runtime in _SUPPORTED_VERCEL_RUNTIMES else "node24"
-    terminal["vercel_runtime"] = runtime
-    save_env_value("TERMINAL_VERCEL_RUNTIME", runtime)
-
-    current_persist = terminal.get("container_persistent", True)
-    persist_label = "yes" if current_persist else "no"
-    terminal["container_persistent"] = prompt(
-        "  Persist filesystem with snapshots? (yes/no)", persist_label
-    ).lower() in {"yes", "true", "y", "1"}
-
-    current_cpu = terminal.get("container_cpu", 1)
-    cpu_str = prompt("  CPU cores", str(current_cpu))
-    try:
-        terminal["container_cpu"] = float(cpu_str)
-    except ValueError:
-        pass
-
-    current_mem = terminal.get("container_memory", 5120)
-    mem_str = prompt("  Memory in MB (5120 = 5GB)", str(current_mem))
-    try:
-        terminal["container_memory"] = int(mem_str)
-    except ValueError:
-        pass
-
-    if terminal.get("container_disk", 51200) not in {0, 51200}:
-        print_warning("Vercel Sandbox does not support custom disk sizing; resetting container_disk to 51200.")
-    terminal["container_disk"] = 51200
-
-    print()
-    print_info("Vercel authentication:")
-    print_info("  Use a long-lived Vercel access token plus project/team IDs.")
-    linked_project = _read_nearest_vercel_project()
-    if linked_project:
-        print_info("  Found defaults in nearest .vercel/project.json.")
-
-    remove_env_value("VERCEL_OIDC_TOKEN")
-    token = prompt("    Vercel access token", get_env_value("VERCEL_TOKEN") or "", password=True)
-    project = prompt(
-        "    Vercel project ID",
-        get_env_value("VERCEL_PROJECT_ID") or linked_project.get("projectId", ""),
-    )
-    team = prompt(
-        "    Vercel team ID",
-        get_env_value("VERCEL_TEAM_ID") or linked_project.get("orgId", ""),
-    )
-    if token:
-        save_env_value("VERCEL_TOKEN", token)
-    if project:
-        save_env_value("VERCEL_PROJECT_ID", project)
-    if team:
-        save_env_value("VERCEL_TEAM_ID", team)
-
-
-def _read_nearest_vercel_project(start: Path | None = None) -> dict[str, str]:
-    """Read project/team defaults from the nearest Vercel link file."""
-    current = (start or Path.cwd()).resolve()
-    if current.is_file():
-        current = current.parent
-
-    for directory in (current, *current.parents):
-        project_file = directory / ".vercel" / "project.json"
-        if not project_file.exists():
-            continue
-        try:
-            data = json.loads(project_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
-        if not isinstance(data, dict):
-            return {}
-        return {
-            key: value
-            for key, value in {
-                "projectId": data.get("projectId"),
-                "orgId": data.get("orgId"),
-            }.items()
-            if isinstance(value, str) and value.strip()
-        }
-    return {}
-
-
 # Tool categories and provider config are now in tools_config.py (shared
 # between `easybci tools` and `easybci setup tools`).
 
@@ -657,7 +469,6 @@ def _read_nearest_vercel_project(start: Path | None = None) -> dict[str, str]:
 # =============================================================================
 # Section 1: Model & Provider Configuration
 # =============================================================================
-
 
 
 def setup_model_provider(config: dict, *, quick: bool = False):
@@ -1148,8 +959,6 @@ def _model_section_has_credentials(config: dict) -> bool:
 
     def _has_key(pconfig) -> bool:
         for env_var in pconfig.api_key_env_vars:
-            # CLAUDE_CODE_OAUTH_TOKEN is set by Claude Code itself, not by
-            # the user — mirrors is_provider_explicitly_configured in auth.py.
             if env_var == "CLAUDE_CODE_OAUTH_TOKEN":
                 continue
             if get_env_value(env_var):
@@ -1251,8 +1060,6 @@ def _skip_configured_section(
 
 
 # =============================================================================
-# OpenClaw Migration
-# =============================================================================
 
 
 _OPENCLAW_SCRIPT = (
@@ -1291,10 +1098,6 @@ def _load_openclaw_migration_module():
     return mod
 
 
-# Item kinds that represent high-impact changes warranting explicit warnings.
-# Gateway tokens/channels can hijack messaging platforms from the old agent.
-# Config values may have different semantics between OpenClaw and EasyBCI.
-# Instruction/context files (.md) can contain incompatible setup procedures.
 _HIGH_IMPACT_KIND_KEYWORDS = {
     "gateway": "⚠ Gateway — this will configure EasyBCI to use your OpenClaw gateway",
     "config": "⚠ Config values — OpenClaw settings may not map 1:1 to EasyBCI equivalents",
@@ -1643,11 +1446,6 @@ def run_setup_wizard(args):
     migration_ran = False
 
     if is_existing:
-        # Existing install — default is the full-wizard reconfigure flow.
-        # Every prompt shows the current value as its default, so pressing
-        # Enter keeps it.  Opt into `--quick` for the narrow "just fill in
-        # missing items" flow (useful after a partial OpenClaw migration
-        # or when a required API key got cleared).
         if quick_requested:
             _run_quick_setup(config, easybci_home)
             return
@@ -1660,9 +1458,6 @@ def run_setup_wizard(args):
         print_info("")
         print_info("Tip: jump straight to a section with 'easybci setup model|terminal|")
         print_info("     tools|agent', or fill only missing items with --quick.")
-        # Fall through to the "Full Setup — run all sections" block below.
-        # --reconfigure is now the default on existing installs; the flag
-        # is preserved for backwards compatibility but is a no-op here.
     else:
         # ── First-Time Setup ──
         print()
@@ -1673,7 +1468,6 @@ def run_setup_wizard(args):
             print_info("No existing configuration found — running first-time setup.")
             print()
 
-        # Offer OpenClaw migration before configuration begins
         migration_ran = _offer_openclaw_migration(easybci_home)
         if migration_ran:
             config = load_config()
@@ -1816,11 +1610,6 @@ def _run_quick_setup(config: dict, easybci_home):
 
     # Split missing optional vars by category
     missing_tools = [v for v in missing_optional if v.get("category") == "tool"]
-    missing_messaging = [
-        v
-        for v in missing_optional
-        if v.get("category") == "messaging" and not v.get("advanced")
-    ]
 
     # ── Tool API keys (checklist) ──
     if missing_tools:

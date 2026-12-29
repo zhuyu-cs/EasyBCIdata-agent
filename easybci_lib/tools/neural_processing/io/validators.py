@@ -14,11 +14,6 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-class DataValidationError(Exception):
-    """Raised when loaded data has critical structural problems."""
-    pass
-
-
 @dataclass
 class ValidationResult:
     valid: bool = True

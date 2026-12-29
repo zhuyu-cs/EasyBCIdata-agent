@@ -66,25 +66,3 @@ def filter_tools(tools: Optional[List[dict]], work_dirs: Sequence[str]) -> Optio
     if not isinstance(result, list):
         return tools
     return result
-
-
-def phase_by_markers(work_dir: str, markers: Sequence[str]) -> str:
-    """Return the highest phase whose marker exists under work_dir.
-
-    ``markers`` is an ordered list from lowest-to-highest phase, where each
-    entry is a path relative to work_dir. Returns ``"P0"`` when none exist,
-    otherwise ``"Pk"`` where k is the index of the highest matching marker,
-    starting at 1. Non-existent work_dir → ``"P0"``.
-    """
-    from pathlib import Path
-    try:
-        base = Path(work_dir)
-    except Exception:
-        return "P0"
-    if not base.is_dir():
-        return "P0"
-    phase_idx = 0
-    for i, rel in enumerate(markers, start=1):
-        if (base / rel).is_file():
-            phase_idx = i
-    return f"P{phase_idx}"

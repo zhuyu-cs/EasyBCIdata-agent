@@ -2,22 +2,10 @@
 """
 Model Tools Module
 
-Thin orchestration layer over the tool registry. Each tool file in tools/
-self-registers its schema, handler, and metadata via tools.registry.register().
-This module triggers discovery (by importing all tool modules), then provides
-the public API that run_agent.py, cli.py, batch_runner.py, and the RL
-environments consume.
-
-Public API (signatures preserved from the original 2,400-line version):
-    get_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode) -> list
-    handle_function_call(function_name, function_args, task_id, user_task) -> str
-    TOOL_TO_TOOLSET_MAP: dict          (for batch_runner.py)
-    TOOLSET_REQUIREMENTS: dict         (for cli.py, doctor.py)
-    get_all_tool_names() -> list
-    get_toolset_for_tool(name) -> str
-    get_available_toolsets() -> dict
-    check_toolset_requirements() -> dict
-    check_tool_availability(quiet) -> tuple
+Thin orchestration layer over the tool registry. Each tool module in
+``easybci_lib/tools/`` self-registers its schema, handler, and metadata via
+``tools.registry.register()``. This module triggers discovery and exposes the
+public tool-definition and dispatch API consumed by ``run_agent.py`` and the CLI.
 """
 
 import json
@@ -105,11 +93,6 @@ def _run_async(coro):
         loop = None
 
     if loop and loop.is_running():
-        # Inside an async context (gateway, RL env) — run in a fresh thread
-        # with its own event loop we own a reference to, so on timeout we
-        # can cancel the task inside that loop (ThreadPoolExecutor.cancel()
-        # only works on not-yet-started futures — it's a no-op on a running
-        # worker, which previously leaked the thread on every 300 s timeout).
         import concurrent.futures
 
         worker_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -177,18 +160,6 @@ def _run_async(coro):
 
 discover_builtin_tools()
 
-# MCP tool discovery (external MCP servers from config) used to run here as
-# a module-level side effect.  It was removed because discover_mcp_tools()
-# internally uses a blocking future.result(timeout=120) wait, and the
-# gateway lazy-imports this module from inside the asyncio event loop on
-# the first user message — freezing platform heartbeats for up to
-# 120s whenever any configured MCP server was slow or unreachable.
-#
-# Each entry point now runs discovery explicitly at its own startup:
-#   - gateway/run.py            -> start_gateway() uses run_in_executor
-#   - cli.py, easybci_cli/*      -> inline on startup (no event loop)
-#   - tui_gateway/server.py     -> inline on startup (no event loop)
-#   - acp_adapter/server.py     -> asyncio.to_thread on session init
 
 # Plugin tool discovery (user/project/pip plugins)
 try:
@@ -198,8 +169,6 @@ except Exception as e:
     logger.debug("Plugin discovery failed: %s", e)
 
 
-# =============================================================================
-# Backward-compat constants  (built once after discovery)
 # =============================================================================
 
 TOOL_TO_TOOLSET_MAP: Dict[str, str] = registry.get_tool_to_toolset_map()
@@ -219,7 +188,6 @@ _LEGACY_TOOLSET_MAP = {
     "web_tools": ["web_search", "web_extract"],
     "terminal_tools": ["terminal"],
     "vision_tools": ["vision_analyze"],
-    "moa_tools": ["mixture_of_agents"],
     "skills_tools": ["skills_list", "skill_view", "skill_manage"],
     "file_tools": ["read_file", "write_file", "patch", "search_files"],
 }
@@ -241,12 +209,6 @@ _LEGACY_TOOLSET_MAP = {
 # inner check_fn TTL cache in registry.py handles environment drift (Docker
 # daemon start/stop, env var changes, etc.) on a 30 s horizon.
 _tool_defs_cache: Dict[tuple, List[Dict[str, Any]]] = {}
-
-
-def _clear_tool_defs_cache() -> None:
-    """Drop memoized get_tool_definitions() results. Called when dynamic
-    schema dependencies change (e.g. execute_code sandbox reconfigured)."""
-    _tool_defs_cache.clear()
 
 
 def get_tool_definitions(
@@ -693,13 +655,6 @@ def handle_function_call(
             except Exception:
                 pass  # file_tools may not be loaded yet
 
-        # Measure tool dispatch latency so post_tool_call and
-        # transform_tool_result hooks can observe per-tool duration.
-        # Inspired by Claude Code 2.1.119, which added ``duration_ms`` to
-        # PostToolUse hook inputs so plugin authors can build latency
-        # dashboards, budget alerts, and regression canaries without having
-        # to wrap every tool manually.  We use monotonic() so the value is
-        # unaffected by wall-clock adjustments during the call.
         _dispatch_start = time.monotonic()
         if function_name == "execute_code":
             # Prefer the caller-provided list so subagents can't overwrite
@@ -767,8 +722,6 @@ def handle_function_call(
 
 
 # =============================================================================
-# Backward-compat wrapper functions
-# =============================================================================
 
 def get_all_tool_names() -> List[str]:
     """Return all registered tool names."""
@@ -778,11 +731,6 @@ def get_all_tool_names() -> List[str]:
 def get_toolset_for_tool(tool_name: str) -> Optional[str]:
     """Return the toolset a tool belongs to."""
     return registry.get_toolset_for_tool(tool_name)
-
-
-def get_available_toolsets() -> Dict[str, dict]:
-    """Return toolset availability info for UI display."""
-    return registry.get_available_toolsets()
 
 
 def check_toolset_requirements() -> Dict[str, bool]:

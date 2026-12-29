@@ -5,7 +5,7 @@ whether to proceed, retry, or flag for human review.
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -149,103 +149,4 @@ def validate_signal(
         "passed": passed,
         "issues": issues,
         "stats": stats,
-    }
-
-
-def check_channels(
-    channels: List[str],
-    expected: Optional[List[str]] = None,
-    min_count: int = 1,
-) -> Dict[str, Any]:
-    """Validate channel list.
-
-    Parameters
-    ----------
-    channels : list of str
-        Actual channel names.
-    expected : list of str or None
-        If provided, check that all expected channels are present.
-    min_count : int
-        Minimum acceptable number of channels.
-
-    Returns
-    -------
-    dict with: passed, missing, extra, n_channels
-    """
-    result = {
-        "passed": True,
-        "n_channels": len(channels),
-        "missing": [],
-        "extra": [],
-        "issues": [],
-    }
-
-    if len(channels) < min_count:
-        result["passed"] = False
-        result["issues"].append(
-            f"Only {len(channels)} channels, expected at least {min_count}"
-        )
-
-    if expected:
-        ch_set = set(channels)
-        exp_set = set(expected)
-        result["missing"] = sorted(exp_set - ch_set)
-        result["extra"] = sorted(ch_set - exp_set)
-        if result["missing"]:
-            result["passed"] = False
-            result["issues"].append(
-                f"{len(result['missing'])} expected channels missing"
-            )
-
-    # Check for duplicates
-    if len(channels) != len(set(channels)):
-        from collections import Counter
-        dupes = [ch for ch, count in Counter(channels).items() if count > 1]
-        result["duplicates"] = dupes
-        result["issues"].append(f"Duplicate channel names: {dupes}")
-
-    return result
-
-
-def check_sampling_rate(
-    frequency: float,
-    expected: Optional[float] = None,
-    min_hz: float = 1.0,
-    max_hz: float = 100000.0,
-) -> Dict[str, Any]:
-    """Validate sampling rate.
-
-    Parameters
-    ----------
-    frequency : float
-        Actual sampling rate.
-    expected : float or None
-        Expected rate (checks within 1% tolerance).
-    min_hz, max_hz : float
-        Acceptable range.
-
-    Returns
-    -------
-    dict with: passed, issues
-    """
-    issues = []
-
-    if frequency <= 0:
-        issues.append(f"Invalid sampling rate: {frequency} Hz")
-    elif frequency < min_hz:
-        issues.append(f"Sampling rate {frequency} Hz below minimum {min_hz} Hz")
-    elif frequency > max_hz:
-        issues.append(f"Sampling rate {frequency} Hz above maximum {max_hz} Hz")
-
-    if expected is not None and frequency > 0:
-        pct_diff = abs(frequency - expected) / expected * 100
-        if pct_diff > 1.0:
-            issues.append(
-                f"Sampling rate {frequency} Hz differs from expected {expected} Hz by {pct_diff:.1f}%"
-            )
-
-    return {
-        "passed": len(issues) == 0,
-        "frequency": frequency,
-        "issues": issues,
     }

@@ -26,14 +26,6 @@ Usage:
 from typing import List, Dict, Any, Set, Optional
 
 
-# Neural-preprocessing orchestration helpers required by the
-# pipeline orchestrator skill (inspect → propose → generate_code →
-# … → export_repo → skill_manage). These were previously reachable ONLY via
-# the CLI's unfiltered all-tools default (enabled_toolsets=None), so the WebUI
-# (which resolves to the `easybci-webui` toolset) silently lost them and the
-# agent fell back to free-writing a script instead of producing the standard
-# mini-repo + crystallizing a proven pipeline. Defined once and shared across
-# `neural`, `easybci-webui`, and `_EASYBCI_CORE_TOOLS` to prevent drift.
 _NEURAL_ORCHESTRATION_TOOLS = [
     "inspect_neural",
     "deep_inspect",
@@ -149,12 +141,6 @@ TOOLSETS = {
         "includes": []
     },
     
-    "moa": {
-        "description": "Advanced reasoning and problem-solving tools",
-        "tools": ["mixture_of_agents"],
-        "includes": []
-    },
-    
     "skills": {
         "description": "Access and view skill documents with specialized instructions and knowledge",
         "tools": ["skills_list", "skill_view", "install_skill"],
@@ -210,8 +196,6 @@ TOOLSETS = {
         "includes": []
     },
 
-    # "honcho" toolset removed — Honcho is now a memory provider plugin.
-    # Tools are injected via MemoryManager, not the toolset system.
 
     "neural": {
         "description": "BCI/neural data processing (EEG, sEEG, ECoG, MEG, Spike) — inspect, preprocess, segment, export",
@@ -280,7 +264,6 @@ TOOLSETS = {
         "includes": []
     },
 }
-
 
 
 def get_toolset(name: str) -> Optional[Dict[str, Any]]:
@@ -372,27 +355,6 @@ def resolve_toolset(name: str, visited: Set[str] = None) -> List[str]:
     # Get toolset definition
     toolset = get_toolset(name)
     if not toolset:
-        # Auto-generate a toolset for plugin platforms (easybci-<name>).
-        # Gives them _EASYBCI_CORE_TOOLS plus any tools the plugin registered
-        # into a toolset matching the platform name.
-        if name.startswith("easybci-"):
-            platform_name = name[len("easybci-"):]
-            try:
-                from services.gateway.platform_registry import platform_registry
-                if platform_registry.is_registered(platform_name):
-                    plugin_tools = set(_EASYBCI_CORE_TOOLS)
-                    try:
-                        from easybci_lib.tools.registry import registry
-                        plugin_tools.update(
-                            e.name for e in registry._tools.values()
-                            if e.toolset == platform_name
-                        )
-                    except Exception:
-                        pass
-                    return list(plugin_tools)
-            except Exception:
-                pass
-
         return []
 
     # Collect direct tools
@@ -499,8 +461,6 @@ def get_toolset_names() -> List[str]:
     return sorted(names)
 
 
-
-
 def validate_toolset(name: str) -> bool:
     """
     Check if a toolset name is valid.
@@ -543,8 +503,6 @@ def create_custom_toolset(
     }
 
 
-
-
 def get_toolset_info(name: str) -> Dict[str, Any]:
     """
     Get detailed information about a toolset including resolved tools.
@@ -570,8 +528,6 @@ def get_toolset_info(name: str) -> Dict[str, Any]:
         "tool_count": len(resolved_tools),
         "is_composite": bool(toolset["includes"])
     }
-
-
 
 
 if __name__ == "__main__":

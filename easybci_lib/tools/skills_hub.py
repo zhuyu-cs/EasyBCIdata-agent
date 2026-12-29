@@ -2093,8 +2093,6 @@ class ClawHubSource(SkillSource):
 
 
 # ---------------------------------------------------------------------------
-# Claude Code marketplace source adapter
-# ---------------------------------------------------------------------------
 
 class ClaudeMarketplaceSource(SkillSource):
     """

@@ -38,11 +38,9 @@ Re-running on a compliant directory is a no-op.
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
-import sys
 import tarfile
 import time
 from dataclasses import dataclass, field

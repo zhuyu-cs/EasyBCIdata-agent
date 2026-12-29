@@ -18,9 +18,7 @@ from easybci_lib.tools.neural_processing.research.query_planner import plan_quer
 from easybci_lib.tools.neural_processing.research.search_cache import SearchCache
 from easybci_lib.tools.neural_processing.research.evidence_synthesizer import synthesize_evidence
 from easybci_lib.tools.neural_processing.research.knowledge_internalizer import (
-    EvidenceCache,
     KnowledgeInternalizer,
-    try_internalize_from_evidence,
 )
 
 __all__ = [
@@ -29,7 +27,5 @@ __all__ = [
     "plan_queries",
     "SearchCache",
     "synthesize_evidence",
-    "EvidenceCache",
     "KnowledgeInternalizer",
-    "try_internalize_from_evidence",
 ]

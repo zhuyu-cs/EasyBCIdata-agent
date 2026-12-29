@@ -137,7 +137,8 @@ def _preprocessed_ready(work_dir):
 def _run_preprocessing(work_dir):
     """code/preprocessing/run.py: the delivered preprocessing from the raw recordings."""
     routing = Path(work_dir) / "middle_process" / "inputs_routing.json"
-    if not routing.is_file() and (HERE / "inputs.json").is_file():
+    pre_routing = HERE.parent / "preprocessing" / "inputs_routing.json"
+    if not routing.is_file() and not pre_routing.is_file() and (HERE / "inputs.json").is_file():
         # middle_process/ was cleaned away: the recording list frozen here is the same routing table.
         routing.parent.mkdir(parents=True, exist_ok=True)
         routing.write_text((HERE / "inputs.json").read_text(encoding="utf-8"), encoding="utf-8")
@@ -175,6 +176,13 @@ def main():
             print("differs from plan/search_report.json:", off, file=sys.stderr)
             sys.exit(1)
         print("matches plan/search_report.json (delivered pipeline: test {{:.3f}})".format(test))
+    elif key and sp.get("expected_score") is not None:
+        want_val = float(sp["expected_score"])
+        tol = 1e-9 if KIND == "classical" else 1e-6
+        if test is None or abs(test - want_val) > tol:
+            print("differs from split.json expected_score:", {{key: (test, want_val)}}, file=sys.stderr)
+            sys.exit(1)
+        print("matches expected search score (delivered pipeline: test {{:.3f}})".format(test))
     elif rep_path.is_file():
         print("not compared: the delivered steps are not a candidate the search scored (plan revised after it)")
 
@@ -357,14 +365,17 @@ def write_validation_bundle(work_dir: Any) -> List[str]:
     recipe = list(cfg.recipe or []) if cfg is not None and cfg.recipe else \
         list((find_entry(profile.get("name")) or {}).get("recipe") or [])
     if es is not None:
+        _cmp_key = delivered_entry(rep, wd)
         split = _split(
             es,
             scenario=scenario,
             metric=rep.get("metric"),
             task=task,
             seeds=list(rep.get("seeds") or (cfg.seeds if cfg is not None else [SEED])),
-            compare=delivered_entry(rep, wd),
+            compare=_cmp_key,
         )
+        if _cmp_key and isinstance(rep.get(_cmp_key), dict) and rep[_cmp_key].get("score") is not None:
+            split["expected_score"] = rep[_cmp_key]["score"]
     else:
         try:
             es = _split_from_delivery(wd, scenario)

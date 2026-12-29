@@ -3,7 +3,7 @@
 Useful for spatial models, topographic plots, and graph neural networks.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
 
 import numpy as np
 

@@ -230,7 +230,7 @@ def _salvage_layout(out: Path) -> List[str]:
         if sibling_plan.is_dir():
             own_plan = out / "plan"
             own_plan.mkdir(parents=True, exist_ok=True)
-            _SALVAGE_PLAN_FILES = {"goal.json", "web_evidence.json", "proposal.json", "config.yaml", "reasoning.md", "pipeline_record.json"}
+            _SALVAGE_PLAN_FILES = {"goal.json", "web_evidence.json", "web_evidence_snapshot.json", "proposal.json", "config.yaml", "reasoning.md", "pipeline_record.json"}
             for child in sorted(sibling_plan.iterdir()):
                 if child.is_file() and child.name in _SALVAGE_PLAN_FILES:
                     dest = own_plan / child.name
@@ -922,17 +922,6 @@ def build_mini_repo(
         # MUST be overwritten by the next real ok finalize — otherwise the
         # user sees a 'modality=unknown' README forever.
         existing_is_husk = bool(existing_record.get("auto_synthesized"))
-        # ok + ok → no-op return existing record. Don't re-walk the tree.
-        # Exception 1: if salvage rescued anything, we MUST re-run the full
-        # build so README / manifest / consolidation reflect the rescued
-        # files. A no-op short-circuit on a damaged tree is exactly what we
-        # were trying to avoid.
-        # Exception 2: husk records (see above) — never short-circuit.
-        # Exception 3: ``force=True`` callers (finalize asking for a
-        # proposal-driven rebuild) — always proceed past the no-op.
-        # Exception 4: README.md is missing or layout_repair's stub — a
-        # build that wrote the record crashed before the README.
-        # Exception 5: revise_proposal changed the plan after that export.
         _readme_pending = readme_is_stub(out) or _revised_since_export(out)
         if (
             existing_status == "ok"
@@ -1288,9 +1277,6 @@ def build_mini_repo(
         _write(_pipe_path, code)
         created_files.append(_rel_code(out, "pipeline.py"))
 
-    # Bundle the standalone Nihon Kohden io_loader plugin ONLY when the input
-    # is actually NK format. Previously provisioned unconditionally, which
-    # polluted non-NK repos with an irrelevant io_loaders/ directory.
     if _input_is_nihon_kohden(input_path, data_info, out):
         try:
             from easybci_lib.tools.neural_processing.io.nk_loader_plugin import (
@@ -1348,11 +1334,6 @@ def build_mini_repo(
     _write(code_dir / "requirements.txt", reqs)
     created_files.append(_rel_code(out, "requirements.txt"))
 
-    # NOTE: qc.py / build_ai_ready.py are written by `generate_code` at Step 5
-    # of the pipeline skill (the new contract). repo_builder still
-    # emits run.py + requirements.txt for backward compatibility with mini-repos
-    # that pre-date the codegen bundle, but no longer duplicates the qc /
-    # visualize emission.
 
     if split_config:
         try:
@@ -1366,6 +1347,20 @@ def build_mini_repo(
             created_files.append(_rel_code(out, "split.py"))
         except Exception as exc:
             logger.debug("Split code generation failed: %s", exc)
+
+    # Copy inputs_routing.json beside the generated preprocessing scripts so
+    # code/[preprocessing/]run.py, pipeline.py, qc.py, vis.py, build_ai_ready.py
+    # remain 100% runnable after middle_process/ is pruned on final delivery.
+    _src_routing = out / "middle_process" / "inputs_routing.json"
+    if _src_routing.is_file():
+        try:
+            _dst_routing = code_dir / "inputs_routing.json"
+            shutil.copy2(str(_src_routing), str(_dst_routing))
+            _rel_rt = _dst_routing.relative_to(out).as_posix()
+            if _rel_rt not in created_files:
+                created_files.append(_rel_rt)
+        except OSError as _rt_exc:
+            logger.debug("copying inputs_routing.json into code_dir skipped: %s", _rt_exc)
 
     # code/decoder_validation/ of a run serving a decoder (rewritten
     # while middle_process/ still holds the search state).
@@ -1866,10 +1861,8 @@ def _legacy_layout_migrate(preproc_out: Path) -> None:
         for child in list(half_root.iterdir()):
             if not child.is_dir():
                 continue
-            # Already correctly nested as sub-XXX/ — skip.
             if child.name.startswith("sub-"):
                 continue
-            # Legacy direct ses-XXX/ at half root — promote when unambiguous.
             if child.name.startswith("ses-"):
                 subs = session_to_sub.get(child.name, [])
                 if len(subs) != 1:
@@ -2563,7 +2556,8 @@ def _write_readme(
             lines.append(f"│   │   └── {sub_label}/")
             for ses in sessions[:2]:
                 lines.append(f"│   │       └── {ses}/")
-                lines.append(f"│   │           ├── {{stem}}_timeseries_before_after.png")
+                lines.append(f"│   │           ├── {{stem}}_qc_dashboard.png")
+                lines.append(f"│   │           ├── {{stem}}_before_after_timeseries.png")
                 lines.append(f"│   │           ├── {{stem}}_psd.png")
                 lines.append(f"│   │           └── {{stem}}_variance.png")
         lines.append("│   └── QC_out/                        ⏵ QC report (.json + .md)")
@@ -2597,11 +2591,8 @@ def _write_readme(
             "│   └── requirements.txt              Python dependencies",
         ])
     lines.extend([
-        "└── plan/                              ← Configuration + explainability",
-        "    ├── config.yaml                    Pipeline parameters",
-        "    ├── reasoning.md                   Per-step scientific rationale",
-        "    ├── pipeline_record.json           Execution log + timing",
-        "    └── input_ref.json                 Source data fingerprint",
+        "└── plan/                              ← Explainability",
+        "    └── reasoning.md                   Per-step scientific rationale & evidence",
         "```",
         "",
     ])
@@ -2609,20 +2600,6 @@ def _write_readme(
     # --- 7. Plan explanation (key explainability section) ---
     lines.extend([
         "## 7. Plan & Explainability (plan/)",
-        "",
-        "The `plan/` directory is the **explainability core** of this pipeline. "
-        "Each file serves a specific documentation purpose:",
-        "",
-        "### plan/config.yaml",
-        "",
-        "The complete pipeline configuration in YAML format. Specifies:",
-        "- Input file path and detected modality",
-        "- Ordered list of processing steps with parameters",
-        "- Segmentation settings (window size, stride)",
-        "- Output path and format",
-        "",
-        f"This file can be passed directly to `{_rel_code(out, 'run.py')} --config plan/config.yaml` "
-        "to reproduce the exact pipeline.",
         "",
         "### plan/reasoning.md",
         "",
@@ -2635,21 +2612,6 @@ def _write_readme(
         "",
         "This is where reviewers should look to understand whether the pipeline "
         "decisions are scientifically sound for the given paradigm and data characteristics.",
-        "",
-        "### plan/pipeline_record.json",
-        "",
-        "Machine-readable execution metadata:",
-        "- Per-step timing information",
-        "- Before/after data state snapshots (shapes, statistics)",
-        "- QC results and metrics",
-        "- Error recovery attempts (if any)",
-        "",
-        "### plan/input_ref.json",
-        "",
-        "Source data traceability:",
-        "- Original file path and filename",
-        "- File size and modification timestamp",
-        "- SHA-256 hash (first 1MB) for integrity verification",
         "",
     ])
 

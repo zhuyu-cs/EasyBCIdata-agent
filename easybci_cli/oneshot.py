@@ -82,38 +82,11 @@ def _validate_explicit_toolsets(toolsets: object = None) -> tuple[list[str] | No
             )
         return None, None
 
-    mcp_names: set[str] = set()
-    mcp_disabled: set[str] = set()
-    if unresolved:
-        try:
-            from easybci_cli.config import read_raw_config
-            from easybci_cli.tools_config import _parse_enabled_flag
-
-            cfg = read_raw_config()
-            mcp_servers = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
-            for name, server_cfg in mcp_servers.items():
-                if not isinstance(server_cfg, dict):
-                    continue
-                if _parse_enabled_flag(server_cfg.get("enabled", True), default=True):
-                    mcp_names.add(str(name))
-                else:
-                    mcp_disabled.add(str(name))
-        except Exception:
-            mcp_names = set()
-            mcp_disabled = set()
-
-    mcp_valid = [name for name in unresolved if name in mcp_names]
-    disabled = [name for name in unresolved if name in mcp_disabled]
-    unknown = [name for name in unresolved if name not in mcp_names and name not in mcp_disabled]
-    valid = built_in + mcp_valid
+    unknown = list(unresolved)
+    valid = built_in
 
     if unknown:
         sys.stderr.write(f"easybci -z: ignoring unknown --toolsets entries: {', '.join(unknown)}\n")
-    if disabled:
-        sys.stderr.write(
-            "easybci -z: ignoring disabled MCP servers (set enabled: true in config.yaml to use): "
-            f"{', '.join(disabled)}\n"
-        )
 
     if not valid:
         return None, "easybci -z: --toolsets did not contain any valid toolsets.\n"
@@ -230,7 +203,7 @@ def _run_agent(
     from easybci_cli.models import detect_provider_for_model
     from easybci_cli.runtime_provider import resolve_runtime_provider
     from easybci_cli.tools_config import _get_platform_tools
-    from run_agent import AIAgent
+    from easybci_agent.run_agent import AIAgent
 
     cfg = load_config()
 

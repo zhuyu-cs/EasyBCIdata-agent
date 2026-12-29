@@ -72,6 +72,17 @@ except Exception:  # noqa: BLE001
 # None if the agent package isn't importable in light-install environments;
 # call sites guard with an explicit None check.
 try:
+    from easybci_agent.determinism import get_determinism_config as _get_determinism_config
+    from easybci_agent.web_snapshot import (
+        build_session_snapshot_json as _build_session_snapshot_json,
+        canonicalize_url as _canonicalize_url,
+    )
+except Exception:  # noqa: BLE001 — headless fallback
+    _get_determinism_config = None  # type: ignore[assignment]
+    _build_session_snapshot_json = None  # type: ignore[assignment]
+    _canonicalize_url = None  # type: ignore[assignment]
+
+try:
     from easybci_agent.web_search_registry import (
         diagnose_active_provider,  # noqa: F401
         extract_with_failover,
@@ -157,7 +168,6 @@ try:
         ALGORITHM_CONTRACT_REASON as _ALGORITHM_CONTRACT_REASON,
         require_ai_ready_for_algorithm as _require_ai_ready_for_algorithm,
     )
-    from easybci_lib.tools.neural_processing.output.format_policy import is_invasive as _is_invasive
     from easybci_lib.tools.neural_processing.preprocess.amplitude_units import (
         normalize_unit as _normalize_unit,
     )
@@ -372,18 +382,6 @@ def _register_last_work_dir(work_dir: str | None) -> None:
 
 def _get_last_work_dir() -> str | None:
     return _LAST_DEEP_INSPECT_WORK_DIR
-
-
-def _stash_qc_payload(data_path: str, modality: str, payload: dict) -> None:
-    """Stash a QC payload for later quality_check() to finalize."""
-    _PENDING_QC_PAYLOADS[(os.path.realpath(data_path), modality)] = payload
-
-
-def _pop_qc_payload(data_path: str, modality: str):
-    """Pop the latest QC payload for (data_path, modality), or None."""
-    return _PENDING_QC_PAYLOADS.pop(
-        (os.path.realpath(data_path), modality), None
-    )
 
 
 def _drain_qc_payloads_for(work_dir: str) -> list:
@@ -1875,77 +1873,6 @@ BATCH_PROCESS_ADAPTIVE_SCHEMA = {
 
 
 # ---------------------------------------------------------------------------
-# Visualization helpers — produce lightweight JSON for WebUI rendering
-# ---------------------------------------------------------------------------
-
-def _build_signal_compare_viz(before, after, before_freq, after_freq, channels, out_channels):
-    """Build a signal_compare viz payload (before/after snippets, max 5s, 8 channels)."""
-    import numpy as np
-
-    try:
-        max_ch = 8
-        duration_s = 5.0
-
-        b_ch = min(before.shape[0], max_ch) if before.ndim >= 2 else 1
-        b_samples = min(before.shape[-1], int(before_freq * duration_s))
-        b_snippet = before[:b_ch, :b_samples] if before.ndim >= 2 else before[:b_samples].reshape(1, -1)
-
-        a_ch = min(after.shape[0], max_ch) if after.ndim >= 2 else 1
-        a_samples = min(after.shape[-1], int(after_freq * duration_s))
-        a_snippet = after[:a_ch, :a_samples] if after.ndim >= 2 else after[:a_samples].reshape(1, -1)
-
-        return {
-            "type": "signal_compare",
-            "before": {
-                "data": np.round(b_snippet, 4).tolist(),
-                "channels": (channels[:b_ch] if channels else [f"Ch{i}" for i in range(b_ch)]),
-                "frequency": before_freq,
-            },
-            "after": {
-                "data": np.round(a_snippet, 4).tolist(),
-                "channels": (out_channels[:a_ch] if out_channels else [f"Ch{i}" for i in range(a_ch)]),
-                "frequency": after_freq,
-            },
-            "duration_shown": duration_s,
-        }
-    except Exception:
-        return None
-
-
-def _build_qc_viz(data, frequency, channels):
-    """Build a qc_dashboard viz payload (PSD + channel variance)."""
-    import numpy as np
-
-    try:
-        max_ch = 8
-        n_ch = min(data.shape[0], max_ch) if data.ndim >= 2 else 1
-
-        variance = np.nanvar(data, axis=-1) if data.ndim >= 2 else [float(np.nanvar(data))]
-        ch_names = channels if channels else [f"Ch{i}" for i in range(data.shape[0] if data.ndim >= 2 else 1)]
-        var_data = [{"ch": ch_names[i], "var": round(float(variance[i]), 4)} for i in range(min(len(variance), 32))]
-
-        psd_data = []
-        try:
-            from scipy.signal import welch
-            subset = data[:n_ch] if data.ndim >= 2 else data.reshape(1, -1)
-            nperseg = min(1024, subset.shape[-1])
-            if nperseg >= 8:
-                freqs, psd = welch(subset[0], fs=frequency, nperseg=nperseg)
-                max_freq_idx = min(len(freqs), 128)
-                psd_data = [[round(float(freqs[i]), 2), round(float(psd[i]), 6)] for i in range(max_freq_idx)]
-        except (ImportError, Exception):
-            pass
-
-        return {
-            "type": "qc_dashboard",
-            "psd": psd_data,
-            "variance": var_data,
-        }
-    except Exception:
-        return None
-
-
-# ---------------------------------------------------------------------------
 # Handlers
 # ---------------------------------------------------------------------------
 
@@ -2552,9 +2479,6 @@ def _handle_register_analysis_goal(args, **kw):
         target.write_text(
             _yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8"
         )
-        # Validation gate: reload through the loader and require it to merge.
-        # Merge into the LIVE registry so _enforce_clean_output sees the new goal
-        # in the same process (previously validated against a discarded copy).
         conflicts = _merge_tp(_GOAL_REGISTRY)
         if name not in _GOAL_REGISTRY:
             target.unlink(missing_ok=True)  # do not leave a half-registered goal
@@ -2664,9 +2588,11 @@ def _handle_deep_inspect(args, **kw):
         # key (paradigm/goal aren't known yet); a specific goal simply misses and
         # runs normally (or backgrounds via C-1). Best-effort, never fatal.
         try:
+            _det_cfg = _get_determinism_config() if _get_determinism_config is not None else None
+            _skip_prewarm = bool(_det_cfg and _det_cfg.disable_background_prewarm)
             _fp = (result.get("report") or {}).get("fingerprint") or {}
             _modality = _fp.get("modality") or "unknown"
-            if _modality and _modality != "unknown" and _research_preprocessing_available()[0]:
+            if not _skip_prewarm and _modality and _modality != "unknown" and _research_preprocessing_available()[0]:
                 _prewarm_args = _build_research_question({
                     "modality": _modality,
                     "paradigm": "general",
@@ -3053,13 +2979,17 @@ def _handle_revise_proposal(args, **kw):
 
     marker = work_dir / "middle_process" / "proposal.confirmed"
     if not marker.is_file():
-        if (work_dir / "plan" / "pipeline_record.json").is_file():
-            # Exported before export_repo kept the run state in middle_process/.
+        if (
+            (work_dir / "plan" / "pipeline_record.json").is_file()
+            or (work_dir / "plan" / "reasoning.md").is_file()
+        ):
+            # Delivered repo was pruned (middle_process/ and auxiliary plan/*
+            # removed on clean export), so its plan cannot be revised in place.
             return json.dumps({
                 "success": False,
                 "code": "run_state_removed",
-                "error": ("This work dir was exported by an older EasyBCI that deleted middle_process/ "
-                          "(confirm marker, routing table, inspection), so its plan cannot be revised in place."),
+                "error": ("This work dir has already been exported and pruned (middle_process/ "
+                          "and auxiliary plan state removed), so its plan cannot be revised in place."),
                 "fix_hint": ("Tell the user. To apply the change, start a new run on a NEW work dir "
                              "(e.g. <name>_v2_preprocess_work_dir): scan_dataset_quality / deep_inspect → "
                              "(define_decoder) → plan_pipeline with the revised steps → confirm. Do not "
@@ -3306,7 +3236,6 @@ def _handle_inspect_directory(directory: str, args: dict, kw: dict) -> str:
     """
     from easybci_lib.tools.neural_processing.io.loader import load_neural
     from easybci_lib.tools.neural_processing.preprocess.memory_strategy import should_use_sampling
-    import numpy as np
 
     signal_files = _scan_directory_for_signals(directory)
     if not signal_files:
@@ -4158,11 +4087,6 @@ def resolve_work_dir(data_path: str, output_base_dir: str | None = None) -> str:
     if not os.access(default_base, os.W_OK):
         default_base = parent
     return str(default_base / f"{parent.name}_preprocess_work_dir")
-
-
-def _derive_work_dir(data_path: str) -> str:
-    """Backward-compatible thin wrapper around resolve_work_dir (no base dir)."""
-    return resolve_work_dir(data_path)
 
 
 def _handle_resume_preprocessing(args, **kw):
@@ -5190,19 +5114,29 @@ def _handle_suggest_pipeline(args, **kw):
     return cap_return(result)
 
 
-def _research_for_suggestion(modality, paradigm, user_intent, level):
+def _research_for_suggestion(modality, paradigm, user_intent, level, *, analysis_goal="generic", scenario="research"):
     """Run web research and return evidence dict (or None on failure)."""
     from easybci_lib.tools.neural_processing.research.query_builder import build_queries
     from easybci_lib.tools.neural_processing.research.search_cache import SearchCache
     from easybci_lib.tools.neural_processing.research.evidence_synthesizer import synthesize_evidence
 
+    if _get_determinism_config is not None and _get_determinism_config().web_mode in ("frozen", "off"):
+        return None
+
     question = user_intent or f"{paradigm} {modality} preprocessing best practices"
+    cache_key = f"goal={(analysis_goal or 'generic').strip().lower()}|scenario={(scenario or 'research').strip().lower()}"
     cache = SearchCache()
-    cached = cache.get(modality, paradigm, question)
+    cached = cache.get(modality, paradigm, question, cache_key=cache_key)
     if cached:
         return cached
 
-    queries = build_queries(level=level, modality=modality, paradigm=paradigm, question=question)
+    queries = build_queries(
+        level=level,
+        modality=modality,
+        paradigm=paradigm,
+        question=question,
+        analysis_goal=analysis_goal,
+    )
     if not queries:
         return None
 
@@ -5222,7 +5156,9 @@ def _research_for_suggestion(modality, paradigm, user_intent, level):
     evidence = report.to_dict()
     evidence["provider"] = provider_name
     evidence["discarded"] = _discarded
-    cache.put(modality, paradigm, question, evidence)
+    if _get_determinism_config is not None:
+        evidence["web_mode"] = _get_determinism_config().web_mode
+    cache.put(modality, paradigm, question, evidence, cache_key=cache_key)
     return evidence
 
 
@@ -5343,7 +5279,7 @@ def _classify_label_from_fingerprint(fingerprint) -> dict:
         return None
 
     try:
-        from easybci_lib.tools.neural_processing.io.label_classifier import classify_label_type, LabelType
+        from easybci_lib.tools.neural_processing.io.label_classifier import classify_label_type
     except ImportError:
         return None
 
@@ -6059,6 +5995,11 @@ def _handle_propose_pipeline_evidence(args, **kw):
     # the latest version. mark_proposal_confirmed reads this envelope and
     # materializes plan/ files (and pipeline.yaml for the legacy path) only
     # when the user actually confirms.
+    _web_snap_text = (
+        _build_session_snapshot_json()
+        if _build_session_snapshot_json is not None
+        else None
+    )
     envelope = {
         "version": "1",
         "kind": "evidence",
@@ -6082,6 +6023,7 @@ def _handle_propose_pipeline_evidence(args, **kw):
             "proposal.json": proposal_json_text,
             "goal.json": goal_json_text,
             "web_evidence.json": web_evidence_json_text,
+            **({"web_evidence_snapshot.json": _web_snap_text} if _web_snap_text else {}),
             "reasoning.md": reasoning_md_text,
             **_alg["plan_files"],
             **({"dataset_understanding.json": json.dumps(_wplan["understanding"], ensure_ascii=False, indent=2)}
@@ -6281,15 +6223,6 @@ def _handle_propose_pipeline(args, **kw):
         output_path = str(_Path(work_dir) / "results" / f"{input_stem}_preprocessed.{chosen_format}")
     else:
         from pathlib import Path as _Path
-        # Reverse-engineer work_dir from the agent-supplied output_path. Three
-        # legitimate shapes the agent passes:
-        #   (1) <work_dir>/results/<file>.<ext> → work_dir = parent.parent
-        #   (2) <work_dir>/<file>.<ext>         → work_dir = parent
-        #   (3) <work_dir>                      → work_dir = output_path itself
-        # Shape (3) used to fall through to (2), giving work_dir = parent
-        # (the directory ABOVE work_dir). That dropped pipeline.yaml / plan/
-        # one level too high and polluted the sibling tree — exactly what users
-        # reported when output_path = ".../our_EEG_preprocess_work_dir".
         _out = _Path(output_path)
         _treat_as_dir = (
             _out.is_dir()
@@ -6439,6 +6372,11 @@ def _handle_propose_pipeline(args, **kw):
     # fallback (_write_reasoning_md), matching the pre-refactor husk-path
     # behaviour. Use the evidence-driven step form to get reasoning.md at
     # confirm time.
+    _web_snap_text = (
+        _build_session_snapshot_json()
+        if _build_session_snapshot_json is not None
+        else None
+    )
     envelope = {
         "version": "1",
         "kind": "legacy",
@@ -6464,6 +6402,7 @@ def _handle_propose_pipeline(args, **kw):
             "proposal.json": proposal_json_text,
             "goal.json": goal_json_text,
             "web_evidence.json": web_evidence_json_text,
+            **({"web_evidence_snapshot.json": _web_snap_text} if _web_snap_text else {}),
             **_alg["plan_files"],
             **({"dataset_understanding.md": _pre_steps_md} if _pre_steps_md else {}),
             **({"dataset_understanding.json": json.dumps(_wplan["understanding"], ensure_ascii=False, indent=2)}
@@ -6472,10 +6411,6 @@ def _handle_propose_pipeline(args, **kw):
     }
     staged_path = middle_dir / "proposal.staged.json"
 
-    # Symmetric Phase-1 gate: refuse propose after prior confirmation.
-    # See _reject_if_already_confirmed / _handle_propose_pipeline_evidence
-    # for the shared rationale — this branch previously silently unlinked
-    # the marker, which was the propose-side half of the resume-time loop.
     _rej = _reject_if_already_confirmed(work_dir, "propose_pipeline")
     if _rej is not None:
         return json.dumps(_rej)
@@ -6656,10 +6591,6 @@ def _do_handle_plan_pipeline(args, **kw):
     from easybci_lib.tools.neural_processing.preprocess.analysis_goals import (
         REGISTRY as _GOAL_REGISTRY,
     )
-    # Floor-not-authority (shared principles §二·五): built-in REGISTRY is the
-    # floor; third-party goals registered via `register_analysis_goal`
-    # (~/.easybci/skills/analysis_goals/*.yaml) are unioned in so a goal the
-    # agent just self-registered is actually accepted here, not rejected.
     _goal_reg = dict(_GOAL_REGISTRY)
     try:
         from easybci_lib.tools.neural_processing.preprocess.analysis_goals_loader import (
@@ -6933,6 +6864,14 @@ def _shape_web_evidence_payload(evidence: dict, *, question: str = "") -> dict:
         "citations": trimmed_citations,
         "confidence": evidence.get("confidence"),
     }
+    if evidence.get("evidence_digest"):
+        payload["evidence_digest"] = evidence["evidence_digest"]
+    if evidence.get("web_mode"):
+        payload["web_mode"] = evidence["web_mode"]
+    if evidence.get("from_cache"):
+        payload["from_cache"] = True
+    if evidence.get("from_snapshot"):
+        payload["from_snapshot"] = True
     if evidence.get("conflicts") is not None:
         payload["conflicts"] = evidence["conflicts"]
     if evidence.get("applied_to_steps") is not None:
@@ -6968,6 +6907,12 @@ def _research_preprocessing_available() -> tuple[bool, str]:
     entry = registry.get_entry("research_preprocessing")
     if entry is None or entry.handler is None:
         return False, "research_preprocessing tool not registered"
+    if _get_determinism_config is not None:
+        _wmode = _get_determinism_config().web_mode
+        if _wmode in ("frozen", "off"):
+            return False, f"web research disabled (determinism.web_mode={_wmode})"
+        if _wmode == "replay":
+            return True, ""
     try:
         from easybci_agent.web_search_registry import diagnose_active_provider
     except ImportError:
@@ -7713,9 +7658,6 @@ def _do_handle_generate_code(args, **kw):
     if _write_validation_bundle is not None:
         written += _write_validation_bundle(work_dir)
 
-    # Static routing-safety check on the freshly-written code/. Multi-input
-    # mode is mandatory for safety: any stage script that still derives
-    # (sub, ses) from the raw stem is a regression of the multi-session fix.
     try:
         from easybci_lib.tools.neural_processing.codegen.code_standard_check import (
             run_routing_safety_check,
@@ -8144,10 +8086,11 @@ def _handle_export_repo(args, **kw):
             _vr_residual = list(_vr.unrepairable or [])
 
         from easybci_lib.tools.neural_processing.export.finalize import (
-            _cleanup_middle_process,
+            _prune_delivered_repo,
             _should_keep_middle_process,
         )
 
+        _plan_pruned = False
         if not _cc_ok:
             _cleanup_reason = "contract_check_failed"
         elif _vr_residual:
@@ -8157,17 +8100,18 @@ def _handle_export_repo(args, **kw):
         else:
             _mp = _wd_path / "middle_process"
             _existed = _mp.is_dir()
-            _cleanup_middle_process(_wd_path, "ok")  # honors env-pin internally too
-            # The run's state stays (layout_spec.is_middle_process_state); everything else goes.
-            _cleaned = _existed and all(_is_mp_state(p.name) for p in _mp.iterdir())
+            _prune_info = _prune_delivered_repo(_wd_path, "ok")  # honors env-pin internally too
+            _cleaned = _existed and bool(_prune_info.get("middle_process_removed"))
+            _plan_pruned = bool(_prune_info.get("plan_auxiliary_removed", 0) > 0)
             if not _cleaned and _existed:
                 _cleanup_reason = "cleanup_failed"
     except Exception:
         logger.exception("middle_process cleanup failed at export_repo tail — ignoring")
         _cleanup_reason = "cleanup_exception"
+        _plan_pruned = False
 
-    # Append hygiene fields to the result (backward-compatible add).
     result["middle_process_cleaned"] = _cleaned
+    result["plan_pruned"] = _plan_pruned
     result["cleanup_skipped_reason"] = _cleanup_reason
 
     return json.dumps(result, default=str)
@@ -8254,29 +8198,6 @@ def _handle_batch_process(args, **kw):
     segment_duration = args.get("segment_duration", 2.0)
     stride = args.get("stride", 1.0)
     max_workers = args.get("max_workers", 4)
-
-    # Environment recommendation for large batches
-    try:
-        from easybci_lib.tools.environments.advisor import recommend_environment
-        import os
-        total_size_mb = sum(os.path.getsize(f) for f in matched_files) / (1024 * 1024)
-        env_rec = recommend_environment(
-            data_size_mb=total_size_mb,
-            n_subjects=len(matched_files),
-            operation="batch",
-        )
-        if env_rec.recommended != "local":
-            return json.dumps({
-                "success": True,
-                "environment_recommendation": env_rec.to_dict(),
-                "message": (
-                    f"Recommend using {env_rec.recommended} environment: {env_rec.reason} "
-                    f"Set environment in config or proceed with local execution."
-                ),
-                "n_files": len(matched_files),
-            }, default=str)
-    except Exception:
-        pass
 
     result = build_repro_repo(
         matched_files, work_dir=output_dir, modality=modality,
@@ -8739,8 +8660,6 @@ def _render_batch_preview_block(preview, dropped_companions, coverage):
 
 
 # ---------------------------------------------------------------------------
-# Registration — 10 primary tools + backward-compatible aliases
-# ---------------------------------------------------------------------------
 
 # 1. inspect_data (primary) + inspect_neural (alias)
 registry.register(
@@ -8904,11 +8823,6 @@ registry.register(
     dynamic_schema_overrides=_goal_enum_schema_override(PLAN_PIPELINE_SCHEMA),
 )
 
-# suggest_pipeline / propose_pipeline are aliases of plan_pipeline sharing
-# the same handler. They are registered under a separate internal toolset
-# ("neural-alias") so they don't appear in resolve_toolset("neural") and
-# their schemas are never emitted to the model (saves ~3.4K tok). They
-# remain dispatchable for backward compat (SKILL.md / proven-pipeline refs).
 registry.register(
     name="suggest_pipeline",
     toolset="neural-alias",
@@ -9235,6 +9149,7 @@ def _handle_research_preprocessing(args, **kw):
         "queries_executed": len(search_results),
         "provider": provider_name,
         "discarded": discarded,
+        **({"web_mode": _get_determinism_config().web_mode} if _get_determinism_config is not None else {}),
         **report.to_dict(),
     }
 
@@ -9284,12 +9199,18 @@ def _execute_research_searches(
         filter_results,
     )
 
-    provider, errors = diagnose_active_provider("search")
-    if provider is None:
-        if errors:
-            return [], [f"{e.provider}: {e.reason}" for e in errors], None, []
-        logger.warning("No web search provider available for research_preprocessing")
-        return [], ["no web search provider configured"], None, []
+    _det_mode = _get_determinism_config().web_mode if _get_determinism_config is not None else "live"
+    if _det_mode in ("frozen", "off"):
+        return [], [f"web search disabled (determinism.web_mode={_det_mode})"], None, []
+
+    provider = None
+    if _det_mode != "replay":
+        provider, errors = diagnose_active_provider("search")
+        if provider is None:
+            if errors:
+                return [], [f"{e.provider}: {e.reason}" for e in errors], None, []
+            logger.warning("No web search provider available for research_preprocessing")
+            return [], ["no web search provider configured"], None, []
 
     results: list = []
     per_query_errors: list[str] = []
@@ -9351,7 +9272,7 @@ def _execute_research_searches(
     # the behavior is byte-for-byte identical to snippet-only synthesis.
     _enrich_with_extracted_content(results)
 
-    return results, per_query_errors, ", ".join(sorted(answered)) or provider.name, discarded
+    return results, per_query_errors, ", ".join(sorted(answered)) or (provider.name if provider else "snapshot"), discarded
 
 
 def _enrich_with_extracted_content(results: list) -> None:
@@ -9363,17 +9284,24 @@ def _enrich_with_extracted_content(results: list) -> None:
     """
     if not results or extract_with_failover is None:
         return
+    if _get_determinism_config is not None and _get_determinism_config().web_mode in ("frozen", "off"):
+        return
     try:
-        # Collect the single top URL per query (cap total to 2 to bound latency).
-        top_urls: list[str] = []
+        # Collect the single top URL per query in deterministic sorted order
+        # (cap total to 2 to bound latency).
+        candidate_urls: list[str] = []
+        seen_canon: set[str] = set()
         for result_set in results:
             web_results = result_set.get("results") or []
             if web_results:
                 url = web_results[0].get("url")
                 if url:
-                    top_urls.append(url)
-            if len(top_urls) >= 2:
-                break
+                    cu = _canonicalize_url(url) if _canonicalize_url is not None else url
+                    if cu not in seen_canon:
+                        seen_canon.add(cu)
+                        candidate_urls.append(url)
+        candidate_urls.sort(key=lambda u: _canonicalize_url(u) if _canonicalize_url is not None else u)
+        top_urls = candidate_urls[:2]
         if not top_urls:
             return
 

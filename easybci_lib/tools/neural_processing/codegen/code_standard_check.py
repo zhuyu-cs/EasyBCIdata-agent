@@ -552,11 +552,6 @@ def has_blocking_violations(violations: Sequence[Dict[str, Any]]) -> bool:
 
 
 # --------------------------------------------------------------------------
-# Routing-safety check — used by the dispatcher after codegen writes the
-# script files. Catches the regression where pipeline.py / qc.py / build_ai_ready.py
-# derive ``(subject_id, session_id)`` from ``Path(raw).stem`` instead of the
-# routing table. The check is purely textual; it doesn't import the script.
-# --------------------------------------------------------------------------
 
 _ROUTING_SAFETY_BANS: tuple[tuple[str, str], ...] = (
     # (regex pattern, human-readable rule name)

@@ -433,8 +433,6 @@ def verify_layout_strict_multi(
 
     errors: List[str] = []
 
-    # Read analysis_goal from plan/proposal.json once — same source as
-    # check_contract(). Used to gate the AI_ready expectation.
     goal = "generic"
     try:
         proposal_path = wd / "plan" / "proposal.json"
@@ -445,9 +443,6 @@ def verify_layout_strict_multi(
     except Exception:  # noqa: BLE001
         pass
 
-    # deliverables — same proposal.json source as goal, with legacy fallback
-    # (resolve_deliverables infers ai_ready from on-disk AI_ready artefacts so
-    # a legacy completed run is not false-reported as missing ai_ready).
     from easybci_lib.tools.neural_processing.preprocess.deliverables import (
         resolve_deliverables as _resolve_deliverables,
     )
@@ -632,9 +627,14 @@ def validate_mini_repo(work_dir: str) -> Dict[str, Any]:
             for f in _LAYOUT.validation_files:
                 if not (vdir / f).is_file():
                     missing.append(f"{vdir.relative_to(root).as_posix()}/{f}")
-        # A pipeline_record under plan/ is the explainability anchor.
-        if (root / "plan").is_dir() and not (root / "plan" / "pipeline_record.json").is_file():
-            missing.append("plan/pipeline_record.json")
+        # Explainability anchor under plan/: reasoning.md (retained after final
+        # repo pruning) or pipeline_record.json (present during active builds).
+        if (
+            (root / "plan").is_dir()
+            and not (root / "plan" / "reasoning.md").is_file()
+            and not (root / "plan" / "pipeline_record.json").is_file()
+        ):
+            missing.append("plan/reasoning.md")
         # preprocessed_output must contain at least one subject (continuous or
         # epoched). Empty preprocessed_output/ means the run dropped its
         # outputs into middle_process/ or never produced any.

@@ -5,7 +5,7 @@ the composition + delegation decomposition of the monolithic agent class.
 """
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from easybci_agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY,
@@ -175,14 +175,6 @@ class SystemPromptBuilder:
         platform_key = (agent.platform or "").lower().strip()
         if platform_key in PLATFORM_HINTS:
             stable_parts.append(PLATFORM_HINTS[platform_key])
-        elif platform_key:
-            try:
-                from services.gateway.platform_registry import platform_registry
-                _entry = platform_registry.get(platform_key)
-                if _entry and _entry.platform_hint:
-                    stable_parts.append(_entry.platform_hint)
-            except Exception:
-                pass
 
         # ── Context tier (cwd-dependent, may change between sessions) ─
         context_parts: List[str] = []
@@ -218,16 +210,22 @@ class SystemPromptBuilder:
             except Exception:
                 pass
 
+        from easybci_agent.determinism import get_determinism_config
         from easybci_lib.time_utils import now as _easybci_now
-        now = _easybci_now()
-        timestamp_line = f"Conversation started: {now.strftime('%A, %B %d, %Y %I:%M %p')}"
-        if agent.pass_session_id and agent.session_id:
-            timestamp_line += f"\nSession ID: {agent.session_id}"
+
+        det_cfg = get_determinism_config()
+        meta_lines: List[str] = []
+        if not det_cfg.freeze_prompt_metadata:
+            now = _easybci_now()
+            meta_lines.append(f"Conversation started: {now.strftime('%A, %B %d, %Y %I:%M %p')}")
+            if agent.pass_session_id and agent.session_id:
+                meta_lines.append(f"Session ID: {agent.session_id}")
         if agent.model:
-            timestamp_line += f"\nModel: {agent.model}"
+            meta_lines.append(f"Model: {agent.model}")
         if agent.provider:
-            timestamp_line += f"\nProvider: {agent.provider}"
-        volatile_parts.append(timestamp_line)
+            meta_lines.append(f"Provider: {agent.provider}")
+        if meta_lines:
+            volatile_parts.append("\n".join(meta_lines))
 
         return {
             "stable":   "\n\n".join(p.strip() for p in stable_parts   if p and p.strip()),

@@ -129,14 +129,6 @@ def _compile(keywords: Sequence[str]) -> Optional[re.Pattern]:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-def keyword_matches_label(label: str, keywords: Sequence[str]) -> bool:
-    """True if any keyword matches ``label`` at a word start (case-insensitive)."""
-    rx = _compile(keywords)
-    if rx is None:
-        return False
-    return rx.search(str(label)) is not None
-
-
 def label_reject_mask(
     annotations: Optional[Dict[str, Sequence]],
     keywords: Sequence[str],

@@ -36,25 +36,6 @@ def redact_key(key: str) -> str:
     return mask_secret(key, empty=color("(not set)", Colors.DIM))
 
 
-def _format_iso_timestamp(value) -> str:
-    """Format ISO timestamps for status output, converting to local timezone."""
-    if not value or not isinstance(value, str):
-        return "(unknown)"
-    from datetime import datetime, timezone
-    text = value.strip()
-    if not text:
-        return "(unknown)"
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-    except Exception:
-        return value
-    return parsed.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-
-
 def _configured_model_label(config: dict) -> str:
     """Return the configured default model from config.yaml."""
     model_cfg = config.get("model")

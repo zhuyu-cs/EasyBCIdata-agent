@@ -44,7 +44,6 @@ _SES_RE = re.compile(r"ses-([A-Za-z0-9]+)")
 _TIMESTAMP_PATTERNS: tuple[re.Pattern[str], ...] = (
     # YYYY_MM_DD_HHMM, e.g. "Acq 2026_05_22_1623"
     re.compile(r"(\d{4})_(\d{2})_(\d{2})_(\d{3,4})"),
-    # YYYY-MM-DD-HHMM, e.g. "rec-2026-05-22-1623"
     re.compile(r"(\d{4})-(\d{2})-(\d{2})-(\d{3,4})"),
     # YYYYMMDD_HHMM or YYYYMMDDTHHMM, e.g. "20260522_1623"
     re.compile(r"(\d{8})[T_](\d{4})"),

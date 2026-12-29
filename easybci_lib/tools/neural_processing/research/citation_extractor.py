@@ -22,7 +22,8 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any
+
+from easybci_agent.web_snapshot import canonicalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,9 @@ def _cache_dir() -> Path:
 
 
 def _cache_key(url: str, question: str, model_id: str) -> str:
-    raw = f"{url}|{question}|{model_id}".encode("utf-8")
+    canon_url = canonicalize_url(url) or (url or "").strip()
+    norm_q = " ".join((question or "").strip().lower().split())
+    raw = f"{canon_url}|{norm_q}|{model_id}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
@@ -225,7 +228,7 @@ def extract_citation(
             task="web_extract",
             timeout=_resolve_llm_timeout(),
             messages=messages,
-            temperature=0.1,
+            temperature=0.0,
             max_tokens=_resolve_extract_max_tokens(),
             fallback_input_chars=64_000,
         )
@@ -255,7 +258,7 @@ def extract_citation(
     key_information = str(parsed.get("key_information", "")).strip()
     key_params_raw = parsed.get("key_params", [])
     if isinstance(key_params_raw, list):
-        key_params = [str(x).strip() for x in key_params_raw if str(x).strip()]
+        key_params = sorted({str(x).strip() for x in key_params_raw if str(x).strip()})
     else:
         key_params = []
 

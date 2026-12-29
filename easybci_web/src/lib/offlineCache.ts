@@ -51,15 +51,6 @@ export function loadSessionList(): { sessions: SessionInfo[]; cachedAt: number }
   }
 }
 
-export function clearSessionList(): void {
-  if (typeof window === "undefined") return;
-  try {
-    localStorage.removeItem(SESSION_LIST_KEY);
-  } catch {
-    /* ignore */
-  }
-}
-
 // ── Pending message queue ────────────────────────────────────────────
 
 /** Discard a pending message after this many failed flush attempts (B4). */
@@ -157,13 +148,4 @@ export function bumpPendingAttempt(id: string): boolean {
   const dropped = items[idx].attempts >= PENDING_MAX_ATTEMPTS;
   writeQueue(dropped ? items.filter((m) => m.id !== id) : items);
   return dropped;
-}
-
-export function clearPendingMessages(): void {
-  if (typeof window === "undefined") return;
-  try {
-    localStorage.removeItem(PENDING_QUEUE_KEY);
-  } catch {
-    /* ignore */
-  }
 }

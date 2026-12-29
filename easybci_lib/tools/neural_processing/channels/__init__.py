@@ -1,4 +1,3 @@
-"""Channel management — cross-subject alignment and positions."""
+"""Channel management — standard electrode positions."""
 
-from .mapper import ChannelMapper
 from .positions import get_positions

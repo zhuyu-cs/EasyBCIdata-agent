@@ -16,9 +16,6 @@ from easybci_cli.config import cfg_get, load_config, save_config
 from easybci_cli.colors import Colors, color
 from easybci_cli.platforms import PLATFORMS as _PLATFORMS
 
-# Backward-compatible view: {key: label_string} so existing code that
-# iterates ``PLATFORMS.items()`` or calls ``PLATFORMS.get(key)`` keeps
-# working without changes to every call site.
 PLATFORMS = {k: info.label for k, info in _PLATFORMS.items() if k != "api_server"}
 
 # ─── Config Helpers ───────────────────────────────────────────────────────────

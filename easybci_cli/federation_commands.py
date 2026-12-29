@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
-from pathlib import Path
 from typing import Any
 
 from easybci_cli import cli_output

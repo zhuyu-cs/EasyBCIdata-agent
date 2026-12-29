@@ -660,7 +660,6 @@ def _derive_chat_session_id(
     return f"api-{digest}"
 
 
-
 class APIServerAdapter(BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
@@ -801,13 +800,6 @@ class APIServerAdapter(BasePlatformAdapter):
     # Session header helpers
     # ------------------------------------------------------------------
 
-    # Soft length cap for session identifiers.  Headers are bounded in
-    # aggregate by aiohttp (``client_max_size`` / default 8 KiB per
-    # header), but we impose a tighter limit on the session headers so a
-    # caller can't burn memory by passing a multi-kilobyte "session key".
-    # 256 chars is well above any realistic stable channel identifier
-    # (e.g. ``agent:main:webui:dm:user-42``) while staying small enough
-    # that the sanitized form is safe to pass into Honcho / state.db.
     _MAX_SESSION_HEADER_LEN = 256
 
     def _parse_session_key_header(
@@ -910,7 +902,7 @@ class APIServerAdapter(BasePlatformAdapter):
         providers (e.g. Honcho) can scope their per-chat state correctly
         — matching the semantics of the native gateway's ``session_key``.
         """
-        from run_agent import AIAgent
+        from easybci_agent.run_agent import AIAgent
         from services.gateway.run import _resolve_runtime_agent_kwargs, _resolve_gateway_model, _load_gateway_config, GatewayRunner
         from easybci_cli.tools_config import _get_platform_tools
         from easybci_cli.config import load_config, cfg_get
@@ -1322,11 +1314,6 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=400,
             )
 
-        # Allow caller to scope long-term memory (e.g. Honcho) with a
-        # stable per-channel identifier via X-EasyBCI-Session-Key.  This
-        # is independent of X-EasyBCI-Session-Id: the key persists across
-        # transcripts while the id rotates when the caller starts a new
-        # transcript (i.e. /new semantics).  See _parse_session_key_header.
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
@@ -1823,8 +1810,6 @@ class APIServerAdapter(BasePlatformAdapter):
         # Track open function_call items by name so we can emit a matching
         # ``done`` event when the tool completes.  Order preserved.
         pending_tool_calls: List[Dict[str, Any]] = []
-        # Output items we've emitted so far (used to build the terminal
-        # response.completed payload).  Kept in the order they appeared.
         emitted_items: List[Dict[str, Any]] = []
         # Monotonic counter for output_index (spec requires it).
         output_index = 0
@@ -2377,7 +2362,6 @@ class APIServerAdapter(BasePlatformAdapter):
 
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
-        interactive_clarify = bool(body.get("interactive_clarify", False))
         conversation = body.get("conversation")
         store = body.get("store", True)
 
@@ -3020,6 +3004,8 @@ class APIServerAdapter(BasePlatformAdapter):
         if (wd / "plan" / "proposal.json").is_file():
             return True
         if (wd / "plan" / "goal.json").is_file():
+            return True
+        if (wd / "plan" / "reasoning.md").is_file():
             return True
         mp = wd / "middle_process"
         if mp.is_dir():
@@ -4418,12 +4404,3 @@ class APIServerAdapter(BasePlatformAdapter):
         Not used — HTTP request/response cycle handles delivery directly.
         """
         return SendResult(success=False, error="API server uses HTTP request/response, not send()")
-
-    async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
-        """Return basic info about the API server."""
-        return {
-            "name": "API Server",
-            "type": "api",
-            "host": self._host,
-            "port": self._port,
-        }

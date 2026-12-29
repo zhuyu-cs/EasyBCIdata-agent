@@ -31,7 +31,7 @@ import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set
 
 from easybci_lib.constants import get_easybci_home
 
@@ -69,56 +69,8 @@ def _usage_file_lock():
         fd.close()
 
 
-def _archive_dir() -> Path:
-    return _skills_dir() / ".archive"
-
-
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _parse_iso_timestamp(value: Any) -> Optional[datetime]:
-    """Parse an ISO timestamp defensively for activity comparisons."""
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def latest_activity_at(record: Dict[str, Any]) -> Optional[str]:
-    """Return the newest actual activity timestamp for a usage record.
-
-    "Activity" means a skill was used, viewed, or patched. Creation time is
-    intentionally excluded so callers can still distinguish never-active skills;
-    lifecycle code can fall back to ``created_at`` as its own anchor.
-    """
-    latest_dt: Optional[datetime] = None
-    latest_raw: Optional[str] = None
-    for key in ("last_used_at", "last_viewed_at", "last_patched_at"):
-        raw = record.get(key)
-        dt = _parse_iso_timestamp(raw)
-        if dt is None:
-            continue
-        if latest_dt is None or dt > latest_dt:
-            latest_dt = dt
-            latest_raw = str(raw)
-    return latest_raw
-
-
-def activity_count(record: Dict[str, Any]) -> int:
-    """Return the total observed activity count across use/view/patch events."""
-    total = 0
-    for key in ("use_count", "view_count", "patch_count"):
-        try:
-            total += int(record.get(key) or 0)
-        except (TypeError, ValueError):
-            continue
-    return total
 
 
 # ---------------------------------------------------------------------------
@@ -186,56 +138,6 @@ def _read_hub_installed_names() -> Set[str]:
     return set()
 
 
-def list_agent_created_skill_names() -> List[str]:
-    """Enumerate skills explicitly authored by the agent.
-
-    The curator operates exclusively on this set. Skills are only eligible
-    after ``skill_manage(action="create")`` marks them in ``.usage.json``;
-    manually authored skills must not be inferred from filesystem location.
-    Bundled / hub skills are maintained by their upstream sources and must
-    never be pruned here.
-    """
-    base = _skills_dir()
-    if not base.exists():
-        return []
-    bundled = _read_bundled_manifest_names()
-    hub = _read_hub_installed_names()
-    off_limits = bundled | hub
-    usage = load_usage()
-
-    names: List[str] = []
-    # Top-level SKILL.md files (flat layout) AND nested category/skill/SKILL.md
-    for skill_md in base.rglob("SKILL.md"):
-        # Skip anything under .archive or .hub
-        try:
-            rel = skill_md.relative_to(base)
-        except ValueError:
-            continue
-        parts = rel.parts
-        if parts and (parts[0].startswith(".") or parts[0] == "node_modules"):
-            continue
-        name = _read_skill_name(skill_md, fallback=skill_md.parent.name)
-        if name in off_limits:
-            continue
-        if not _is_curator_managed_record(usage.get(name)):
-            continue
-        names.append(name)
-    return sorted(set(names))
-
-
-def list_archived_skill_names() -> List[str]:
-    """Enumerate skills in ``~/.easybci/skills/.archive/``.
-
-    Archive layout is flat (``.archive/<skill>/``) as set by ``archive_skill``,
-    so the directory name is the skill name. Used by ``easybci curator
-    list-archived`` to help users pass a name to ``easybci curator restore``.
-    """
-    archive_root = _archive_dir()
-    if not archive_root.exists():
-        return []
-    return sorted({p.name for p in archive_root.iterdir() if p.is_dir()})
-
-
 def _read_skill_name(skill_md: Path, fallback: str) -> str:
     """Parse the `name:` field from a SKILL.md YAML frontmatter."""
     try:
@@ -261,13 +163,6 @@ def is_agent_created(skill_name: str) -> bool:
     """Whether *skill_name* is neither bundled nor hub-installed."""
     off_limits = _read_bundled_manifest_names() | _read_hub_installed_names()
     return skill_name not in off_limits
-
-
-def _is_curator_managed_record(record: Any) -> bool:
-    """Return True when a usage record opts a skill into curator management."""
-    if not isinstance(record, dict):
-        return False
-    return record.get("created_by") == "agent" or record.get("agent_created") is True
 
 
 # ---------------------------------------------------------------------------
@@ -411,26 +306,6 @@ def mark_agent_created(skill_name: str) -> None:
     _mutate(skill_name, _apply)
 
 
-def set_state(skill_name: str, state: str) -> None:
-    """Set lifecycle state. No-op if *state* is invalid."""
-    if state not in _VALID_STATES:
-        logger.debug("set_state: invalid state %r for %s", state, skill_name)
-        return
-    def _apply(rec: Dict[str, Any]) -> None:
-        rec["state"] = state
-        if state == STATE_ARCHIVED:
-            rec["archived_at"] = _now_iso()
-        elif state == STATE_ACTIVE:
-            rec["archived_at"] = None
-    _mutate(skill_name, _apply)
-
-
-def set_pinned(skill_name: str, pinned: bool) -> None:
-    def _apply(rec: Dict[str, Any]) -> None:
-        rec["pinned"] = bool(pinned)
-    _mutate(skill_name, _apply)
-
-
 def forget(skill_name: str) -> None:
     """Drop a skill's usage entry entirely. Called when the skill is deleted."""
     if not skill_name:
@@ -443,98 +318,6 @@ def forget(skill_name: str) -> None:
                 save_usage(data)
     except Exception as e:
         logger.debug("skill_usage.forget(%s) failed: %s", skill_name, e, exc_info=True)
-
-
-# ---------------------------------------------------------------------------
-# Archive / restore
-# ---------------------------------------------------------------------------
-
-def archive_skill(skill_name: str) -> Tuple[bool, str]:
-    """Move an agent-created skill directory to ~/.easybci/skills/.archive/.
-
-    Returns (ok, message). Never archives bundled or hub skills — callers are
-    responsible for checking provenance, but we double-check here as a safety net.
-    """
-    if not is_agent_created(skill_name):
-        return False, f"skill '{skill_name}' is bundled or hub-installed; never archive"
-
-    skill_dir = _find_skill_dir(skill_name)
-    if skill_dir is None:
-        return False, f"skill '{skill_name}' not found"
-
-    archive_root = _archive_dir()
-    try:
-        archive_root.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        return False, f"failed to create archive dir: {e}"
-
-    # Flatten any category nesting into a single ".archive/<skill>/" so restores
-    # are simple. If a collision exists, append a timestamp.
-    dest = archive_root / skill_dir.name
-    if dest.exists():
-        dest = archive_root / f"{skill_dir.name}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-
-    try:
-        skill_dir.rename(dest)
-    except OSError as e:
-        # Cross-device — fall back to shutil.move
-        import shutil
-        try:
-            shutil.move(str(skill_dir), str(dest))
-        except Exception as e2:
-            return False, f"failed to archive: {e2}"
-
-    set_state(skill_name, STATE_ARCHIVED)
-    return True, f"archived to {dest}"
-
-
-def restore_skill(skill_name: str) -> Tuple[bool, str]:
-    """Move an archived skill back to ~/.easybci/skills/. Restores to the flat
-    top-level layout; original category nesting is NOT reconstructed.
-
-    Refuses to restore under a name that now collides with a bundled or
-    hub-installed skill — that would shadow the upstream version.
-    """
-    # If a bundled or hub skill has since been installed under the same
-    # name, refuse to restore rather than shadow it.
-    if not is_agent_created(skill_name):
-        return False, (
-            f"skill '{skill_name}' is now bundled or hub-installed; "
-            "restore would shadow the upstream version"
-        )
-    archive_root = _archive_dir()
-    if not archive_root.exists():
-        return False, "no archive directory"
-
-    # Try exact name match first, then any prefix match (for timestamped dupes).
-    # Recursive walk handles nested archive layouts (e.g. .archive/<category>/<skill>/)
-    # left behind by older archive paths or external imports.
-    candidates = [p for p in archive_root.rglob("*") if p.is_dir() and p.name == skill_name]
-    if not candidates:
-        candidates = sorted(
-            [p for p in archive_root.rglob("*")
-             if p.is_dir() and p.name.startswith(f"{skill_name}-")],
-            reverse=True,
-        )
-    if not candidates:
-        return False, f"skill '{skill_name}' not found in archive"
-
-    src = candidates[0]
-    dest = _skills_dir() / skill_name
-    if dest.exists():
-        return False, f"destination already exists: {dest}"
-
-    try:
-        src.rename(dest)
-    except OSError:
-        import shutil
-        try:
-            shutil.move(str(src), str(dest))
-        except Exception as e:
-            return False, f"failed to restore: {e}"
-
-    set_state(skill_name, STATE_ACTIVE)
-    return True, f"restored to {dest}"
 
 
 def _find_skill_dir(skill_name: str) -> Optional[Path]:
@@ -556,27 +339,3 @@ def _find_skill_dir(skill_name: str) -> Optional[Path]:
         if _read_skill_name(skill_md, fallback=skill_md.parent.name) == skill_name:
             return skill_md.parent
     return None
-
-
-# ---------------------------------------------------------------------------
-# Reporting — for the curator CLI / slash command
-# ---------------------------------------------------------------------------
-
-def agent_created_report() -> List[Dict[str, Any]]:
-    """Return a list of {name, state, pinned, last_activity_at, ...}
-    records for every agent-created skill. Missing usage records are backfilled
-    with defaults so callers can always index fields."""
-    data = load_usage()
-    rows: List[Dict[str, Any]] = []
-    for name in list_agent_created_skill_names():
-        rec = data.get(name)
-        if not isinstance(rec, dict):
-            rec = _empty_record()
-        base = _empty_record()
-        for k, v in base.items():
-            rec.setdefault(k, v)
-        row = {"name": name, **rec}
-        row["last_activity_at"] = latest_activity_at(row)
-        row["activity_count"] = activity_count(row)
-        rows.append(row)
-    return rows

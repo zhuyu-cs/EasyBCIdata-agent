@@ -109,6 +109,8 @@ OP_PARAMS: Dict[str, OpSpec] = {
     # --- re-reference
     "car": OpSpec(True), "bipolar_ref": OpSpec(True), "mastoid_reference": OpSpec(True),
     "reref_channels": OpSpec(True),
+    "common_median_ref": OpSpec(True, (Param("mode", "choice", pos=0, default="global",
+                                             values=("global", "shank")),)),
     "laplacian_ref": OpSpec(True, (Param("knn", "count", pos=0, default="4", lo=2, hi="n_channels",
                                          integer=True),), needs=("positions",)),
     # --- artifacts
@@ -137,6 +139,12 @@ OP_PARAMS: Dict[str, OpSpec] = {
     # --- spikes, MEG, fNIRS
     "threshold_spike": OpSpec(False, (Param("k", "threshold", pos=0, default="5.0", lo=1),)),
     "mua_binning": OpSpec(False, (Param("bin_ms", "duration", pos=0, default="25", lo=0),)),
+    "unit_qc": OpSpec(True, (
+        Param("max_isi_viol", "ratio", key="max_isi_viol", default="0.05", lo=0, hi=1),
+        Param("min_presence", "ratio", key="min_presence", default="0.5", lo=0, hi=1),
+        Param("max_amp_cutoff", "ratio", key="max_amp_cutoff", default="0.1", lo=0, hi=1),
+        Param("action", "choice", key="action", default="mark", values=("mark", "filter")),
+    )),
     "maxwell_filter": OpSpec(True),
     "modified_beer_lambert": OpSpec(False, (Param("ppf", "ratio", pos=0, default="6", lo=1),)),
     "short_separation_regression": OpSpec(True, (Param("max_dist", "length", pos=0, default="0.01", lo=0),)),

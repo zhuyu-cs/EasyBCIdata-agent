@@ -401,10 +401,6 @@ TOOL_USE_ENFORCEMENT_GUIDANCE = (
 # Add new patterns here when a model family needs explicit steering.
 TOOL_USE_ENFORCEMENT_MODELS = ("gpt", "gemini", "gemma", "grok", "glm")
 
-# OpenAI GPTexecution guidance.  Addresses known failure modes
-# where GPT models abandon work on partial results, skip prerequisite lookups,
-# hallucinate instead of using tools, and declare "done" without verification.
-# Inspired by patterns from OpenAI's GPT-5.4 prompting guide.
 OPENAI_MODEL_EXECUTION_GUIDANCE = (
     "# Execution discipline\n"
     "<tool_persistence>\n"
@@ -638,11 +634,6 @@ def _probe_remote_backend(env_type: str) -> str | None:
     formatted = "\n".join(f"  {p}" for p in pieces)
     _BACKEND_PROBE_CACHE[cache_key] = formatted
     return formatted
-
-
-def _clear_backend_probe_cache() -> None:
-    """Test helper — drop the backend probe cache so monkeypatched backends take effect."""
-    _BACKEND_PROBE_CACHE.clear()
 
 
 def _build_layout_contract_block() -> str:

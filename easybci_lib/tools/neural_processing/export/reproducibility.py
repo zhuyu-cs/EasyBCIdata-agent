@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir, rel_code as _rel_code
+from easybci_lib.tools.neural_processing.export.layout_spec import code_dir as _code_dir
 
 logger = logging.getLogger(__name__)
 
@@ -188,122 +188,6 @@ def verify_input_hash(mini_repo_dir: str, input_path: Optional[str] = None) -> D
             "expected": stored_hash[:16] + "...",
             "actual": actual_hash[:16] + "...",
         }
-
-
-def smoke_test_pipeline(
-    mini_repo_dir: str,
-    timeout_seconds: int = 300,
-    verify_output: bool = True,
-    python_executable: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Run the exported pipeline.py as a smoke test and verify output.
-
-    Executes code/run.py (or code/pipeline.py directly) in a subprocess,
-    optionally comparing output hash with existing results/.
-
-    Parameters
-    ----------
-    mini_repo_dir : str
-        Path to the mini-repo root directory.
-    timeout_seconds : int
-        Maximum execution time (default 5 minutes).
-    verify_output : bool
-        If True, compare output with existing results/.
-    python_executable : str, optional
-        Python binary to use. Default: same as current interpreter.
-
-    Returns
-    -------
-    Dict with: success, stdout, stderr, execution_time_s, output_verified, details.
-    """
-    repo = Path(mini_repo_dir)
-    code_dir = _code_dir(repo)
-    results_dir = repo / "results"
-
-    # Find the script to execute
-    run_script = code_dir / "run.py"
-    pipeline_script = code_dir / "pipeline.py"
-    config_path = repo / "plan" / "config.yaml"
-
-    if not pipeline_script.exists():
-        return {"success": False, "error": f"{_rel_code(repo, 'pipeline.py')} not found in mini-repo"}
-
-    python = python_executable or sys.executable
-
-    # Determine command
-    if run_script.exists() and config_path.exists():
-        cmd = [python, str(run_script), "--config", str(config_path)]
-    else:
-        cmd = [python, str(pipeline_script)]
-
-    # Capture existing output files and hashes for numerical verification
-    existing_hashes: Dict[str, str] = {}
-    existing_files: Dict[str, Path] = {}
-    search_roots = [repo / "preprocessed_output", results_dir]
-    if verify_output:
-        for root in search_roots:
-            if not root.exists():
-                continue
-            for f in sorted(root.rglob("*")):
-                if f.is_file() and f.suffix in (".pkl", ".npz", ".hdf5", ".h5", ".npy", ".nwb"):
-                    existing_hashes[f.name] = compute_file_hash(str(f))
-                    existing_files[f.name] = f
-
-    # Use a temp directory for smoke test output to avoid overwriting
-    with tempfile.TemporaryDirectory(prefix="easybci_smoke_") as tmp_out:
-        env_override = {
-            "EASYBCI_SMOKE_TEST": "1",
-            "EASYBCI_OUTPUT_DIR": tmp_out,
-        }
-        import os
-        env = {**os.environ, **env_override}
-
-        start_time = time.time()
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                cwd=str(code_dir),
-                env=env,
-            )
-            execution_time = time.time() - start_time
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "error": f"Pipeline execution timed out after {timeout_seconds}s",
-                "execution_time_s": timeout_seconds,
-            }
-        except OSError as exc:
-            return {"success": False, "error": f"Failed to execute pipeline: {exc}"}
-
-        result: Dict[str, Any] = {
-            "success": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "execution_time_s": round(execution_time, 2),
-            "stdout": proc.stdout[-2000:] if proc.stdout else "",
-            "stderr": proc.stderr[-2000:] if proc.stderr else "",
-        }
-
-        if proc.returncode != 0:
-            result["error"] = f"Pipeline exited with code {proc.returncode}"
-            return result
-
-        # Verify output consistency (numerical array comparison when reference files exist)
-        if verify_output and existing_hashes:
-            output_verified = _verify_output_consistency(
-                tmp_out, existing_hashes, ref_files=existing_files
-            )
-            result["output_verified"] = output_verified["verified"]
-            result["output_verdict"] = output_verified.get("verdict")
-            result["output_details"] = output_verified.get("details", "")
-            result["comparisons"] = output_verified.get("comparisons", [])
-        else:
-            result["output_verified"] = None
-            result["output_details"] = "No previous output to compare against."
-
-        return result
 
 
 def _extract_numeric_payload(path: Path) -> Dict[str, Any]:
@@ -821,249 +705,145 @@ def _verify_output_consistency(
     }
 
 
-def generate_dockerfile(
-    mini_repo_dir: str,
-    python_version: str = "3.11",
-    base_image: str = "python",
-    include_gpu: bool = False,
-) -> str:
-    """Generate a Dockerfile for the mini-repo.
-
-    Parameters
-    ----------
-    mini_repo_dir : str
-        Path to the mini-repo root.
-    python_version : str
-        Python version for the base image.
-    base_image : str
-        Base image name (default: "python", or "nvidia/cuda" for GPU).
-    include_gpu : bool
-        If True, use NVIDIA CUDA base image.
-
-    Returns
-    -------
-    Dockerfile content as string.
-    """
-    repo = Path(mini_repo_dir)
-
-    # Read requirements
-    reqs_path = _code_dir(repo) / "requirements.txt"
-    requirements = ""
-    if reqs_path.exists():
-        requirements = reqs_path.read_text(encoding="utf-8").strip()
-
-    # Determine base image
-    if include_gpu:
-        base = f"nvidia/cuda:12.1.0-runtime-ubuntu22.04"
-        python_install = f"""
-RUN apt-get update && apt-get install -y python{python_version} python3-pip && \\
-    ln -sf /usr/bin/python{python_version} /usr/bin/python && \\
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-"""
-    else:
-        base = f"{base_image}:{python_version}-slim"
-        python_install = ""
-
-    # Check if config.yaml exists
-    has_config = (repo / "plan" / "config.yaml").exists()
-    reqs_rel = _rel_code(repo, "requirements.txt")
-    run_cmd = (
-        f'CMD ["python", "{_rel_code(repo, "run.py")}", "--config", "plan/config.yaml"]'
-        if has_config
-        else f'CMD ["python", "{_rel_code(repo, "pipeline.py")}"]'
-    )
-
-    dockerfile = f"""# Auto-generated Dockerfile for EasyBCI reproducible pipeline
-# Built from mini-repo: {repo.name}
-FROM {base}
-{python_install}
-WORKDIR /pipeline
-
-# Install dependencies
-COPY {reqs_rel} /pipeline/{reqs_rel}
-RUN pip install --no-cache-dir -r {reqs_rel}
-
-# Copy pipeline code and configuration (includes plan/input_ref.json)
-COPY code/ /pipeline/code/
-COPY plan/ /pipeline/plan/
-
-# Create output directory
-RUN mkdir -p /pipeline/preprocessed_output
-
-# Run the pipeline
-{run_cmd}
-"""
-
-    return dockerfile
+_VOLATILE_DETERMINISM_KEYS = frozenset({
+    "generated_at",
+    "verified_at",
+    "timestamp",
+    "created_at",
+    "updated_at",
+    "cached_at",
+    "proposed_at",
+    "confirmed_at",
+    "exported_at",
+    "revised_at",
+    "elapsed_s",
+    "execution_time_s",
+    "work_dir",
+    "data_path",
+    "input_path",
+    "source_file",
+    "session_id",
+    "from_cache",
+    "from_snapshot",
+    "web_mode",
+})
 
 
-def write_dockerfile(mini_repo_dir: str, include_gpu: bool = False) -> str:
-    """Generate and write Dockerfile to the mini-repo.
-
-    Returns the path to the written Dockerfile.
-    """
-    content = generate_dockerfile(mini_repo_dir, include_gpu=include_gpu)
-    dockerfile_path = Path(mini_repo_dir) / "Dockerfile"
-    dockerfile_path.write_text(content, encoding="utf-8")
-    return str(dockerfile_path)
-
-
-def generate_docker_compose(mini_repo_dir: str, input_path: str = "") -> str:
-    """Generate a docker-compose.yml for easy execution.
-
-    Parameters
-    ----------
-    mini_repo_dir : str
-        Path to the mini-repo.
-    input_path : str
-        Path to input data file (mounted as volume).
-
-    Returns
-    -------
-    docker-compose.yml content as string.
-    """
-    repo_name = Path(mini_repo_dir).name.lower().replace(" ", "_")
-
-    volumes = ["./results:/pipeline/results"]
-    if input_path:
-        volumes.append(f"{input_path}:/pipeline/data/input:ro")
-
-    volumes_str = "\n".join(f"      - {v}" for v in volumes)
-
-    compose = f"""# Auto-generated docker-compose for reproducible pipeline execution
-version: "3.8"
-
-services:
-  pipeline:
-    build: .
-    container_name: {repo_name}
-    volumes:
-{volumes_str}
-    environment:
-      - PYTHONUNBUFFERED=1
-"""
-
-    return compose
-
-
-def full_reproducibility_check(
-    mini_repo_dir: str,
-    input_path: Optional[str] = None,
-    run_smoke_test: bool = True,
-    generate_docker: bool = True,
-    timeout_seconds: int = 300,
-) -> Dict[str, Any]:
-    """Run a complete reproducibility verification suite on a mini-repo.
-
-    Steps:
-    1. Verify input data hash (hasn't changed)
-    2. Run smoke test (pipeline.py executes without error)
-    3. Verify output consistency (results match previous run)
-    4. Optionally generate Dockerfile for container reproducibility
-
-    Parameters
-    ----------
-    mini_repo_dir : str
-        Path to the mini-repo root.
-    input_path : str, optional
-        Override input data path.
-    run_smoke_test : bool
-        Whether to execute the pipeline smoke test.
-    generate_docker : bool
-        Whether to generate Dockerfile.
-    timeout_seconds : int
-        Smoke test timeout.
-
-    Returns
-    -------
-    Dict with comprehensive verification report.
-    """
-    report: Dict[str, Any] = {
-        "mini_repo": mini_repo_dir,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "checks": {},
-    }
-
-    # 1. Input hash verification
-    hash_result = verify_input_hash(mini_repo_dir, input_path)
-    report["checks"]["input_hash"] = hash_result
-
-    # 2. Structure check (required files exist)
-    structure_result = _check_repo_structure(mini_repo_dir)
-    report["checks"]["structure"] = structure_result
-
-    # 3. Smoke test
-    if run_smoke_test and structure_result.get("valid"):
-        smoke_result = smoke_test_pipeline(
-            mini_repo_dir,
-            timeout_seconds=timeout_seconds,
-        )
-        report["checks"]["smoke_test"] = smoke_result
-    else:
-        report["checks"]["smoke_test"] = {
-            "skipped": True,
-            "reason": "Structure check failed" if not structure_result.get("valid") else "Disabled",
+def _strip_volatile(obj: Any) -> Any:
+    """Recursively drop volatile wall-clock / path keys for canonical comparison."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_volatile(v)
+            for k, v in sorted(obj.items())
+            if k not in _VOLATILE_DETERMINISM_KEYS
         }
-
-    # 4. Generate Dockerfile
-    if generate_docker:
-        try:
-            dockerfile_path = write_dockerfile(mini_repo_dir)
-            compose_content = generate_docker_compose(mini_repo_dir, input_path or "")
-            compose_path = Path(mini_repo_dir) / "docker-compose.yml"
-            compose_path.write_text(compose_content, encoding="utf-8")
-            report["checks"]["docker"] = {
-                "success": True,
-                "dockerfile": dockerfile_path,
-                "compose": str(compose_path),
-            }
-        except Exception as exc:
-            report["checks"]["docker"] = {"success": False, "error": str(exc)}
-
-    # Overall verdict
-    all_valid = all(
-        c.get("valid", c.get("success", True))
-        for c in report["checks"].values()
-        if not c.get("skipped")
-    )
-    report["reproducible"] = all_valid
-    report["summary"] = (
-        "All reproducibility checks passed."
-        if all_valid
-        else "Some checks failed — see details."
-    )
-
-    return report
+    if isinstance(obj, list):
+        return [_strip_volatile(item) for item in obj]
+    return obj
 
 
-def _check_repo_structure(mini_repo_dir: str) -> Dict[str, Any]:
-    """Verify the mini-repo has all required files."""
-    repo = Path(mini_repo_dir)
-    required = [
-        _rel_code(repo, "pipeline.py"),
-        _rel_code(repo, "requirements.txt"),
-        "plan/config.yaml",
-        "meta/input_ref.json",
-    ]
-    optional = [
-        _rel_code(repo, "run.py"),
-        "results/",
-        "figures/",
-        "README.md",
-        "plan/reasoning.md",
-        "meta/pipeline_record.json",
-    ]
+def _canonical_json_file_digest(path: Path) -> Optional[str]:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    payload = json.dumps(
+        _strip_volatile(data),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
-    missing = [f for f in required if not (repo / f).exists()]
-    present_optional = [f for f in optional if (repo / f).exists()]
+
+def compare_plan_determinism(
+    work_dir_a: Path | str,
+    work_dir_b: Path | str,
+) -> Dict[str, Any]:
+    """Compare two mini-repo runs for cross-run plan, web evidence, code, and output stability.
+
+    Ignores volatile wall-clock / local-path fields (``generated_at``,
+    ``verified_at``, ``work_dir``, etc.) so two independent runs on the same
+    dataset can be quantitatively audited for non-model determinism.
+    """
+    ra, rb = Path(work_dir_a), Path(work_dir_b)
+    diffs: List[str] = []
+
+    def _cmp_json(rel: str) -> Tuple[Optional[bool], Dict[str, Optional[str]]]:
+        da = _canonical_json_file_digest(ra / rel)
+        db = _canonical_json_file_digest(rb / rel)
+        if da is None and db is None:
+            return None, {"a": None, "b": None}
+        match = da == db and da is not None
+        if not match:
+            diffs.append(f"{rel}: digest mismatch ({str(da)[:12]} vs {str(db)[:12]})")
+        return match, {"a": da, "b": db}
+
+    prop_ok, prop_digests = _cmp_json("plan/proposal.json")
+    web_ok, web_digests = _cmp_json("plan/web_evidence.json")
+
+    code_a = _code_dir(ra) / "pipeline.py"
+    code_b = _code_dir(rb) / "pipeline.py"
+    code_ok: Optional[bool] = None
+    if code_a.is_file() or code_b.is_file():
+        ha = compute_file_hash(str(code_a)) if code_a.is_file() else None
+        hb = compute_file_hash(str(code_b)) if code_b.is_file() else None
+        code_ok = ha == hb and ha is not None
+        if not code_ok:
+            diffs.append(f"code/pipeline.py: hash mismatch ({str(ha)[:12]} vs {str(hb)[:12]})")
+
+    files_a = {
+        str(f.relative_to(ra / "preprocessed_output")): f
+        for f in sorted((ra / "preprocessed_output").rglob("*"))
+        if f.is_file() and f.suffix in (".nwb", ".pkl", ".h5", ".npz")
+    } if (ra / "preprocessed_output").is_dir() else {}
+    files_b = {
+        str(f.relative_to(rb / "preprocessed_output")): f
+        for f in sorted((rb / "preprocessed_output").rglob("*"))
+        if f.is_file() and f.suffix in (".nwb", ".pkl", ".h5", ".npz")
+    } if (rb / "preprocessed_output").is_dir() else {}
+
+    numeric_comps: List[Dict[str, Any]] = []
+    for rel in sorted(set(files_a) | set(files_b)):
+        fa, fb = files_a.get(rel), files_b.get(rel)
+        if fa is None or fb is None:
+            numeric_comps.append({
+                "file": rel,
+                "verdict": "DIVERGED",
+                "verified": False,
+                "error": "missing in one run",
+            })
+            diffs.append(f"preprocessed_output/{rel}: missing in one run")
+        else:
+            comp = compare_numeric_outputs(fa, fb)
+            numeric_comps.append(comp)
+            if not comp.get("verified"):
+                diffs.append(f"preprocessed_output/{rel}: {comp.get('verdict')} ({comp.get('error', '')})")
+
+    if not numeric_comps:
+        numeric_verdict = "UNVERIFIED"
+    elif any(c.get("verdict") == "DIVERGED" for c in numeric_comps):
+        numeric_verdict = "DIVERGED"
+    elif all(c.get("verdict") == "BIT_EXACT" for c in numeric_comps):
+        numeric_verdict = "BIT_EXACT"
+    else:
+        numeric_verdict = "NUMERICALLY_EQUIVALENT"
+
+    checks_present = [x for x in (prop_ok, web_ok, code_ok) if x is not None]
+    numeric_ok = numeric_verdict in ("BIT_EXACT", "NUMERICALLY_EQUIVALENT", "UNVERIFIED")
+    overall = all(checks_present) and numeric_ok and (bool(checks_present) or bool(numeric_comps))
 
     return {
-        "valid": len(missing) == 0,
-        "missing_required": missing,
-        "present_optional": present_optional,
-        "message": (
-            "All required files present."
-            if not missing
-            else f"Missing: {', '.join(missing)}"
-        ),
+        "deterministic": overall,
+        "identical_plan": prop_ok,
+        "identical_web_evidence": web_ok,
+        "identical_code": code_ok,
+        "numeric_verdict": numeric_verdict,
+        "plan_digests": prop_digests,
+        "web_evidence_digests": web_digests,
+        "numeric_comparisons": numeric_comps,
+        "diffs": diffs,
     }

@@ -7,7 +7,6 @@ transport mechanism.
 from __future__ import annotations
 
 import logging
-import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -337,12 +336,3 @@ class GitChannel(FederationChannel):
                 out["quarantined"] = 0
 
         return out
-
-    def _purge_local_clone(self) -> None:
-        """Test/maintenance helper — remove the local clone so the next
-        ``pull`` performs a fresh clone (and re-runs TOFU pinning if a
-        subscription is registered).  Safe to call when the directory does
-        not exist.
-        """
-        if self.local_clone_dir.exists():
-            shutil.rmtree(self.local_clone_dir, ignore_errors=True)

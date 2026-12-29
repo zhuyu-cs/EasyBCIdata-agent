@@ -28,10 +28,6 @@ class SimilarityDimension:
     compute_fn: Optional[Callable] = None
 
 
-def weights_sum_to_one(dimensions: List[SimilarityDimension], *, tolerance: float = 1e-6) -> bool:
-    return abs(sum(d.weight for d in dimensions) - 1.0) < tolerance
-
-
 # ----------------------------------------------------------------- score helpers
 
 

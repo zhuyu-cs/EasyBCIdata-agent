@@ -13,7 +13,6 @@ confidence, note} so "adapted, not copied" is auditable (tool-return-is-truth).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 
 @dataclass

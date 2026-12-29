@@ -13,7 +13,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -597,60 +597,3 @@ def save_batch_summary(
         pass
 
     return result
-
-
-def summarize_adaptive(batch_result: dict) -> dict:
-    """Build an auditable summary for an adaptive batch run.
-
-    Per-file: QC grade + baseline status/warnings + which slots were adapted +
-    success/out-of-range. Aggregate: counts. Advisory only — baseline warnings
-    do NOT change pass/fail (design 04: no hard gate).
-    """
-    results = batch_result.get("results", []) or []
-    per_file: list = []
-    n_warn = n_oor = 0
-    for r in results:
-        if not r.get("success"):
-            oor = bool(r.get("out_of_range"))
-            n_oor += 1 if oor else 0
-            per_file.append({
-                "input": r.get("input", "?"), "status": "failed",
-                "out_of_range": oor,
-                "reasons": r.get("reasons") or ([r["error"]] if r.get("error") else []),
-            })
-            continue
-        base = r.get("baseline", {}) or {}
-        status = base.get("status", "no_baseline")
-        warns = base.get("warnings", []) or []
-        if status == "baseline_warning":
-            n_warn += 1
-        per_file.append({
-            "input": r.get("input", "?"), "status": "ok",
-            "grade": r.get("grade", "?"),
-            "baseline_status": status,
-            "baseline_warnings": [w.get("note", "") for w in warns],
-            "adapted_slots": [s.get("param") for s in (r.get("adaptation_report") or [])],
-            "output": r.get("output", ""),
-        })
-    n_passed = int(batch_result.get("passed", sum(1 for r in results if r.get("success"))))
-    n_failed = int(batch_result.get("failed", len(results) - n_passed))
-    lines = [
-        f"Adaptive batch: skill={batch_result.get('skill', '?')}",
-        f"  total={batch_result.get('total', len(results))} "
-        f"passed={n_passed} failed={n_failed}",
-        f"  baseline_warnings={n_warn} out_of_range={n_oor}",
-    ]
-    for row in per_file:
-        if row["status"] == "failed":
-            lines.append(f"  ✗ {row['input']}: {'; '.join(row.get('reasons', []))}")
-        else:
-            tag = "⚠ " if row["baseline_status"] == "baseline_warning" else "  "
-            lines.append(
-                f"{tag}{row['input']}: grade={row['grade']} "
-                f"baseline={row['baseline_status']} "
-                f"adapted={','.join(x for x in row['adapted_slots'] if x)}")
-    return {
-        "per_file": per_file, "n_passed": n_passed, "n_failed": n_failed,
-        "n_baseline_warnings": n_warn, "n_out_of_range": n_oor,
-        "summary_text": "\n".join(lines),
-    }

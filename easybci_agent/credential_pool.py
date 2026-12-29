@@ -14,18 +14,12 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from easybci_lib.constants import OPENROUTER_BASE_URL
-from easybci_cli.config import get_env_value, load_env
-import easybci_cli.auth as auth_mod
+from easybci_cli.config import load_env
 from easybci_cli.auth import (
     PROVIDER_REGISTRY,
-    _auth_store_lock,
     _decode_jwt_claims,
-    _load_auth_store,
-    _load_provider_state,
     _resolve_kimi_base_url,
     _resolve_zai_base_url,
-    _save_auth_store,
-    _save_provider_state,
     read_credential_pool,
     write_credential_pool,
 )
@@ -596,9 +590,6 @@ class CredentialPool:
         cleared_any = False
         available: List[PooledCredential] = []
         for entry in self._entries:
-            # For anthropic claude_code entries, sync from the credentials file
-            # before any status/refresh checks. This picks up tokens refreshed
-            # by other processes (Claude Code CLI, other EasyBCI profiles).
             if (self.provider == "anthropic" and entry.source == "claude_code"
                     and entry.last_status == STATUS_EXHAUSTED):
                 synced = self._sync_anthropic_entry_from_credentials_file(entry)
@@ -891,7 +882,6 @@ def _normalize_pool_priorities(provider: str, entries: List[PooledCredential]) -
 def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tuple[bool, Set[str]]:
     changed = False
     active_sources: Set[str] = set()
-    auth_store = _load_auth_store()
 
     # Shared suppression gate — used at every upsert site so
     # `easybci auth remove <provider> <N>` is stable across all source types.
@@ -902,10 +892,6 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
             return False
 
     if provider == "anthropic":
-        # Only auto-discover external credentials (Claude Code, EasyBCI PKCE)
-        # when the user has explicitly configured anthropic as their provider.
-        # Without this gate, auxiliary client fallback chains silently read
-        # ~/.claude/.credentials.json without user consent.
         try:
             from easybci_cli.auth import is_provider_explicitly_configured
             if not is_provider_explicitly_configured("anthropic"):

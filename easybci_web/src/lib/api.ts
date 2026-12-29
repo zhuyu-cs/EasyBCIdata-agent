@@ -533,13 +533,3 @@ export interface ModelAssignmentResponse {
   reset?: boolean;
 }
 
-// ── File system types ─────────────────────────────────────────────────
-
-export interface FileTreeNode {
-  name: string;
-  path: string;
-  type: "file" | "folder";
-  size?: number;
-  children?: FileTreeNode[];
-}
-

@@ -216,9 +216,7 @@ else
     # if mistral can't resolve.
     _BROKEN_EXTRAS=()  # populate when an extra becomes unresolvable
     _ALL_EXTRAS=(
-        modal daytona vercel matrix cron cli dev tts-premium
-        pty honcho mcp homeassistant sms acp voice dingtalk feishu google
-        bedrock web youtube
+        cli dev pty neural web nwbinspector
         # exa: web-search backend, eager-installed at setup so the agent
         # never pays a first-use `pip install exa-py` mid-session. NOT in
         # pyproject's [all] extra (search backends stay lazy there); we add

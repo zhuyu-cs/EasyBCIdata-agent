@@ -162,15 +162,6 @@ REGISTRY: Dict[str, AnalysisGoalSpec] = {
 }
 
 
-def is_valid_goal(goal: str) -> bool:
-    return goal in REGISTRY
-
-
-def get_spec(goal: str) -> AnalysisGoalSpec:
-    """Return spec or raise KeyError."""
-    return REGISTRY[goal]
-
-
 def get_qc_weights(goal: str) -> Dict[str, float]:
     """Return normalized anchored-QC component weights for *goal* (registry-driven)."""
     spec = REGISTRY.get((goal or "").strip().lower())
@@ -275,19 +266,6 @@ def _validate_overrides(overrides: Dict[str, Dict[str, List[str]]]) -> None:
 
 
 _validate_overrides(op_capability_overrides)
-
-
-def goals_for_op(op: str) -> Dict[str, List[str]]:
-    """Return ``{"allow_in": [...], "forbid_in": [...]}`` for ``op``.
-
-    Returns empty lists when no override is registered (operator is
-    implicitly neutral on all goals).
-    """
-    caps = op_capability_overrides.get(op, {})
-    return {
-        "allow_in": list(caps.get("allow_in", [])),
-        "forbid_in": list(caps.get("forbid_in", [])),
-    }
 
 
 def is_op_forbidden(op: str, goal: str) -> bool:

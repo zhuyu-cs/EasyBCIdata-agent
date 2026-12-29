@@ -69,7 +69,7 @@ def discover_builtin_tools(tools_dir: Optional[Path] = None) -> List[str]:
     module_names = [
         f"easybci_lib.tools.{path.stem}"
         for path in sorted(tools_path.glob("*.py"))
-        if path.name not in {"__init__.py", "registry.py", "mcp_tool.py"}
+        if path.name not in {"__init__.py", "registry.py"}
         and _module_registers_tools(path)
     ]
 
@@ -108,49 +108,6 @@ def discover_builtin_tools(tools_dir: Optional[Path] = None) -> List[str]:
 # `repair_registry` so callers can ask "what blew up?" without re-running the
 # discovery side effect.
 _LAST_DISCOVERY_FAILURES: List[Tuple[str, str]] = []
-
-
-def get_last_discovery_failures() -> List[Tuple[str, str]]:
-    """Return [(module_name, error_string), ...] from the most recent
-    ``discover_builtin_tools()`` invocation. Empty list if all imports
-    succeeded (or discovery hasn't run yet)."""
-    return list(_LAST_DISCOVERY_FAILURES)
-
-
-def verify_required_tools() -> List[str]:
-    """Compare the live registry against the canonical core tool list.
-
-    Returns the sorted list of missing tool names. Empty list = healthy.
-
-    The expected set is ``easybci_lib.toolsets._EASYBCI_CORE_TOOLS``, the
-    single source of truth shared by the CLI / WebUI / `_NEURAL_ORCHESTRATION_TOOLS`
-    bundles. Drift is intentionally fail-loud: when the toolsets file grows a
-    new core tool, this check starts flagging gateways that didn't restart to
-    pick it up. MCP / plugin tools are out of scope — they're optional and
-    dynamically discovered.
-    """
-    try:
-        from easybci_lib.toolsets import _EASYBCI_CORE_TOOLS
-    except Exception:  # pragma: no cover — defensive
-        logger.exception("verify_required_tools: cannot import _EASYBCI_CORE_TOOLS")
-        return []
-    expected = set(_EASYBCI_CORE_TOOLS)
-    registered = set(registry.get_all_tool_names())
-    return sorted(expected - registered)
-
-
-def repair_registry() -> List[str]:
-    """Re-run ``discover_builtin_tools()`` to retry previously-failed module
-    imports.
-
-    Python's import machinery caches modules in ``sys.modules`` on success, so
-    re-importing a successfully-loaded module is a no-op (no double-register).
-    A module that raised mid-import is NOT cached, so this call genuinely
-    retries it. Returns the list of modules that imported successfully on
-    this attempt (useful for logging).
-    """
-    return discover_builtin_tools()
-
 
 
 class ToolEntry:
@@ -220,13 +177,6 @@ def _check_fn_cached(fn: Callable) -> bool:
     return value
 
 
-def invalidate_check_fn_cache() -> None:
-    """Drop all cached ``check_fn`` results. Call after config changes that
-    affect tool availability (e.g. ``easybci tools enable``)."""
-    with _check_fn_cache_lock:
-        _check_fn_cache.clear()
-
-
 class ToolRegistry:
     """Singleton registry that collects tool schemas + handlers from tool files."""
 
@@ -253,10 +203,6 @@ class ToolRegistry:
     def _snapshot_entries(self) -> List[ToolEntry]:
         """Return a stable snapshot of registered tool entries."""
         return self._snapshot_state()[0]
-
-    def _snapshot_toolset_checks(self) -> Dict[str, Callable]:
-        """Return a stable snapshot of toolset availability checks."""
-        return self._snapshot_state()[1]
 
     def _evaluate_toolset_check(self, toolset: str, check: Callable | None) -> bool:
         """Run a toolset check, treating missing or failing checks as unavailable/available."""
@@ -500,24 +446,9 @@ class ToolRegistry:
         entry = self.get_entry(name)
         return entry.toolset if entry else None
 
-    def get_emoji(self, name: str, default: str = "⚡") -> str:
-        """Return the emoji for a tool, or *default* if unset."""
-        entry = self.get_entry(name)
-        return (entry.emoji if entry and entry.emoji else default)
-
     def get_tool_to_toolset_map(self) -> Dict[str, str]:
         """Return ``{tool_name: toolset_name}`` for every registered tool."""
         return {entry.name: entry.toolset for entry in self._snapshot_entries()}
-
-    def is_toolset_available(self, toolset: str) -> bool:
-        """Check if a toolset's requirements are met.
-
-        Returns False (rather than crashing) when the check function raises
-        an unexpected exception (e.g. network error, missing import, bad config).
-        """
-        with self._lock:
-            check = self._toolset_checks.get(toolset)
-        return self._evaluate_toolset_check(toolset, check)
 
     def check_toolset_requirements(self) -> Dict[str, bool]:
         """Return ``{toolset: available_bool}`` for every toolset."""

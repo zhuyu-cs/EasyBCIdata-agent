@@ -60,18 +60,20 @@ modality: spike
 
 ## Recommended Pipeline
 
-```yaml
-# For pre-sorted spike times (most common input)
-pipeline:
-  - bin_spikes:10          # 10ms bins → firing rate
-  - scale:standard         # Normalize across neurons
-```
+### Governance Boundary
+EasyBCI governance covers **(1) raw → sorter input preparation** (`bandpass:300,6000` + `common_median_ref:global` or `shank` + bad-channel removal), **(2) threshold MUA / LFP extraction** (`threshold_spike`, `mua_binning`, LFP bandpass), and **(3) post-sort unit QC** (`unit_qc` computing ISI violation rate, presence ratio, and amplitude cutoff on externally sorted `spike_times`). Full spike sorting (Kilosort / MountainSort / SpikeInterface) runs outside governance as a dedicated external sorter step.
 
-### For Raw Continuous Data
 ```yaml
+# For raw AP-band data (sorter input prep or MUA branch)
 pipeline:
-  - bandpass:300,6000      # Spike band
-  - scale:robust           # Median absolute deviation normalization
+  - bandpass:300,6000          # Isolate action potential band
+  - common_median_ref:global   # Outlier-robust spatial median reference (or :shank)
+  - threshold_spike:5.0        # Optional fast MUA detection (or export NWB for external sorter)
+  - mua_binning:25             # Optional binned multi-unit firing rates
+
+# For post-sort unit QC (when NWB/input carries sorted spike_times)
+pipeline:
+  - unit_qc:max_isi_viol=0.05,min_presence=0.5,max_amp_cutoff=0.1,action=mark
 ```
 
 ### Notes

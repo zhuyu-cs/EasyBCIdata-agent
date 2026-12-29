@@ -6,7 +6,6 @@ Usage: python sort_raw_neuropixels.py <input.nwb> <output_dir>
 This is the REFERENCE workflow for agent-driven spike sorting.
 Copy and adapt for each session's specific data.
 """
-import sys
 import os
 import argparse
 import spikeinterface.full as si

@@ -18,7 +18,6 @@ import json
 from typing import Dict, Any, List, Optional
 
 
-# Valid status values for todo items
 VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
 
 

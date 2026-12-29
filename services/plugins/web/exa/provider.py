@@ -112,13 +112,6 @@ def _get_exa_client() -> Any:
     return client
 
 
-def _reset_client_for_tests() -> None:
-    """Drop the cached Exa client so tests can re-instantiate cleanly."""
-    import easybci_lib.tools.web_tools as _wt
-
-    _wt._exa_client = None
-
-
 class ExaWebSearchProvider(WebSearchProvider):
     """Exa search + extract provider.
 
@@ -210,7 +203,7 @@ class ExaWebSearchProvider(WebSearchProvider):
         except ImportError as exc:
             return {"success": False, "error": f"Exa SDK not installed: {exc}"}
         except Exception as exc:  # noqa: BLE001 — surface as failure
-            logger.warning("Exa search error: %s", exc)
+            logger.debug("Exa search error: %s", exc)
             return {"success": False, "error": f"Exa search failed: {exc}"}
 
     def extract(self, urls: List[str], **kwargs: Any) -> List[Dict[str, Any]]:
@@ -258,7 +251,7 @@ class ExaWebSearchProvider(WebSearchProvider):
                 for u in urls
             ]
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Exa extract error: %s", exc)
+            logger.debug("Exa extract error: %s", exc)
             return [
                 {"url": u, "title": "", "content": "", "error": f"Exa extract failed: {exc}"}
                 for u in urls

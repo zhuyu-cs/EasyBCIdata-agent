@@ -72,17 +72,6 @@ WATCH_GLOBAL_WINDOW_SECONDS = 10
 WATCH_GLOBAL_COOLDOWN_SECONDS = 30
 
 
-def format_uptime_short(seconds: int) -> str:
-    s = max(0, int(seconds))
-    if s < 60:
-        return f"{s}s"
-    mins, secs = divmod(s, 60)
-    if mins < 60:
-        return f"{mins}m {secs}s"
-    hours, mins = divmod(mins, 60)
-    return f"{hours}h {mins}m"
-
-
 @dataclass
 class ProcessSession:
     """A tracked background process with output buffering."""
@@ -808,10 +797,6 @@ class ProcessRegistry:
 
     # ----- Query Methods -----
 
-    def is_completion_consumed(self, session_id: str) -> bool:
-        """Check if a completion notification was already consumed via wait/poll/log."""
-        return session_id in self._completion_consumed
-
     def get(self, session_id: str) -> Optional[ProcessSession]:
         """Get a session by ID (running or finished)."""
         with self._lock:
@@ -1191,20 +1176,6 @@ class ProcessRegistry:
         with self._lock:
             return any(
                 s.task_id == task_id and not s.exited
-                for s in self._running.values()
-            )
-
-    def has_active_for_session(self, session_key: str) -> bool:
-        """Check if there are active processes for a gateway session key."""
-        with self._lock:
-            sessions = list(self._running.values())
-
-        for session in sessions:
-            self._refresh_detached_session(session)
-
-        with self._lock:
-            return any(
-                s.session_key == session_key and not s.exited
                 for s in self._running.values()
             )
 

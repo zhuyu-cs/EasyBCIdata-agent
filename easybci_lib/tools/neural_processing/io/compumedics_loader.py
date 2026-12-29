@@ -45,8 +45,8 @@ def parse_studycfg(xml_path: str) -> List[ChannelSpec]:
     root = ET.parse(xml_path).getroot()
     specs: List[ChannelSpec] = []
     for ch in root.findall(".//Channels/Channel"):
-        def _txt(tag: str) -> Optional[str]:
-            el = ch.find(tag)
+        def _txt(tag: str, _ch=ch) -> Optional[str]:
+            el = _ch.find(tag)
             return el.text if el is not None and el.text is not None else None
 
         label = (_txt("Label") or "").strip()

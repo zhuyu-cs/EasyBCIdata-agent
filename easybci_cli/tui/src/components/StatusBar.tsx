@@ -5,8 +5,7 @@ import { formatDuration, shortModelName, truncateLine } from "../formatters.js";
 
 interface StatusBarProps {
   model: string;
-  sessionSeconds: number;
-  turnSeconds: number;
+  workSeconds: number;
   isBusy: boolean;
   waitingForUser?: boolean;
   spinnerText: string;
@@ -19,12 +18,11 @@ interface StatusBarProps {
  * Clean minimal status bar matching user spec:
  * - Above (only while actively computing; hidden when waiting for user input):
  *   braille spinner + contextual ctrl+o hint
- * - Footer row: left "EasyBCI │ <model>", right elapsed timer (zero ctx/cwd clutter)
+ * - Footer row: left "EasyBCI │ <model>", right cumulative agent working time
  */
 export const StatusBar: React.FC<StatusBarProps> = ({
   model,
-  sessionSeconds,
-  turnSeconds,
+  workSeconds,
   isBusy,
   waitingForUser = false,
   spinnerText,
@@ -34,11 +32,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 }) => {
   const spin = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
   const displayModel = shortModelName(model);
-  const sessionLbl = formatDuration(sessionSeconds);
-  const rightTimer =
-    isBusy && !waitingForUser && turnSeconds > 0
-      ? `${formatDuration(turnSeconds)} · ${sessionLbl}`
-      : sessionLbl;
+  const workTimer = formatDuration(workSeconds);
   const toggleHint = expanded ? "ctrl+o hide details" : "ctrl+o show details";
   const maxSpinner = Math.max(20, columns - 40);
 
@@ -62,7 +56,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <Text color={THEME.textMuted}> │ </Text>
           <Text color={THEME.textSecondary}>{displayModel}</Text>
         </Box>
-        <Text color={THEME.textMuted}>{rightTimer}</Text>
+        <Text color={THEME.textMuted}>{workTimer}</Text>
       </Box>
     </Box>
   );

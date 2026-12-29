@@ -129,44 +129,6 @@ def check_for_updates() -> Optional[int]:
     return behind
 
 
-def _resolve_repo_dir() -> Optional[Path]:
-    repo_dir = Path(__file__).parent.parent.resolve()
-    if not (repo_dir / ".git").exists():
-        repo_dir = get_easybci_home() / "easybci-agent"
-    return repo_dir if (repo_dir / ".git").exists() else None
-
-
-def get_latest_release_tag(repo_dir: Optional[Path] = None) -> Optional[tuple]:
-    global _latest_release_cache
-    if _latest_release_cache is not None:
-        return _latest_release_cache or None
-    repo_dir = repo_dir or _resolve_repo_dir()
-    if repo_dir is None:
-        _latest_release_cache = ()
-        return None
-    try:
-        result = subprocess.run(
-            ["git", "describe", "--tags", "--abbrev=0"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            cwd=str(repo_dir),
-        )
-    except Exception:
-        _latest_release_cache = ()
-        return None
-    if result.returncode != 0 or not (result.stdout or "").strip():
-        _latest_release_cache = ()
-        return None
-    tag = result.stdout.strip()
-    _latest_release_cache = (tag, f"{_RELEASE_URL_BASE}/{tag}")
-    return _latest_release_cache
-
-
-def format_banner_version_label() -> str:
-    return "EasyBCI Agent"
-
-
 def prefetch_update_check() -> None:
     def _run():
         global _update_result
@@ -174,11 +136,6 @@ def prefetch_update_check() -> None:
         _update_check_done.set()
 
     threading.Thread(target=_run, daemon=True).start()
-
-
-def get_update_result(timeout: float = 0.5) -> Optional[int]:
-    _update_check_done.wait(timeout=timeout)
-    return _update_result
 
 
 def _display_toolset_name(toolset_name: str) -> str:

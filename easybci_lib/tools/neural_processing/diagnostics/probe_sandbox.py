@@ -80,10 +80,6 @@ _DEFAULT_MAX_NUMERIC_RUN = 64
 _DEFAULT_MAX_OUTPUT_CHARS = 4000
 
 
-class ProbeViolation(ValueError):
-    """Raised when a diagnostic probe violates static or runtime invariants."""
-
-
 def validate_probe_ast(code: str) -> List[str]:
     """Static AST check rejecting disallowed imports and mutating primitives."""
     violations: List[str] = []

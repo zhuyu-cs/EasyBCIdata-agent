@@ -41,6 +41,46 @@ from easybci_agent.web_search_provider import WebSearchProvider
 logger = logging.getLogger(__name__)
 
 
+def _format_tavily_error(exc: Exception) -> str:
+    """Return a concise single-line description of a Tavily request error.
+
+    ``httpx.HTTPStatusError.__str__()`` embeds a second line pointing to an MDN
+    page (which does not exist for Tavily's proprietary HTTP 432 code) and omits
+    the actual JSON error detail returned by Tavily.
+    """
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int):
+        detail = ""
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                raw_detail = body.get("detail")
+                if isinstance(raw_detail, dict):
+                    detail = str(
+                        raw_detail.get("error") or raw_detail.get("message") or ""
+                    ).strip()
+                elif isinstance(raw_detail, str):
+                    detail = raw_detail.strip()
+                if not detail:
+                    detail = str(body.get("error") or body.get("message") or "").strip()
+        except Exception:
+            try:
+                text = (resp.text or "").strip()
+                if text and not text.lstrip().startswith("<"):
+                    detail = text[:200]
+            except Exception:
+                pass
+        if status_code == 432:
+            suffix = f": {detail}" if detail else ""
+            return f"HTTP 432 (usage limit exceeded){suffix}"
+        if detail:
+            return f"HTTP {status_code}: {detail}"
+        return f"HTTP {status_code}"
+    raw_msg = str(exc)
+    return raw_msg.splitlines()[0].strip() if raw_msg else type(exc).__name__
+
+
 def _tavily_request(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """POST to the Tavily API and return the parsed JSON response.
 
@@ -190,8 +230,9 @@ class TavilyWebSearchProvider(WebSearchProvider):
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 — including httpx errors
-            logger.warning("Tavily search error: %s", exc)
-            return {"success": False, "error": f"Tavily search failed: {exc}"}
+            msg = _format_tavily_error(exc)
+            logger.debug("Tavily search error: %s", msg)
+            return {"success": False, "error": f"Tavily search failed: {msg}"}
 
     def extract(self, urls: List[str], **kwargs: Any) -> List[Dict[str, Any]]:
         """Extract content from one or more URLs via Tavily.
@@ -221,9 +262,10 @@ class TavilyWebSearchProvider(WebSearchProvider):
         except ValueError as exc:
             return [{"url": u, "title": "", "content": "", "error": str(exc)} for u in urls]
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Tavily extract error: %s", exc)
+            msg = _format_tavily_error(exc)
+            logger.debug("Tavily extract error: %s", msg)
             return [
-                {"url": u, "title": "", "content": "", "error": f"Tavily extract failed: {exc}"}
+                {"url": u, "title": "", "content": "", "error": f"Tavily extract failed: {msg}"}
                 for u in urls
             ]
 
@@ -264,14 +306,15 @@ class TavilyWebSearchProvider(WebSearchProvider):
         except ValueError as exc:
             return {"results": [{"url": url, "title": "", "content": "", "error": str(exc)}]}
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Tavily crawl error: %s", exc)
+            msg = _format_tavily_error(exc)
+            logger.warning("Tavily crawl error: %s", msg)
             return {
                 "results": [
                     {
                         "url": url,
                         "title": "",
                         "content": "",
-                        "error": f"Tavily crawl failed: {exc}",
+                        "error": f"Tavily crawl failed: {msg}",
                     }
                 ]
             }

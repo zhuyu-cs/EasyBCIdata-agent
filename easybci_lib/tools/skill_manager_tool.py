@@ -346,10 +346,6 @@ def _validate_file_path(file_path: str) -> Optional[str]:
     # Must be under an allowed subdirectory
     if not normalized.parts or normalized.parts[0] not in ALLOWED_SUBDIRS:
         allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
-        # SKILL.md is the skill's manifest — it's auto-written by action='create'
-        # from the `content` arg. Surface that hint so LLMs that tried
-        # `write_file('SKILL.md', ...)` know exactly how to retry without
-        # the curator having to re-explain the action taxonomy.
         hint = ""
         if Path(file_path).name.lower() == "skill.md":
             hint = (
@@ -818,12 +814,6 @@ def skill_manage(
             clear_skills_system_prompt_cache(clear_snapshot=True)
         except Exception:
             pass
-        # Curator telemetry: bump patch_count on edit/patch/write_file (the actions
-        # that mutate an existing skill's guidance), drop the record on delete.
-        # Only mark a skill as agent-created when the background self-improvement
-        # review fork creates it — foreground `skill_manage(create)` calls are
-        # user-directed, and those skills belong to the user (the curator must
-        # not touch them). Best-effort; telemetry failures never break the tool.
         try:
             from easybci_lib.tools.skill_usage import bump_patch, forget, mark_agent_created
             from easybci_lib.tools.skill_provenance import is_background_review

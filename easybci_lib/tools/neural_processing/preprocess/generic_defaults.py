@@ -28,7 +28,7 @@ single source of truth (NWB-only for the ``preprocessed/`` layer).
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 
 _DEFAULT_LINE_FREQ = 50  # Hz, used when fingerprint hints are absent

@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import List, Literal
@@ -32,7 +33,7 @@ class CitationCheckResult:
 
 
 def _now_iso() -> str:
-    return _dt.datetime.utcnow().isoformat() + "Z"
+    return _dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _make_id(*parts: str) -> str:
@@ -48,7 +49,7 @@ class CitationChecker:
 
     def check_doi(self, doi: str) -> CitationCheckResult:
         cid = _make_id("doi", doi)
-        url = f"https://api.crossref.org/works/{urllib.request.quote(doi, safe='/')}"
+        url = f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='/')}"
         try:
             with urllib.request.urlopen(url, timeout=self._timeout) as resp:
                 body = resp.read().decode("utf-8")

@@ -50,11 +50,6 @@ def _ts_segment_features(data, kept, fs, seg_s, mode):
     return _ts_np.stack([f[:n_seg] for f in feats]), labels
 
 
-def _ts_segment_logvar(data, kept, fs, seg_s):
-    """Backward-compatible helper for induced log-variance features."""
-    return _ts_segment_features(data, kept, fs, seg_s, "logvar")
-
-
 def _ts_max_f(feats, onehot):
     """Max-over-channels one-way F per segment. feats (n, n_seg, n_ch)."""
     n, k = onehot.shape
@@ -160,8 +155,6 @@ def assess_time_separability(data, fs, kept, window, **kw):
         rep["class_counts"] = induced_res.get("class_counts") or evoked_res.get("class_counts") or {}
         return rep
 
-    # Prefer the engine with family-wise significant segments (induced wins ties on >= 2s windows
-    # for backward compatibility; evoked wins when short-window / phase-locked signal dominates).
     if induced_res.get("status") == "OK" and evoked_res.get("status") == "OK":
         ind_sig = bool(induced_res.get("has_signal"))
         ev_sig = bool(evoked_res.get("has_signal"))

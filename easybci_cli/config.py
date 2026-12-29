@@ -15,7 +15,6 @@ This module provides:
 import copy
 import logging
 import os
-import platform
 import re
 import stat
 import subprocess
@@ -394,9 +393,6 @@ def _ensure_easybci_home_managed(home: Path):
                 f"{d} does not exist. "
                 "Run 'sudo nixos-rebuild switch' first."
             )
-    # Curator reports dir is a sub-path of logs/; create it if missing.
-    # In managed mode the activation script may not know about this subdir,
-    # so we mkdir it ourselves (it's inside an already-secured logs/ dir).
     (home / "logs" / "curator").mkdir(parents=True, exist_ok=True)
     # Inside umask(0o007) scope — SOUL.md will be created as 0660
     _ensure_default_soul_md(home)
@@ -536,18 +532,6 @@ DEFAULT_CONFIG = {
         # behaviour — disable with that key if you want strict login-only
         # semantics).
         "shell_init_files": [],
-        # When true (default), EasyBCI sources the user's shell rc files
-        # (``~/.profile``, ``~/.bash_profile``, ``~/.bashrc``) in the
-        # login shell used to build the environment snapshot. This
-        # captures PATH additions, shell functions, and aliases — which a
-        # plain ``bash -l -c`` would otherwise miss because bash skips
-        # bashrc in non-interactive login mode, and because a default
-        # Debian/Ubuntu ``~/.bashrc`` short-circuits on non-interactive
-        # sources. ``~/.profile`` and ``~/.bash_profile`` are tried first
-        # because ``n`` / ``nvm`` / ``asdf`` installers typically write
-        # their PATH exports there without an interactivity guard. Turn
-        # this off if your rc files misbehave when sourced
-        # non-interactively (e.g. one that hard-exits on TTY checks).
         "auto_source_bashrc": True,
         "docker_image": "nikolaik/python-nodejs:python3.11-nodejs20",
         "docker_forward_env": [],
@@ -561,7 +545,6 @@ DEFAULT_CONFIG = {
         "modal_image": "nikolaik/python-nodejs:python3.11-nodejs20",
         "daytona_image": "nikolaik/python-nodejs:python3.11-nodejs20",
         "vercel_runtime": "node24",
-        # Container resource limits (docker, singularity, modal, daytona, vercel_sandbox — ignored for local/ssh)
         "container_cpu": 1,
         "container_memory": 5120,       # MB (default 5GB)
         "container_disk": 51200,        # MB (default 50GB)
@@ -837,11 +820,6 @@ DEFAULT_CONFIG = {
             "timeout": 30,
             "extra_body": {},
         },
-        # Curator — skill-usage review fork. Timeout is generous because the
-        # review pass can take several minutes on reasoning models (umbrella
-        # building over hundreds of candidate skills). "auto" = use main chat
-        # model; override via `easybci model` → auxiliary → Curator to route
-        # to a cheaper aux model (e.g. openrouter google/gemini-3-flash-preview).
         "curator": {
             "provider": "auto",
             "model": "",
@@ -965,10 +943,6 @@ DEFAULT_CONFIG = {
         "user_profile_enabled": True,
         "memory_char_limit": 2200,   # ~800 tokens at 2.75 chars/token
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
-        # External memory provider plugin (empty = built-in only).
-        # Set to a provider name to activate: "openviking", "mem0",
-        # "hindsight", "holographic", "retaindb", "byterover".
-        # Only ONE external provider is allowed at a time.
         "provider": "",
     },
 
@@ -1001,14 +975,6 @@ DEFAULT_CONFIG = {
         # warning log if out of range.
         "max_spawn_depth": 1,        # depth cap (1 = flat [default], 2 = orchestrator→leaf, 3 = three-level)
         "orchestrator_enabled": True,  # kill switch for role="orchestrator"
-        # When a subagent hits a dangerous-command approval prompt, the parent's
-        # prompt_toolkit TUI owns stdin — a thread-local input() call from the
-        # subagent worker would deadlock the parent UI. To avoid the deadlock,
-        # subagent threads ALWAYS resolve approvals non-interactively:
-        #   false (default) → auto-deny with a logger.warning audit line (safe)
-        #   true             → auto-approve "once" with a logger.warning audit line
-        # Flip to true only if you trust delegated work to run dangerous cmds
-        # without human review (batch automation, etc.).
         "subagent_auto_approve": False,
     },
 
@@ -1065,19 +1031,8 @@ DEFAULT_CONFIG = {
         "guard_agent_created": False,
     },
 
-    # Curator — background skill maintenance.
-    #
-    # Periodically reviews AGENT-CREATED skills (never bundled or
-    # hub-installed) and keeps the collection tidy: marks long-unused skills
-    # as stale, archives genuinely obsolete ones (archive only, never
-    # deletes), and spawns a forked aux-model agent to consolidate overlaps
-    # and patch drift. Runs inactivity-triggered from session start — no
-    # external daemon.
-    #
-    # See `easybci curator status` for the last run summary.
     "curator": {
         "enabled": True,
-        # How long to wait between curator runs (hours).  Default: 7 days.
         "interval_hours": 24 * 7,
         # Only run when the agent has been idle at least this long (hours).
         "min_idle_hours": 2,
@@ -1086,19 +1041,12 @@ DEFAULT_CONFIG = {
         # Archive a skill (move to skills/.archive/) after this many days
         # without use. Archived skills are recoverable — no auto-deletion.
         "archive_after_days": 90,
-        # Pre-run backup: before every real curator pass (dry-run is
-        # skipped), snapshot ~/.easybci/skills/ into
-        # ~/.easybci/skills/.curator_backups/<utc-iso>/skills.tar.gz so the
-        # user can roll back with `easybci curator rollback`.
         "backup": {
             "enabled": True,
             "keep": 5,  # retain last N regular snapshots
         },
     },
 
-    # Honcho AI-native memory -- reads ~/.honcho/config.json as single source of truth.
-    # This section is only needed for easybci-specific overrides; everything else
-    # (apiKey, workspace, peerName, sessions, enabled) comes from the global config.
     "honcho": {},
 
     # IANA timezone (e.g. "Asia/Kolkata", "America/New_York").
@@ -1360,6 +1308,19 @@ DEFAULT_CONFIG = {
         "subprocess_nice": 10,
     },
 
+    # Reproducibility & determinism controls (non-model harness stability).
+    "determinism": {
+        "enabled": False,
+        "seed": 42,
+        "freeze_prompt_metadata": None,
+        "llm_temperature": None,
+        "web_mode": "record",
+        "web_snapshot_path": "",
+        "disable_background_prewarm": None,
+        "disable_query_planner": None,
+        "consensus_min_domains": 2,
+    },
+
     # Config schema version - bump this when adding new required fields
     "_config_version": 26,
 }
@@ -1386,11 +1347,11 @@ REQUIRED_ENV_VARS = {}
 OPTIONAL_ENV_VARS = {
     # ── Provider (handled in provider selection, not shown in checklists) ──
     "OPENROUTER_API_KEY": {
-        "description": "OpenRouter API key (for vision, web scraping helpers, and MoA)",
+        "description": "OpenRouter API key (for vision and web scraping helpers)",
         "prompt": "OpenRouter API key",
         "url": "https://openrouter.ai/keys",
         "password": True,
-        "tools": ["vision_analyze", "mixture_of_agents"],
+        "tools": ["vision_analyze"],
         "category": "provider",
         "advanced": True,
     },
@@ -1915,7 +1876,6 @@ OPTIONAL_ENV_VARS = {
         "advanced": True,
     },
 
-    # ── Honcho ──
     "HONCHO_API_KEY": {
         "description": "Honcho API key for AI-native persistent memory",
         "prompt": "Honcho API key",
@@ -1969,9 +1929,6 @@ OPTIONAL_ENV_VARS = {
         "password": False,
         "category": "setting",
     },
-    # EASYBCI_TOOL_PROGRESS and EASYBCI_TOOL_PROGRESS_MODE are deprecated —
-    # now configured via display.tool_progress in config.yaml (off|new|all|verbose).
-    # Gateway falls back to these env vars for backward compatibility.
     "EASYBCI_TOOL_PROGRESS": {
         "description": "(deprecated) Use display.tool_progress in config.yaml instead",
         "prompt": "Tool progress (deprecated — use config.yaml)",
@@ -2619,8 +2576,6 @@ def print_config_warnings(config: Optional[Dict[str, Any]] = None) -> None:
     sys.stderr.write("\n".join(lines) + "\n\n")
 
 
-
-
 def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, Any]:
     """
     Migrate config to latest version, prompting for new required fields.
@@ -2894,25 +2849,6 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, A
                         "Use `easybci plugins enable <name>` to activate."
                     )
 
-    # ── Version 22 → 23: seed curator defaults + create logs/curator/ ──
-    # The curator (background skill maintenance) was added earlier, but
-    # existing configs from before that (or before the April 2026
-    # unification under `auxiliary.curator`) never wrote the curator section
-    # to disk. The runtime deep-merge in `load_config()` fills defaults at
-    # read time, so the curator *functions*; but users can't see/edit the
-    # settings in their `config.yaml`, and `easybci curator status` has no
-    # stable logs dir to point at until the first run mkdir's it.
-    #
-    # This migration:
-    #   1. Writes the `curator` top-level section to config.yaml (enabled,
-    #      interval_hours, min_idle_hours, stale_after_days, archive_after_days)
-    #      — only keys the user hasn't already overridden.
-    #   2. Writes the `auxiliary.curator` aux-task slot (provider, model,
-    #      base_url, api_key, timeout, extra_body) — canonical slot for
-    #      routing the curator fork to a cheaper aux model.
-    #   3. Creates `~/.easybci/logs/curator/` if missing (belt-and-suspenders
-    #      on top of ensure_easybci_home() — old profiles that predate this
-    #      migration still benefit).
     if current_ver < 23:
         try:
             curator_dir = get_easybci_home() / "logs" / "curator"
@@ -2923,7 +2859,6 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, A
         config = read_raw_config()
         touched = False
 
-        # (1) Top-level curator section — only add missing keys
         _curator_defaults = DEFAULT_CONFIG.get("curator", {})
         raw_curator = config.get("curator")
         if not isinstance(raw_curator, dict):
@@ -2937,7 +2872,6 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, A
             config["curator"] = raw_curator
             touched = True
 
-        # (2) auxiliary.curator task slot
         _aux_curator_defaults = (
             DEFAULT_CONFIG.get("auxiliary", {}).get("curator", {})
         )
@@ -3422,7 +3356,6 @@ def cfg_get(cfg: Optional[Dict[str, Any]], *keys: str, default: Any = None) -> A
             return default
         node = node[key]
     return node
-
 
 
 def read_raw_config() -> Dict[str, Any]:
@@ -4003,16 +3936,6 @@ def save_anthropic_api_key(value: str, save_fn=None):
     writer("ANTHROPIC_TOKEN", "")
 
 
-def save_env_value_secure(key: str, value: str) -> Dict[str, Any]:
-    save_env_value(key, value)
-    return {
-        "success": True,
-        "stored_as": key,
-        "validated": False,
-    }
-
-
-
 def reload_env() -> int:
     """Re-read ~/.easybci/.env into os.environ. Returns count of vars updated.
 
@@ -4287,10 +4210,6 @@ def set_config_value(key: str, value: str):
         except Exception:
             user_config = {}
     
-    # Handle nested keys (e.g., "web.backend") including numeric list
-    # indices (e.g., "custom_providers.0.api_key").  Delegates to
-    # _set_nested which preserves list-typed nodes; previously the
-    # inline navigation here silently overwrote lists with dicts.
 
     # Convert value to appropriate type
     if value.lower() in {'true', 'yes', 'on'}:
@@ -4618,21 +4537,3 @@ def _inject_platform_plugin_env_vars() -> None:
 
 # Eagerly inject so that platform plugin env vars show up in the setup wizard.
 _inject_platform_plugin_env_vars()
-
-
-def save_config_value(key_path: str, value: Any) -> bool:
-    """Atomically update a single dot-separated key in ~/.easybci/config.yaml."""
-    config_path = get_config_path()
-    try:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        from easybci_lib.utils import atomic_roundtrip_yaml_update
-
-        atomic_roundtrip_yaml_update(config_path, key_path, value)
-        try:
-            os.chmod(config_path, 0o600)
-        except (OSError, NotImplementedError):
-            pass
-        return True
-    except Exception as exc:
-        logger.error("Failed to save config value %s: %s", key_path, exc)
-        return False

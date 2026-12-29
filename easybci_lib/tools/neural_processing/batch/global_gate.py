@@ -278,14 +278,3 @@ def release(token: str) -> None:
                 _save(ledger)
     except OSError:
         pass
-
-
-def peak_mb_for(*, n_channels: int, frequency: float, duration_s: float,
-                has_ica: bool, target_hz: Optional[float] = None) -> float:
-    """Convenience re-export of the authoritative estimator."""
-    from easybci_lib.tools.neural_processing.preprocess.memory_strategy import (
-        estimate_peak_mb,
-    )
-    return estimate_peak_mb(n_channels=n_channels, frequency=frequency,
-                            duration_s=duration_s, has_ica=has_ica,
-                            target_hz=target_hz)

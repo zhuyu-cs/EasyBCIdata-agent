@@ -17,7 +17,6 @@ import threading
 import time
 import unicodedata
 from typing import Callable, Optional
-from easybci_cli.config import cfg_get
 
 from easybci_lib.utils import is_truthy_value
 
@@ -56,7 +55,6 @@ def _fire_approval_hook(hook_name: str, **kwargs) -> None:
         # means the dispatch layer itself failed. Log and move on -- approval
         # flow is safety-critical, plugin observability is not.
         logger.debug("Approval hook %s dispatch failed: %s", hook_name, exc)
-
 
 
 def set_current_session_key(session_key: str) -> contextvars.Token[str]:
@@ -135,30 +133,6 @@ _PROJECT_SENSITIVE_WRITE_TARGET = rf'(?:{_PROJECT_ENV_PATH}|{_PROJECT_CONFIG_PAT
 _COMMAND_TAIL = r'(?:\s*(?:&&|\|\||;).*)?$'
 
 # =========================================================================
-# Hardline (unconditional) blocklist
-# =========================================================================
-#
-# Commands so catastrophic they should NEVER run via the agent, regardless
-# of --yolo, /yolo, approvals.mode=off.  This is a
-# floor below yolo: opting into yolo is the user trusting the agent with
-# their files and services, not trusting it to wipe the disk or power the
-# box off.
-#
-# Hardline only applies to environments that can actually damage the host
-# (local, ssh).  Containerized backends (docker,
-# singularity, modal, daytona) already bypass the dangerous-command layer
-# because nothing they do can touch the host, so we leave that behavior
-# alone.
-#
-# The list is deliberately tiny — only things with no recovery path:
-# filesystem destruction rooted at /, raw block device overwrites, kernel
-# shutdown/reboot, and denial-of-service commands that take the host down.
-# Recoverable-but-costly operations (git reset --hard, rm -rf /tmp/x,
-# chmod -R 777, curl|sh) stay in DANGEROUS_PATTERNS where yolo can pass
-# them through — that's what yolo is for.
-#
-# Inspired by Mercury Agent's permission-hardened blocklist
-# (https://github.com/cosmicstack-labs/mercury-agent).
 
 # Regex fragment matching the *start* of a command (i.e. positions where
 # a shell would begin parsing a new command).  Used by shutdown/reboot
@@ -950,12 +924,6 @@ def resolve_gateway_approval(session_key: str, choice: str,
     return len(targets)
 
 
-def has_blocking_approval(session_key: str) -> bool:
-    """Check if a session has one or more blocking gateway approvals waiting."""
-    with _lock:
-        return bool(_gateway_queues.get(session_key))
-
-
 def submit_pending(session_key: str, approval: dict):
     """Store a pending approval request for a session."""
     with _lock:
@@ -966,38 +934,6 @@ def approve_session(session_key: str, pattern_key: str):
     """Approve a pattern for this session only."""
     with _lock:
         _session_approved.setdefault(session_key, set()).add(pattern_key)
-
-
-def enable_session_yolo(session_key: str) -> None:
-    """Enable YOLO bypass for a single session key."""
-    if not session_key:
-        return
-    with _lock:
-        _session_yolo.add(session_key)
-
-
-def disable_session_yolo(session_key: str) -> None:
-    """Disable YOLO bypass for a single session key."""
-    if not session_key:
-        return
-    with _lock:
-        _session_yolo.discard(session_key)
-
-
-def clear_session(session_key: str) -> None:
-    """Remove all approval and yolo state for a given session."""
-    if not session_key:
-        return
-    with _lock:
-        _session_approved.pop(session_key, None)
-        _session_yolo.discard(session_key)
-        _pending.pop(session_key, None)
-        entries = _gateway_queues.pop(session_key, [])
-    for entry in entries:
-        # Session-boundary cleanup should cancel any blocked approval waits
-        # immediately so the old run can unwind instead of idling until timeout.
-        entry.result = "deny"
-        entry.event.set()
 
 
 def is_session_yolo_enabled(session_key: str) -> bool:
@@ -1037,7 +973,6 @@ def load_permanent(patterns: set):
     """Bulk-load permanent allowlist entries from config."""
     with _lock:
         _permanent_approved.update(patterns)
-
 
 
 # =========================================================================
@@ -1104,17 +1039,6 @@ def prompt_dangerous_approval(command: str, description: str,
             logger.error("Approval callback failed: %s", e, exc_info=True)
             return "deny"
 
-    # Fail-closed guard: if prompt_toolkit owns the terminal (interactive
-    # CLI session) and no approval callback is registered on this thread,
-    # the input() fallback below would spawn a daemon thread whose read
-    # can never see Enter -- the user's keystrokes go to prompt_toolkit,
-    # not input(), producing an invisible 60s deadlock.
-    # Deny fast and log loudly instead so the caller can surface a real
-    # error to the agent. Any thread that needs interactive approval must
-    # install a callback via tools.terminal_tool.set_approval_callback()
-    # before reaching this point (see delegate_tool.py, run_agent.py
-    # _execute_tool_calls_concurrent / _spawn_background_review for the
-    # established pattern).
     try:
         from prompt_toolkit.application.current import get_app_or_none
         if get_app_or_none() is not None:
@@ -1126,9 +1050,6 @@ def prompt_dangerous_approval(command: str, description: str,
             )
             return "deny"
     except Exception:
-        # prompt_toolkit not installed, or detection failed -- fall through
-        # to the legacy input() path (safe in non-TUI contexts: scripts,
-        # tests, sshd, etc.).
         pass
 
     os.environ["EASYBCI_SPINNER_PAUSE"] = "1"
@@ -1150,12 +1071,12 @@ def prompt_dangerous_approval(command: str, description: str,
 
             result = {"choice": ""}
 
-            def get_input():
+            def get_input(_res=result):
                 try:
                     prompt = t("approval.prompt_long") if allow_permanent else t("approval.prompt_short")
-                    result["choice"] = input(prompt).strip().lower()
+                    _res["choice"] = input(prompt).strip().lower()
                 except (EOFError, OSError):
-                    result["choice"] = ""
+                    _res["choice"] = ""
 
             thread = threading.Thread(target=get_input, daemon=True)
             thread.start()
@@ -1232,7 +1153,6 @@ def _get_approval_timeout() -> int:
         return 60
 
 
-
 def _smart_approve(command: str, description: str) -> str:
     """Use the auxiliary LLM to assess risk and decide approval.
 
@@ -1275,105 +1195,6 @@ Respond with exactly one word: APPROVE, DENY, or ESCALATE"""
     except Exception as e:
         logger.debug("Smart approvals: LLM call failed (%s), escalating", e)
         return "escalate"
-
-
-def check_dangerous_command(command: str, env_type: str,
-                            approval_callback=None) -> dict:
-    """Check if a command is dangerous and handle approval.
-
-    This is the main entry point called by terminal_tool before executing
-    any command. It orchestrates detection, session checks, and prompting.
-
-    Args:
-        command: The shell command to check.
-        env_type: Terminal backend type ('local', 'ssh', 'docker', etc.).
-        approval_callback: Optional CLI callback for interactive prompts.
-
-    Returns:
-        {"approved": True/False, "message": str or None, ...}
-    """
-    if env_type in {"docker", "singularity", "modal", "daytona", "vercel_sandbox"}:
-        return {"approved": True, "message": None}
-
-    # Hardline floor: commands with no recovery path (rm -rf /, mkfs, dd
-    # to raw device, shutdown/reboot, fork bomb, kill -1) are blocked
-    # unconditionally, BEFORE the yolo bypass.  Opting into yolo is
-    # trusting the agent with your files and services, not trusting it
-    # to wipe the disk or power the box off.
-    is_hardline, hardline_desc = detect_hardline_command(command)
-    if is_hardline:
-        logger.warning("Hardline block: %s (command: %s)", hardline_desc, command[:200])
-        return _hardline_block_result(hardline_desc)
-
-    # Source data immutability: block commands that target registered source
-    # data files. This fires BEFORE yolo — source data protection is absolute.
-    source_blocked, source_desc = check_source_data_command(command)
-    if source_blocked:
-        logger.warning("Source data block: %s (command: %s)", source_desc, command[:200])
-        return _source_data_block_result(source_desc)
-
-    # --yolo / session yolo / approvals.mode=off: bypass approval prompts.
-    # Gateway /yolo is session-scoped; CLI --yolo remains process-scoped via
-    # the env var for local use. HARDLINE + source-data checks above still
-    # fire — those cannot be bypassed by any mode.
-    if (
-        is_truthy_value(os.getenv("EASYBCI_YOLO_MODE"))
-        or is_current_session_yolo_enabled()
-        or _get_approval_mode() == "off"
-    ):
-        return {"approved": True, "message": None}
-
-    is_dangerous, pattern_key, description = detect_dangerous_command(command)
-    if not is_dangerous:
-        return {"approved": True, "message": None}
-
-    session_key = get_current_session_key()
-    if is_approved(session_key, pattern_key):
-        return {"approved": True, "message": None}
-
-    is_cli = os.getenv("EASYBCI_INTERACTIVE")
-    is_gateway = _is_gateway_approval_context()
-
-    if not is_cli and not is_gateway:
-        return {"approved": True, "message": None}
-
-    if is_gateway or os.getenv("EASYBCI_EXEC_ASK"):
-        submit_pending(session_key, {
-            "command": command,
-            "pattern_key": pattern_key,
-            "description": description,
-        })
-        return {
-            "approved": False,
-            "pattern_key": pattern_key,
-            "status": "approval_required",
-            "command": command,
-            "description": description,
-            "message": (
-                f"⚠️ This command is potentially dangerous ({description}). "
-                f"Asking the user for approval.\n\n**Command:**\n```\n{command}\n```"
-            ),
-        }
-
-    choice = prompt_dangerous_approval(command, description,
-                                       approval_callback=approval_callback)
-
-    if choice == "deny":
-        return {
-            "approved": False,
-            "message": f"BLOCKED: User denied this potentially dangerous command (matched '{description}' pattern). Do NOT retry this command - the user has explicitly rejected it.",
-            "pattern_key": pattern_key,
-            "description": description,
-        }
-
-    if choice == "session":
-        approve_session(session_key, pattern_key)
-    elif choice == "always":
-        approve_session(session_key, pattern_key)
-        approve_permanent(pattern_key)
-        save_permanent_allowlist(_permanent_approved)
-
-    return {"approved": True, "message": None}
 
 
 # =========================================================================
@@ -1694,8 +1515,6 @@ def check_all_command_guards(command: str, env_type: str,
             return {"approved": True, "message": None,
                     "user_approved": True, "description": combined_desc}
 
-        # Fallback: no gateway callback registered (e.g. batch).
-        # Return approval_required for backward compat.
         submit_pending(session_key, {
             "command": command,
             "pattern_key": primary_key,

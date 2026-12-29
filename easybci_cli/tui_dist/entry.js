@@ -38649,8 +38649,7 @@ var Composer = ({
 var import_jsx_runtime7 = __toESM(require_jsx_runtime(), 1);
 var StatusBar = ({
   model,
-  sessionSeconds,
-  turnSeconds,
+  workSeconds,
   isBusy,
   waitingForUser = false,
   spinnerText,
@@ -38660,8 +38659,7 @@ var StatusBar = ({
 }) => {
   const spin = SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length];
   const displayModel = shortModelName(model);
-  const sessionLbl = formatDuration(sessionSeconds);
-  const rightTimer = isBusy && !waitingForUser && turnSeconds > 0 ? `${formatDuration(turnSeconds)} \xB7 ${sessionLbl}` : sessionLbl;
+  const workTimer = formatDuration(workSeconds);
   const toggleHint = expanded ? "ctrl+o hide details" : "ctrl+o show details";
   const maxSpinner = Math.max(20, columns - 40);
   return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(Box_default, { flexDirection: "column", children: [
@@ -38684,7 +38682,7 @@ var StatusBar = ({
         /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { color: THEME.textMuted, children: " \u2502 " }),
         /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { color: THEME.textSecondary, children: displayModel })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { color: THEME.textMuted, children: rightTimer })
+      /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(Text, { color: THEME.textMuted, children: workTimer })
     ] })
   ] });
 };
@@ -38724,10 +38722,9 @@ var App2 = ({ config: config2 }) => {
   const [spinnerText, setSpinnerText] = (0, import_react32.useState)("");
   const [modal, setModal] = (0, import_react32.useState)(null);
   const [expanded, setExpanded] = (0, import_react32.useState)(false);
-  const sessionStartRef = (0, import_react32.useRef)(Date.now());
-  const turnStartRef = (0, import_react32.useRef)(null);
-  const [sessionSeconds, setSessionSeconds] = (0, import_react32.useState)(0);
-  const [turnSeconds, setTurnSeconds] = (0, import_react32.useState)(0);
+  const activeWorkMsRef = (0, import_react32.useRef)(0);
+  const activeSpanStartRef = (0, import_react32.useRef)(null);
+  const [workSeconds, setWorkSeconds] = (0, import_react32.useState)(0);
   const [spinnerTick, setSpinnerTick] = (0, import_react32.useState)(0);
   const abortRef = (0, import_react32.useRef)(null);
   const initialQuerySentRef = (0, import_react32.useRef)(false);
@@ -38749,17 +38746,25 @@ var App2 = ({ config: config2 }) => {
     persistActiveSession(sessionId);
   }, [sessionId, persistActiveSession]);
   const isWaitingForUser = Boolean(modal);
+  const isActivelyWorking = isBusy && !isWaitingForUser;
   (0, import_react32.useEffect)(() => {
-    if (!isBusy || isWaitingForUser) return;
+    if (!isActivelyWorking) return;
+    activeSpanStartRef.current = Date.now();
     const anim = setInterval(() => {
       setSpinnerTick((t) => (t + 1) % 1e4);
-      setSessionSeconds(Math.floor((Date.now() - sessionStartRef.current) / 1e3));
-      if (turnStartRef.current !== null) {
-        setTurnSeconds(Math.floor((Date.now() - turnStartRef.current) / 1e3));
-      }
+      const spanStart = activeSpanStartRef.current;
+      const elapsed = spanStart !== null ? Date.now() - spanStart : 0;
+      setWorkSeconds(Math.floor((activeWorkMsRef.current + elapsed) / 1e3));
     }, 120);
-    return () => clearInterval(anim);
-  }, [isBusy, isWaitingForUser]);
+    return () => {
+      clearInterval(anim);
+      if (activeSpanStartRef.current !== null) {
+        activeWorkMsRef.current += Date.now() - activeSpanStartRef.current;
+        activeSpanStartRef.current = null;
+      }
+      setWorkSeconds(Math.floor(activeWorkMsRef.current / 1e3));
+    };
+  }, [isActivelyWorking]);
   const appendTurn = (0, import_react32.useCallback)((turn) => {
     setCommittedTurns((prev) => [
       ...prev,
@@ -38848,9 +38853,6 @@ var App2 = ({ config: config2 }) => {
       setLivePartialLine("");
       setLiveSteps([]);
       setModal(null);
-      turnStartRef.current = Date.now();
-      setSessionSeconds(Math.floor((Date.now() - sessionStartRef.current) / 1e3));
-      setTurnSeconds(0);
       const accSteps = [];
       const accCards = [];
       let terminalError;
@@ -39186,11 +39188,6 @@ var App2 = ({ config: config2 }) => {
         setLivePartialLine("");
         setLiveSteps([]);
         abortRef.current = null;
-        setSessionSeconds(Math.floor((Date.now() - sessionStartRef.current) / 1e3));
-        if (turnStartRef.current !== null) {
-          setTurnSeconds(Math.floor((Date.now() - turnStartRef.current) / 1e3));
-          turnStartRef.current = null;
-        }
         if (fullAssistantAcc.trim()) {
           lastAssistantTextRef.current = fullAssistantAcc.trim();
         }
@@ -39242,6 +39239,11 @@ var App2 = ({ config: config2 }) => {
         setSessionId(fresh);
         setCommittedTurns([]);
         setLastTurnSteps([]);
+        activeWorkMsRef.current = 0;
+        if (activeSpanStartRef.current !== null) {
+          activeSpanStartRef.current = Date.now();
+        }
+        setWorkSeconds(0);
         setBannerEpoch((e) => e + 1);
         appendTurn({ kind: "system", text: `Started new session ${fresh}` });
         return;
@@ -39584,8 +39586,7 @@ ${lines.join("\n")}` });
       StatusBar,
       {
         model: status?.model || model,
-        sessionSeconds,
-        turnSeconds,
+        workSeconds,
         isBusy,
         waitingForUser: isWaitingForUser,
         spinnerText,

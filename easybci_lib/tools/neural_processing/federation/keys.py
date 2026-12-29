@@ -76,14 +76,6 @@ def load_lab_keypair():
     return private, public
 
 
-def export_public_key_pem(public_key) -> bytes:
-    serialization, _, _ = _crypto()
-    return public_key.public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-
-
 def sign_bytes(private_key, payload: bytes) -> str:
     sig = private_key.sign(payload)
     return base64.b64encode(sig).decode("ascii")

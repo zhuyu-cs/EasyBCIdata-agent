@@ -29,32 +29,47 @@ def _run_nwbinspector(work_dir: Path) -> Dict[str, Any]:
             "validator": "nwbinspector",
             "status": "unavailable",
             "passed": None,
-            "hint": "Install optional dependency 'nwbinspector' to enforce community NWB validation.",
+            "hint": "Install optional extra 'easybcidata-agent[nwbinspector]' (or lazy_deps feature 'neural.nwbinspector') to run NWB validation.",
             "n_files": len(nwb_files),
         }
 
     findings: List[Dict[str, Any]] = []
-    critical_or_error = 0
+    n_critical = 0
+    n_error = 0
+    n_bp_violation = 0
+    n_bp_suggestion = 0
     for fpath in nwb_files:
         for msg in inspect_nwbfile(nwbfile_path=str(fpath)):
             imp = str(getattr(msg, "importance", "")).upper()
-            is_err = ("CRITICAL" in imp) or ("ERROR" in imp) or ("BEST_PRACTICE_VIOLATION" in imp)
-            if "CRITICAL" in imp or "ERROR" in imp:
-                critical_or_error += 1
+            is_crit = "CRITICAL" in imp
+            is_err = "ERROR" in imp
+            if is_crit:
+                n_critical += 1
+            elif is_err:
+                n_error += 1
+            elif "BEST_PRACTICE_VIOLATION" in imp:
+                n_bp_violation += 1
+            elif "BEST_PRACTICE_SUGGESTION" in imp:
+                n_bp_suggestion += 1
             findings.append({
                 "file": fpath.name,
                 "importance": imp,
                 "check_function": getattr(msg, "check_function_name", ""),
                 "message": getattr(msg, "message", str(msg)),
-                "blocking": is_err and ("CRITICAL" in imp or "ERROR" in imp),
+                "blocking": is_crit or is_err,
             })
 
+    critical_or_error = n_critical + n_error
     report = {
         "validator": "nwbinspector",
         "status": "passed" if critical_or_error == 0 else "failed",
         "passed": critical_or_error == 0,
         "n_files": len(nwb_files),
+        "n_critical": n_critical,
+        "n_error": n_error,
         "n_critical_or_error": critical_or_error,
+        "n_best_practice_violation": n_bp_violation,
+        "n_best_practice_suggestion": n_bp_suggestion,
         "n_total_messages": len(findings),
         "findings": findings,
     }

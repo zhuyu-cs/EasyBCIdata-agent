@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from easybci_agent.determinism import get_determinism_config
 from .query_builder import (
     SearchQuery,
     _DOMAINS_ACADEMIC,
@@ -103,11 +104,18 @@ def _cache_dir() -> Path:
 
 
 def _cache_key(need: Dict[str, Any], model_id: str) -> str:
+    # Prefer semantic dimensions (excluding volatile n_channels / fs embedded
+    # in generated question strings) when analysis_goal is present.
+    goal = str(need.get("analysis_goal", "")).strip().lower()
+    semantic_part = (
+        f"goal={goal}"
+        if goal
+        else " ".join(str(need.get("question", "")).strip().lower().split())
+    )
     raw = "|".join([
-        str(need.get("modality", "")),
-        str(need.get("paradigm", "")),
-        str(need.get("analysis_goal", "")),
-        str(need.get("question", "")),
+        str(need.get("modality", "")).strip().lower(),
+        str(need.get("paradigm", "")).strip().lower(),
+        semantic_part,
         str(need.get("level", "")),
         model_id,
         _PLANNER_VERSION,
@@ -187,8 +195,10 @@ def _research_llm_timeout(default: float = 60.0) -> float:
 
 
 def _planner_enabled() -> bool:
-    """``web.query_planner`` gate — default True. Escape hatch to force the
-    template path."""
+    """``web.query_planner`` gate — default True. Disabled under strict
+    determinism mode so template queries remain fully reproducible."""
+    if get_determinism_config().disable_query_planner:
+        return False
     try:
         from easybci_cli.config import load_config
 
@@ -333,7 +343,7 @@ def plan_queries(
             task="web_extract",
             timeout=_research_llm_timeout(),
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
+            temperature=0.0,
             max_tokens=_research_llm_max_tokens(),
             fallback_input_chars=64_000,
         )

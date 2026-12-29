@@ -95,27 +95,3 @@ def render_proposal(steps: list, evidence_per_step: list) -> str:
             evidence=evidence_per_step[i] if i < len(evidence_per_step) else {},
         ))
     return "\n".join(out)
-
-
-def apply_user_override(step: dict, param_name: str, new_value, reason: str = "") -> None:
-    """Mutate a step in place: replace ``params[param_name]`` and rewrite
-    ``param_evidence[param_name]`` as a ``user_provided`` ParameterEvidence
-    with ``previous_evidence`` retained.
-
-    Used by the CLI CONFIRM step's "edit l_freq=4.0" branch and by the
-    WebUI's override POST handler so both surfaces share the same semantics.
-    """
-    old_block = step.setdefault("param_evidence", {})
-    old_ev = old_block.get(param_name)
-    previous = ParameterEvidence.from_dict(old_ev) if old_ev else None
-    new_ev = ParameterEvidence(
-        operator=step.get("operator", ""),
-        parameter=param_name,
-        value=new_value,
-        source="user_provided",
-        confidence=1.0,
-        summary=reason or "user override during CONFIRM",
-        previous_evidence=previous,
-    )
-    old_block[param_name] = new_ev.to_dict()
-    step.setdefault("params", {})[param_name] = new_value

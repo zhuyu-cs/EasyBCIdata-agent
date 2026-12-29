@@ -77,11 +77,11 @@ export const App: React.FC<AppProps> = ({ config }) => {
   // True declarative Ctrl+O drawer state
   const [expanded, setExpanded] = useState(false);
 
-  // Timers: tick smoothly ONLY while busy — zero idle redraws while reading!
-  const sessionStartRef = useRef(Date.now());
-  const turnStartRef = useRef<number | null>(null);
-  const [sessionSeconds, setSessionSeconds] = useState(0);
-  const [turnSeconds, setTurnSeconds] = useState(0);
+  // Cumulative agent working timer: ticks ONLY while actively computing
+  // (paused when idle or waiting for user confirmation/clarification).
+  const activeWorkMsRef = useRef(0);
+  const activeSpanStartRef = useRef<number | null>(null);
+  const [workSeconds, setWorkSeconds] = useState(0);
   const [spinnerTick, setSpinnerTick] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -108,19 +108,27 @@ export const App: React.FC<AppProps> = ({ config }) => {
   }, [sessionId, persistActiveSession]);
 
   const isWaitingForUser = Boolean(modal);
+  const isActivelyWorking = isBusy && !isWaitingForUser;
 
-  // Animate spinner & turn clock ONLY while actively computing (never spin while waiting for user)
+  // Animate spinner & accumulate agent working time ONLY while actively computing
   useEffect(() => {
-    if (!isBusy || isWaitingForUser) return;
+    if (!isActivelyWorking) return;
+    activeSpanStartRef.current = Date.now();
     const anim = setInterval(() => {
       setSpinnerTick((t) => (t + 1) % 10000);
-      setSessionSeconds(Math.floor((Date.now() - sessionStartRef.current) / 1000));
-      if (turnStartRef.current !== null) {
-        setTurnSeconds(Math.floor((Date.now() - turnStartRef.current) / 1000));
-      }
+      const spanStart = activeSpanStartRef.current;
+      const elapsed = spanStart !== null ? Date.now() - spanStart : 0;
+      setWorkSeconds(Math.floor((activeWorkMsRef.current + elapsed) / 1000));
     }, 120);
-    return () => clearInterval(anim);
-  }, [isBusy, isWaitingForUser]);
+    return () => {
+      clearInterval(anim);
+      if (activeSpanStartRef.current !== null) {
+        activeWorkMsRef.current += Date.now() - activeSpanStartRef.current;
+        activeSpanStartRef.current = null;
+      }
+      setWorkSeconds(Math.floor(activeWorkMsRef.current / 1000));
+    };
+  }, [isActivelyWorking]);
 
   const appendTurn = useCallback((turn: Omit<TurnItem, "id" | "timestamp">) => {
     setCommittedTurns((prev) => [
@@ -219,9 +227,6 @@ export const App: React.FC<AppProps> = ({ config }) => {
       setLivePartialLine("");
       setLiveSteps([]);
       setModal(null);
-      turnStartRef.current = Date.now();
-      setSessionSeconds(Math.floor((Date.now() - sessionStartRef.current) / 1000));
-      setTurnSeconds(0);
 
       const accSteps: ToolStep[] = [];
       const accCards: UiCard[] = [];
@@ -594,11 +599,6 @@ export const App: React.FC<AppProps> = ({ config }) => {
         setLivePartialLine("");
         setLiveSteps([]);
         abortRef.current = null;
-        setSessionSeconds(Math.floor((Date.now() - sessionStartRef.current) / 1000));
-        if (turnStartRef.current !== null) {
-          setTurnSeconds(Math.floor((Date.now() - turnStartRef.current) / 1000));
-          turnStartRef.current = null;
-        }
         if (fullAssistantAcc.trim()) {
           lastAssistantTextRef.current = fullAssistantAcc.trim();
         }
@@ -657,6 +657,11 @@ export const App: React.FC<AppProps> = ({ config }) => {
         setSessionId(fresh);
         setCommittedTurns([]);
         setLastTurnSteps([]);
+        activeWorkMsRef.current = 0;
+        if (activeSpanStartRef.current !== null) {
+          activeSpanStartRef.current = Date.now();
+        }
+        setWorkSeconds(0);
         setBannerEpoch((e) => e + 1);
         appendTurn({ kind: "system", text: `Started new session ${fresh}` });
         return;
@@ -1024,8 +1029,7 @@ export const App: React.FC<AppProps> = ({ config }) => {
       {/* Live spinner + clean left-brand / right-timer status bar */}
       <StatusBar
         model={status?.model || model}
-        sessionSeconds={sessionSeconds}
-        turnSeconds={turnSeconds}
+        workSeconds={workSeconds}
         isBusy={isBusy}
         waitingForUser={isWaitingForUser}
         spinnerText={spinnerText}

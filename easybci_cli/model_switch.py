@@ -50,11 +50,6 @@ logger = logging.getLogger(__name__)
 # Non-agentic model warning
 # ---------------------------------------------------------------------------
 
-def is_bci_team_easybci_non_agentic(model_name: str) -> bool:
-    """Stub — always returns False. BCI Team models removed."""
-    return False
-
-
 def _check_easybci_model_warning(model_name: str) -> str:
     """Stub — always returns empty string. BCI Team models removed."""
     return ""
@@ -245,63 +240,6 @@ class ModelSwitchResult:
     capabilities: Optional[ModelCapabilities] = None
     model_info: Optional[ModelInfo] = None
     is_global: bool = False
-
-
-@dataclass
-class CustomAutoResult:
-    """Result of switching to bare 'custom' provider with auto-detect."""
-
-    success: bool
-    model: str = ""
-    base_url: str = ""
-    api_key: str = ""
-    error_message: str = ""
-
-
-# ---------------------------------------------------------------------------
-# Flag parsing
-# ---------------------------------------------------------------------------
-
-def parse_model_flags(raw_args: str) -> tuple[str, str, bool]:
-    """Parse --provider and --global flags from /model command args.
-
-    Returns (model_input, explicit_provider, is_global).
-
-    Examples::
-
-        "sonnet"                         -> ("sonnet", "", False)
-        "sonnet --global"                -> ("sonnet", "", True)
-        "sonnet --provider anthropic"    -> ("sonnet", "anthropic", False)
-        "--provider my-ollama"           -> ("", "my-ollama", False)
-        "sonnet --provider anthropic --global" -> ("sonnet", "anthropic", True)
-    """
-    is_global = False
-    explicit_provider = ""
-
-    # Normalize Unicode dashes (some clients auto-convert -- to em/en dash)
-    # A single Unicode dash before a flag keyword becomes "--"
-    import re as _re
-    raw_args = _re.sub(r'[\u2012\u2013\u2014\u2015](provider|global)', r'--\1', raw_args)
-
-    # Extract --global
-    if "--global" in raw_args:
-        is_global = True
-        raw_args = raw_args.replace("--global", "").strip()
-
-    # Extract --provider <name>
-    parts = raw_args.split()
-    i = 0
-    filtered: list[str] = []
-    while i < len(parts):
-        if parts[i] == "--provider" and i + 1 < len(parts):
-            explicit_provider = parts[i + 1]
-            i += 2
-        else:
-            filtered.append(parts[i])
-            i += 1
-
-    model_input = " ".join(filtered).strip()
-    return (model_input, explicit_provider, is_global)
 
 
 # ---------------------------------------------------------------------------
@@ -528,50 +466,6 @@ def _resolve_alias_fallback(
         result = resolve_alias(raw_input, provider)
         if result is not None:
             return result
-    return None
-
-
-def resolve_display_context_length(
-    model: str,
-    provider: str,
-    base_url: str = "",
-    api_key: str = "",
-    model_info: Optional[ModelInfo] = None,
-    custom_providers: list | None = None,
-    config_context_length: int | None = None,
-) -> Optional[int]:
-    """Resolve the context length to show in /model output.
-
-    models.dev reports per-vendor context (e.g. gpt-5.5 = 1.05M on openai)
-    but provider-enforced limits can be lower (e.g. some providers cap the
-    same slug at 272k). The authoritative source is
-    ``agent.model_metadata.get_model_context_length`` which falls back to models.dev for the
-    rest.
-
-    When ``custom_providers`` is provided, per-model ``context_length``
-    overrides from ``custom_providers[].models.<id>.context_length`` are
-    honored — previously ``/model`` switch ignored user-set
-    overrides.
-
-    Prefer the provider-aware value; fall back to ``model_info.context_window``
-    only if the resolver returns nothing.
-    """
-    try:
-        from easybci_agent.model_metadata import get_model_context_length
-        ctx = get_model_context_length(
-            model,
-            base_url=base_url or "",
-            api_key=api_key or "",
-            provider=provider or None,
-            custom_providers=custom_providers,
-            config_context_length=config_context_length,
-        )
-        if ctx:
-            return int(ctx)
-    except Exception:
-        pass
-    if model_info is not None and model_info.context_window:
-        return int(model_info.context_window)
     return None
 
 
@@ -1040,7 +934,7 @@ def list_authenticated_providers(
     from easybci_cli.auth import PROVIDER_REGISTRY
     from easybci_cli.models import (
         OPENROUTER_MODELS, _PROVIDER_MODELS,
-        _MODELS_DEV_PREFERRED, _merge_with_models_dev, provider_model_ids,
+        _MODELS_DEV_PREFERRED, _merge_with_models_dev,
     )
 
     results: List[dict] = []
@@ -1078,44 +972,8 @@ def list_authenticated_providers(
         if normed:
             _builtin_endpoints.add(normed)
 
-    def _has_fast_aws_sdk_signal() -> bool:
-        """Return True when explicit AWS auth config is present.
-
-        This intentionally avoids botocore's full credential chain. Provider
-        picker/model-switch discovery can run for non-Bedrock providers, and
-        botocore may otherwise probe EC2 IMDS (169.254.169.254) on local
-        machines before returning no credentials.
-        """
-        if os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip():
-            return True
-        if (
-            os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
-            and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
-        ):
-            return True
-        return any(
-            os.environ.get(name, "").strip()
-            for name in (
-                "AWS_PROFILE",
-                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-                "AWS_WEB_IDENTITY_TOKEN_FILE",
-            )
-        )
-
     def _has_aws_sdk_creds_for_listing(slug: str) -> bool:
-        """Credential check for AWS SDK providers in non-runtime discovery."""
-        slug_norm = str(slug or "").strip().lower()
-        current_norm = str(current_provider or "").strip().lower()
-        if _has_fast_aws_sdk_signal():
-            return True
-        if slug_norm != current_norm:
-            return False
-        try:
-            from easybci_agent.bedrock_adapter import has_aws_credentials
-            return bool(has_aws_credentials())
-        except Exception:
-            return False
+        return False
 
     data = fetch_models_dev()
 
@@ -1247,10 +1105,6 @@ def list_authenticated_providers(
                     if any(os.environ.get(ev) for ev in pcfg.api_key_env_vars):
                         has_creds = True
                         break
-        # Check auth store and credential pool for non-env-var credentials.
-        # This applies to OAuth providers AND api_key providers that also
-        # support OAuth (e.g. anthropic supports both API key and Claude Code
-        # OAuth via external credential files).
         if not has_creds:
             try:
                 from easybci_cli.auth import _load_auth_store
@@ -1272,13 +1126,6 @@ def list_authenticated_providers(
                     has_creds = True
             except Exception as exc:
                 logger.debug("Credential pool check failed for %s: %s", easybci_slug, exc)
-        # Fallback: check external credential files directly.
-        # The credential pool gates anthropic behind
-        # is_provider_explicitly_configured() to prevent auxiliary tasks
-        # from silently consuming Claude Code tokens.
-        # But the /model picker is discovery-oriented — we WANT to show
-        # providers the user can switch to, even if they aren't currently
-        # configured.
         if not has_creds and easybci_slug == "anthropic":
             try:
                 from easybci_agent.anthropic_adapter import (
@@ -1295,21 +1142,11 @@ def list_authenticated_providers(
         if not has_creds:
             continue
 
-        # For aws_sdk providers (bedrock), use live discovery so the list
-        # reflects the active region (eu.*, ap.*) not the static us.* list.
-        if overlay.auth_type == "aws_sdk":
-            try:
-                from easybci_agent.bedrock_adapter import bedrock_model_ids_or_none
-                _ids = bedrock_model_ids_or_none()
-                model_ids = _ids if _ids is not None else (curated.get(easybci_slug, []) or curated.get(pid, []))
-            except Exception:
-                model_ids = curated.get(easybci_slug, []) or curated.get(pid, [])
-        else:
-            # Use curated list — look up by EasyBCI slug, fall back to overlay key
-            model_ids = curated.get(easybci_slug, []) or curated.get(pid, [])
-            # Merge with models.dev for preferred providers (same rationale as above).
-            if easybci_slug in _MODELS_DEV_PREFERRED:
-                model_ids = _merge_with_models_dev(easybci_slug, model_ids)
+        # Use curated list — look up by EasyBCI slug, fall back to overlay key
+        model_ids = curated.get(easybci_slug, []) or curated.get(pid, [])
+        # Merge with models.dev for preferred providers (same rationale as above).
+        if easybci_slug in _MODELS_DEV_PREFERRED:
+            model_ids = _merge_with_models_dev(easybci_slug, model_ids)
         total = len(model_ids)
         top = model_ids[:max_models]
 
@@ -1372,17 +1209,7 @@ def list_authenticated_providers(
         if not _cp_has_creds:
             continue
 
-        # For bedrock, use live discovery so the list reflects the active
-        # region (eu.*, us.*, ap.*) instead of the hardcoded us.* static list.
-        if _cp_config and getattr(_cp_config, "auth_type", "") == "aws_sdk":
-            try:
-                from easybci_agent.bedrock_adapter import bedrock_model_ids_or_none
-                _ids = bedrock_model_ids_or_none()
-                _cp_model_ids = _ids if _ids is not None else curated.get(_cp.slug, [])
-            except Exception:
-                _cp_model_ids = curated.get(_cp.slug, [])
-        else:
-            _cp_model_ids = curated.get(_cp.slug, [])
+        _cp_model_ids = curated.get(_cp.slug, [])
         _cp_total = len(_cp_model_ids)
         _cp_top = _cp_model_ids[:max_models]
 
@@ -1655,63 +1482,3 @@ def list_authenticated_providers(
     results.sort(key=lambda r: (not r["is_current"], -r["total_models"]))
 
     return results
-
-
-def list_picker_providers(
-    current_provider: str = "",
-    current_base_url: str = "",
-    user_providers: dict = None,
-    custom_providers: list | None = None,
-    max_models: int = 8,
-    current_model: str = "",
-) -> List[dict]:
-    """Interactive-picker variant of :func:`list_authenticated_providers`.
-
-    Post-processes the base list so the ``/model`` picker
-    only surfaces models that are actually callable in the
-    current install:
-
-    - OpenRouter's model list is replaced with the output of
-      :func:`easybci_cli.models.fetch_openrouter_models`, which filters the
-      curated ``OPENROUTER_MODELS`` snapshot against the live OpenRouter
-      catalog.  IDs the live catalog no longer carries drop out, so the
-      picker never offers a model the user can't call.
-    - Provider rows whose model list ends up empty are dropped, except
-      custom endpoints (``is_user_defined=True`` with an ``api_url``) where
-      the user may supply their own model set through config.
-
-    All other providers and metadata fields are passed through unchanged.
-    The typed ``/model <name>`` path is unaffected -- only the interactive
-    picker payload is narrowed.
-    """
-    from easybci_cli.models import fetch_openrouter_models
-
-    providers = list_authenticated_providers(
-        current_provider=current_provider,
-        current_base_url=current_base_url,
-        user_providers=user_providers,
-        custom_providers=custom_providers,
-        max_models=max_models,
-        current_model=current_model,
-    )
-
-    filtered: List[dict] = []
-    for p in providers:
-        slug = str(p.get("slug", "")).lower()
-        if slug == "openrouter":
-            try:
-                live = fetch_openrouter_models()
-                live_ids = [mid for mid, _ in live]
-            except Exception:
-                live_ids = list(p.get("models", []))
-            p = dict(p)
-            p["models"] = live_ids[:max_models]
-            p["total_models"] = len(live_ids)
-
-        has_models = bool(p.get("models"))
-        is_custom_endpoint = bool(p.get("is_user_defined")) and bool(p.get("api_url"))
-        if not has_models and not is_custom_endpoint:
-            continue
-        filtered.append(p)
-
-    return filtered

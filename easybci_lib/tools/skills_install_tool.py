@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from easybci_lib.tools.registry import registry
 

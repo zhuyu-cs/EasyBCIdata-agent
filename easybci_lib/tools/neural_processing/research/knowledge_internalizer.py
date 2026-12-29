@@ -11,7 +11,6 @@ Storage:
 """
 
 import datetime as _dt
-import hashlib
 import json
 import logging
 import time
@@ -66,9 +65,6 @@ class InternalizedKnowledge:
             "internalization_id": self.internalization_id,
         }
 
-    def is_expired(self) -> bool:
-        return time.time() > self.expires_at
-
 
 @dataclass
 class RevokeResult:
@@ -77,118 +73,6 @@ class RevokeResult:
     internalization_id: str
     removed_lines: int
     reason: str
-
-
-class EvidenceCache:
-    """Extended cache that stores full synthesized EvidenceReports.
-
-    Unlike SearchCache (raw results, 7-day TTL), this stores processed
-    evidence with longer TTL (30 days) and tracks confidence + usage.
-    """
-
-    def __init__(self, cache_dir: Optional[Path] = None, ttl_seconds: int = _EVIDENCE_TTL_SECONDS):
-        if cache_dir is None:
-            try:
-                cache_dir = get_easybci_home() / "cache" / "evidence"
-            except Exception:  # noqa: BLE001
-                cache_dir = Path.home() / ".easybci" / "cache" / "evidence"
-        self._cache_dir = cache_dir
-        self._ttl = ttl_seconds
-
-    def _ensure_dir(self) -> None:
-        self._cache_dir.mkdir(parents=True, exist_ok=True)
-
-    def _make_key(self, modality: str, paradigm: str, question: str) -> str:
-        raw = f"{modality.lower()}|{paradigm.lower()}|{question.lower().strip()}"
-        return hashlib.sha256(raw.encode(encoding="utf-8")).hexdigest()[:24]
-
-    def get(self, modality: str, paradigm: str, question: str) -> Optional[Dict[str, Any]]:
-        """Retrieve a cached EvidenceReport if valid."""
-        key = self._make_key(modality, paradigm, question)
-        path = self._cache_dir / f"{key}.json"
-
-        if not path.exists():
-            return None
-
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return None
-
-        cached_at = data.get("cached_at", 0)
-        if time.time() - cached_at > self._ttl:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            return None
-
-        # Track usage
-        data["access_count"] = data.get("access_count", 0) + 1
-        data["last_accessed"] = time.time()
-        try:
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except OSError:
-            pass
-
-        return data.get("report")
-
-    def put(
-        self,
-        modality: str,
-        paradigm: str,
-        question: str,
-        report: Dict[str, Any],
-    ) -> None:
-        """Store a synthesized EvidenceReport."""
-        self._ensure_dir()
-        key = self._make_key(modality, paradigm, question)
-        path = self._cache_dir / f"{key}.json"
-
-        envelope = {
-            "cached_at": time.time(),
-            "modality": modality,
-            "paradigm": paradigm,
-            "question": question,
-            "report": report,
-            "access_count": 0,
-            "last_accessed": time.time(),
-        }
-
-        try:
-            path.write_text(
-                json.dumps(envelope, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            logger.warning("Evidence cache write failed: %s", exc)
-
-    def get_high_confidence_reports(self, min_confidence: float = 0.8) -> List[Dict[str, Any]]:
-        """Get all cached reports above a confidence threshold."""
-        if not self._cache_dir.exists():
-            return []
-
-        results = []
-        now = time.time()
-
-        for path in self._cache_dir.glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if now - data.get("cached_at", 0) > self._ttl:
-                    continue
-                report = data.get("report", {})
-                if report.get("confidence", 0) >= min_confidence:
-                    results.append({
-                        "modality": data.get("modality", ""),
-                        "paradigm": data.get("paradigm", ""),
-                        "question": data.get("question", ""),
-                        "report": report,
-                        "access_count": data.get("access_count", 0),
-                    })
-            except (json.JSONDecodeError, OSError):
-                continue
-
-        return results
 
 
 class KnowledgeInternalizer:
@@ -371,27 +255,6 @@ class KnowledgeInternalizer:
         logger.info("Internalized knowledge into skill '%s' (confidence: %.0f%%)", skill_name, confidence * 100)
         return knowledge
 
-    def get_expired(self) -> List[InternalizedKnowledge]:
-        """Get all internalized knowledge entries that have expired (need re-verification)."""
-        now = time.time()
-        expired = []
-        for entry in self._entries:
-            if entry.get("expires_at", 0) < now:
-                expired.append(InternalizedKnowledge(**entry))
-        return expired
-
-    def mark_verified(self, skill_name: str, source_query: str) -> bool:
-        """Mark a knowledge entry as re-verified, extending its TTL."""
-        now = time.time()
-        for entry in self._entries:
-            if entry["skill_name"] == skill_name and entry["source_query"] == source_query:
-                entry["verified"] = True
-                entry["verification_count"] = entry.get("verification_count", 0) + 1
-                entry["expires_at"] = now + _KNOWLEDGE_TTL_SECONDS
-                self._save_log()
-                return True
-        return False
-
     def revoke(
         self,
         *,
@@ -464,46 +327,6 @@ class KnowledgeInternalizer:
             reason=reason,
         )
 
-    def remove_expired_from_skills(self) -> List[str]:
-        """Remove expired knowledge blocks from skill files.
-
-        Returns list of skill names that were modified.
-        """
-        now = time.time()
-        modified_skills = []
-
-        for entry in list(self._entries):
-            if entry.get("expires_at", 0) >= now:
-                continue
-
-            skill_name = entry["skill_name"]
-            content = entry.get("content", "")
-            skill_path = self._skills_dir / f"{skill_name}.md"
-
-            if not skill_path.exists() or not content:
-                continue
-
-            try:
-                existing = skill_path.read_text(encoding="utf-8")
-                if content in existing:
-                    updated = existing.replace(content, "")
-                    # Clean up double blank lines
-                    while "\n\n\n" in updated:
-                        updated = updated.replace("\n\n\n", "\n\n")
-                    skill_path.write_text(updated, encoding="utf-8")
-                    modified_skills.append(skill_name)
-                    logger.info("Removed expired knowledge from skill '%s'", skill_name)
-            except OSError:
-                continue
-
-            # Remove from log
-            self._entries.remove(entry)
-
-        if modified_skills:
-            self._save_log()
-
-        return modified_skills
-
     def get_all(self) -> List[InternalizedKnowledge]:
         """Get all internalized knowledge entries."""
         return [InternalizedKnowledge(**e) for e in self._entries]
@@ -523,70 +346,3 @@ class KnowledgeInternalizer:
             "verified": verified,
             "skills_touched": skills,
         }
-
-
-def try_internalize_from_evidence(
-    report: Dict[str, Any],
-    modality: str,
-    paradigm: str,
-    question: str,
-    user_confirmed: bool = True,
-) -> Optional[Dict[str, Any]]:
-    """Convenience function: attempt to internalize an EvidenceReport.
-
-    Determines the target skill from modality/paradigm and delegates to
-    KnowledgeInternalizer.
-
-    Returns the internalized knowledge dict, or None if not applicable.
-    """
-    confidence = report.get("confidence", 0)
-    if confidence < 0.8 and not user_confirmed:
-        return None
-
-    skill_name = _resolve_skill_name(modality, paradigm)
-    if not skill_name:
-        return None
-
-    internalizer = KnowledgeInternalizer()
-    knowledge = internalizer.internalize(
-        skill_name=skill_name,
-        report=report,
-        question=question,
-        user_confirmed=user_confirmed,
-    )
-
-    return knowledge.to_dict() if knowledge else None
-
-
-def _resolve_skill_name(modality: str, paradigm: str) -> str:
-    """Map modality + paradigm to the target skill file name."""
-    paradigm_map = {
-        "motor_imagery": "motor_imagery",
-        "mi": "motor_imagery",
-        "p300": "p300_erp",
-        "erp": "p300_erp",
-        "ssvep": "ssvep",
-        "sleep": "sleep_staging",
-        "emotion": "emotion_recognition",
-        "neurofeedback": "eeg_general",
-        "tms": "eeg_general",
-    }
-
-    modality_map = {
-        "eeg": "eeg_general",
-        "ecog": "ecog",
-        "seeg": "ieeg_depth",
-        "meg": "meg",
-        "fnirs": "fnirs",
-        "spike": "eeg_general",
-    }
-
-    # Paradigm takes priority (more specific)
-    paradigm_lower = paradigm.lower().replace("-", "_").replace(" ", "_")
-    for key, skill in paradigm_map.items():
-        if key in paradigm_lower:
-            return skill
-
-    # Fall back to modality
-    modality_lower = modality.lower()
-    return modality_map.get(modality_lower, "eeg_general")

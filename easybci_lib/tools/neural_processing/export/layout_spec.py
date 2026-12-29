@@ -48,6 +48,7 @@ class LayoutSpec:
         "goal.json",
         "config.yaml",
         "web_evidence.json",
+        "web_evidence_snapshot.json",
         "input_ref.json",
         "repair_report.json",
         "provenance.json",
@@ -148,6 +149,39 @@ def readme_is_stub(work_dir) -> bool:
     except OSError:
         return True
     return text.lstrip().startswith(README_STUB_HEADING)
+
+
+def is_finalized_clean_repo(work_dir) -> bool:
+    """True when *work_dir* is an already-exported, pruned clean repo.
+
+    A clean delivered repo has a non-stub ``README.md``, ``plan/reasoning.md``
+    (with auxiliary ``plan/*`` files pruned), generated ``pipeline.py``,
+    populated ``preprocessed_output/``, and no ``middle_process/`` directory.
+    """
+    wd = Path(work_dir)
+    if not wd.is_dir():
+        return False
+    if (wd / "middle_process").exists():
+        return False
+    if (wd / "plan" / "pipeline_record.json").is_file():
+        return False
+    reasoning = wd / "plan" / "reasoning.md"
+    try:
+        if not reasoning.is_file() or reasoning.stat().st_size == 0:
+            return False
+    except OSError:
+        return False
+    if readme_is_stub(wd):
+        return False
+    if not (code_dir(wd) / "pipeline.py").is_file():
+        return False
+    preproc = wd / "preprocessed_output"
+    if not preproc.is_dir():
+        return False
+    return any(
+        (wd / sub).is_dir() and any((wd / sub).iterdir())
+        for sub in CANONICAL.preproc_halves
+    )
 
 
 def resolve_for_goal(

@@ -1134,19 +1134,82 @@ def format_comprehensive_qc_markdown(metrics):
 
 # --- qc_dashboard_plot: begin ---
 def _plot_qc_dashboard(proc_data, proc_fs, proc_channels, out_path, *, raw_d=None, qc_report=None, modality="eeg"):
-    """Render a 4-panel executive QC dashboard ({stem}_qc_dashboard.png)."""
+    """Render a 6-panel (2x3) modality-adapted executive QC dashboard ({stem}_qc_dashboard.png).
+
+    Pure NumPy/SciPy/Matplotlib (zero easybci_lib runtime dependency) so it can
+    be inlined verbatim into generated standalone ``code/vis.py`` scripts.
+    Panels:
+      1. Before vs After PSD with modality band shading, line harmonics & 1/f tilt
+      2. Channel Health (synced with full-recording qc_report + kurtosis/line tags)
+      3. Full-Recording Temporal Amplitude Stationarity + rejected-trial markers
+      4. Modality-Specific Domain Diagnostic (EEG / MEG / sEEG / ECoG / fNIRS / Spike / PSG)
+      5. Task/Trial QC (trial rejection + time separability) OR Before/After Band Power
+      6. Executive QC Scorecard (6 dimensions + modality domain & trial highlights)
+    """
+    import re as _re
     import matplotlib.pyplot as _plt
+    from matplotlib.gridspec import GridSpec as _GridSpec
+    from matplotlib.patches import Circle as _Circle
     import numpy as _np
 
-    fig, axes = _plt.subplots(2, 2, figsize=(13.5, 8.6))
-    ax_psd, ax_ch, ax_wave, ax_score = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+    mod_raw = str(modality or "eeg").strip().lower()
+    _mod_aliases = {
+        "nirs": "fnirs", "optical": "fnirs",
+        "ieeg": "seeg", "dbs": "seeg",
+        "spikes": "spike", "unit": "spike", "units": "spike",
+        "neuropixel": "spike", "neuropixels": "spike", "lfp": "spike",
+        "sleep": "psg",
+    }
+    mod = _mod_aliases.get(mod_raw, mod_raw)
 
-    # Bounded float64 slices for fast, memory-safe plotting
-    max_s_a = min(proc_data.shape[1], max(16, int(proc_fs * 120.0)))
-    blk_a = _np.nan_to_num(_np.asarray(proc_data[:, :max_s_a], dtype=_np.float64))
+    proc_fs = max(float(proc_fs or 1.0), 1e-3)
+    proc_arr = _np.asarray(proc_data)
+    if proc_arr.ndim == 1:
+        proc_arr = proc_arr[None, :]
+    n_ch_a, n_samp_a = int(proc_arr.shape[0]), int(proc_arr.shape[1])
+    ch_names = [str(c) for c in (proc_channels or [f"ch{i}" for i in range(n_ch_a)])]
+    if len(ch_names) < n_ch_a:
+        ch_names.extend(f"ch{i}" for i in range(len(ch_names), n_ch_a))
+    ch_names = ch_names[:n_ch_a]
+    # If caller passed generic Ch0..ChN names, adopt real names from qc_report when length matches.
+    if ch_names and all(_re.match(r"^ch\d+$", c, _re.I) for c in ch_names):
+        _rep_ch = list(((qc_report or {}).get("trial_rejection") or {}).get("channels") or [])
+        if len(_rep_ch) != n_ch_a:
+            _lvz = ((((qc_report or {}).get("metrics") or {}).get("dimensions") or {}).get("channel_health") or {}).get("log_var_z")
+            if isinstance(_lvz, dict) and len(_lvz) == n_ch_a:
+                _rep_ch = list(_lvz.keys())
+        if len(_rep_ch) == n_ch_a:
+            ch_names = [str(c) for c in _rep_ch]
+    dur_s = n_samp_a / proc_fs
 
-    def _welch_mean(blk, fs):
-        nt = blk.shape[-1]
+    def _strided_block(arr, fs, max_seconds=120.0):
+        a = _np.asarray(arr)
+        if a.ndim == 1:
+            a = a[None, :]
+        elif a.ndim > 2:
+            a = a.reshape(a.shape[0], -1)
+        nt = int(a.shape[1])
+        max_s = max(16, int(round(max(float(fs or 1.0), 1.0) * float(max_seconds))))
+        if nt <= max_s:
+            blk = _np.asarray(a, dtype=_np.float64)
+        else:
+            seg = max(8, max_s // 3)
+            mid = max(0, (nt - seg) // 2)
+            end = max(0, nt - seg)
+            blk = _np.concatenate(
+                [
+                    _np.asarray(a[:, :seg], dtype=_np.float64),
+                    _np.asarray(a[:, mid:mid + seg], dtype=_np.float64),
+                    _np.asarray(a[:, end:end + seg], dtype=_np.float64),
+                ],
+                axis=1,
+            )
+        return _np.nan_to_num(blk, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _welch_per_ch(blk, fs):
+        nt = int(blk.shape[-1])
+        if nt < 8:
+            return _np.array([0.0]), _np.full((blk.shape[0], 1), 1e-35)
         t_sec = 40.0 if fs < 25.0 else (4.0 if fs < 100.0 else 2.0)
         nperseg = int(min(nt, max(16, min(8192, round(fs * t_sec)))))
         try:
@@ -1157,92 +1220,622 @@ def _plot_qc_dashboard(proc_data, proc_fs, proc_channels, out_path, *, raw_d=Non
             sp = _np.fft.rfft((blk - _np.mean(blk, axis=-1, keepdims=True)) * win, axis=-1)
             p = (_np.abs(sp) ** 2) / max(fs * float(_np.sum(win ** 2)), 1e-30)
             f = _np.fft.rfftfreq(nt, 1.0 / fs)
-        return f, _np.maximum(_np.mean(p, axis=0), 1e-35)
+        return _np.asarray(f, dtype=_np.float64), _np.maximum(_np.asarray(p, dtype=_np.float64), 1e-35)
 
-    # Panel 1: Before vs After PSD overlay
-    fa, pa = _welch_mean(blk_a, proc_fs)
-    fmax_plot = min(proc_fs / 2.0, 200.0 if proc_fs >= 400.0 else proc_fs / 2.0)
-    if proc_fs < 25.0:
-        fmax_plot = proc_fs / 2.0
-    ma = (fa > 0) & (fa <= fmax_plot)
+    blk_a = _strided_block(proc_arr, proc_fs, max_seconds=120.0)
+    fa, pa_ch = _welch_per_ch(blk_a, proc_fs)
+    pa_mean = _np.maximum(_np.mean(pa_ch, axis=0), 1e-35)
+    pa_q25 = _np.maximum(_np.percentile(pa_ch, 25, axis=0), 1e-35) if pa_ch.shape[0] >= 3 else None
+    pa_q75 = _np.maximum(_np.percentile(pa_ch, 75, axis=0), 1e-35) if pa_ch.shape[0] >= 3 else None
+
+    fb, pb_mean = None, None
     if raw_d is not None and raw_d.get("data") is not None:
-        rb = raw_d["data"]
-        rfs = float(raw_d.get("frequency") or proc_fs)
-        max_s_b = min(rb.shape[-1], max(16, int(rfs * 120.0)))
-        blk_b = _np.nan_to_num(_np.asarray(rb[..., :max_s_b], dtype=_np.float64))
-        if blk_b.ndim == 1:
-            blk_b = blk_b[None, :]
-        fb, pb = _welch_mean(blk_b, rfs)
+        rfs = max(float(raw_d.get("frequency") or proc_fs), 1e-3)
+        blk_b = _strided_block(raw_d["data"], rfs, max_seconds=120.0)
+        fb, pb_ch = _welch_per_ch(blk_b, rfs)
+        pb_mean = _np.maximum(_np.mean(pb_ch, axis=0), 1e-35)
+
+    metrics = (qc_report or {}).get("metrics") or {}
+    dims = metrics.get("dimensions") or {}
+    overall = metrics.get("overall") or {}
+    spectral_rep = dims.get("spectral") or {}
+    ch_health_rep = dims.get("channel_health") or {}
+    fidelity_rep = dims.get("physiological_fidelity") or {}
+    domain_rep = dims.get("domain_checks") or {}
+    trial_rej = (qc_report or {}).get("trial_rejection") or {}
+    time_sep = (qc_report or {}).get("time_separability") or {}
+
+    fig = _plt.figure(figsize=(18.2, 10.2), facecolor="white")
+    gs = _GridSpec(2, 3, figure=fig, hspace=0.34, wspace=0.26, top=0.90, bottom=0.07, left=0.05, right=0.98)
+    ax_psd = fig.add_subplot(gs[0, 0])
+    ax_ch = fig.add_subplot(gs[0, 1])
+    ax_wave = fig.add_subplot(gs[0, 2])
+    ax_dom = fig.add_subplot(gs[1, 0])
+    ax_score = fig.add_subplot(gs[1, 2])
+
+    # =========================================================================
+    # Panel 1: Before vs After PSD + Modality Band Shading + 1/f Slope
+    # =========================================================================
+    nyq = proc_fs / 2.0
+    _band_defs = {
+        "eeg": [("δ", 0.5, 4.0, "#dbeafe"), ("θ", 4.0, 8.0, "#dcfce7"), ("α", 8.0, 13.0, "#fef3c7"), ("β", 13.0, 30.0, "#ede9fe"), ("γ", 30.0, 80.0, "#fee2e2")],
+        "meg": [("δ", 0.5, 4.0, "#dbeafe"), ("θ", 4.0, 8.0, "#dcfce7"), ("α", 8.0, 13.0, "#fef3c7"), ("β", 13.0, 30.0, "#ede9fe"), ("γ", 30.0, 80.0, "#fee2e2")],
+        "seeg": [("δ", 0.5, 4.0, "#dbeafe"), ("θ", 4.0, 8.0, "#dcfce7"), ("α", 8.0, 13.0, "#fef3c7"), ("β", 13.0, 30.0, "#ede9fe"), ("lγ", 30.0, 70.0, "#ffedd5"), ("hγ", 70.0, 150.0, "#fee2e2")],
+        "ecog": [("δ", 0.5, 4.0, "#dbeafe"), ("θ", 4.0, 8.0, "#dcfce7"), ("α", 8.0, 13.0, "#fef3c7"), ("β", 13.0, 30.0, "#ede9fe"), ("lγ", 30.0, 70.0, "#ffedd5"), ("hγ", 70.0, 150.0, "#fee2e2")],
+        "fnirs": [("Drift", 0.002, 0.01, "#e2e8f0"), ("Hemo", 0.01, 0.10, "#dcfce7"), ("Mayer", 0.08, 0.15, "#fef3c7"), ("Resp", 0.15, 0.40, "#dbeafe"), ("Card", 0.80, 2.00, "#fee2e2")],
+        "spike": [("LFP", 1.0, 300.0, "#dbeafe"), ("Spike-band", 300.0, 3000.0, "#dcfce7"), ("HF", 3000.0, 6000.0, "#fef3c7")],
+        "psg": [("SW δ", 0.5, 4.0, "#dbeafe"), ("θ", 4.0, 8.0, "#dcfce7"), ("α", 8.0, 12.0, "#fef3c7"), ("σ", 12.0, 16.0, "#fce7f3"), ("β", 16.0, 35.0, "#ede9fe")],
+    }
+    use_log_x = mod in ("fnirs", "spike")
+    if mod == "fnirs":
+        fmax_plot = min(nyq, 2.5)
+    elif mod == "spike":
+        fmax_plot = min(nyq, 6000.0)
+    elif mod in ("seeg", "ecog"):
+        fmax_plot = min(nyq, 200.0)
+    elif mod == "psg":
+        fmax_plot = min(nyq, 65.0)
+    else:
+        fmax_plot = min(nyq, 100.0 if nyq >= 100.0 else nyq)
+
+    ma = (fa > 0) & (fa <= fmax_plot)
+    if fb is not None and pb_mean is not None:
         mb = (fb > 0) & (fb <= fmax_plot)
         if mb.any():
-            ax_psd.plot(fb[mb], 10.0 * _np.log10(pb[mb]), color="#94a3b8", lw=1.2, alpha=0.85, label="Before (raw)")
+            ax_psd.plot(fb[mb], 10.0 * _np.log10(pb_mean[mb]), color="#94a3b8", lw=1.2, alpha=0.85, label="Before (raw)")
     if ma.any():
-        ax_psd.plot(fa[ma], 10.0 * _np.log10(pa[ma]), color="#2563eb", lw=1.6, label="After (processed)")
-    for lhz in (50.0, 60.0):
-        if lhz < fmax_plot:
-            ax_psd.axvline(lhz, color="#ef4444", ls="--", lw=0.7, alpha=0.45)
-    ax_psd.set_title("1. Power Spectral Density (Before vs After)", fontweight="bold", fontsize=10)
-    ax_psd.set_xlabel("Frequency (Hz)")
+        if pa_q25 is not None and pa_q75 is not None:
+            ax_psd.fill_between(
+                fa[ma], 10.0 * _np.log10(pa_q25[ma]), 10.0 * _np.log10(pa_q75[ma]),
+                color="#93c5fd", alpha=0.28, label="After IQR",
+            )
+        ax_psd.plot(fa[ma], 10.0 * _np.log10(pa_mean[ma]), color="#2563eb", lw=1.7, label="After (processed)")
+    if use_log_x and ma.any():
+        ax_psd.set_xscale("log")
+
+    # Band shading + labels
+    ylo, yhi = ax_psd.get_ylim()
+    for blbl, b0, b1, bcol in _band_defs.get(mod, []):
+        if b0 >= fmax_plot:
+            continue
+        hi_c = min(b1, fmax_plot)
+        lo_c = max(b0, float(fa[ma][0]) if ma.any() else b0)
+        if hi_c <= lo_c:
+            continue
+        ax_psd.axvspan(lo_c, hi_c, color=bcol, alpha=0.35, zorder=0)
+        mid_x = _np.sqrt(lo_c * hi_c) if use_log_x else 0.5 * (lo_c + hi_c)
+        if (hi_c - lo_c) / max(fmax_plot, 1e-6) >= 0.035 or use_log_x:
+            ax_psd.text(mid_x, yhi - 0.03 * (yhi - ylo), blbl, ha="center", va="top", fontsize=7.2, color="#334155", fontweight="bold")
+
+    # Line noise & harmonic markers
+    line_hz = spectral_rep.get("line_noise_hz")
+    line_bases = [float(line_hz)] if line_hz else ([50.0, 60.0] if mod != "fnirs" else [])
+    n_harm = 3 if mod in ("seeg", "ecog") else 1
+    for f0 in line_bases:
+        for h in range(1, n_harm + 1):
+            fh = f0 * h
+            if fh < fmax_plot:
+                ax_psd.axvline(fh, color="#ef4444", ls="--", lw=0.75, alpha=0.45)
+
+    # Corner badge: SNR + 1/f slope
+    badge_parts = []
+    if spectral_rep.get("inband_snr_gain_db") is not None:
+        badge_parts.append(f"SNR {spectral_rep.get('inband_snr_before_db', 0):.1f}→{spectral_rep.get('inband_snr_after_db', 0):.1f} dB")
+    if fidelity_rep.get("aperiodic_slope_after") is not None:
+        sb = fidelity_rep.get("aperiodic_slope_before")
+        sa = fidelity_rep.get("aperiodic_slope_after")
+        if sb is not None:
+            badge_parts.append(f"1/f: {sb:.2f}→{sa:.2f}")
+        else:
+            badge_parts.append(f"1/f: {sa:.2f}")
+    if badge_parts:
+        ax_psd.text(
+            0.02, 0.04, "  |  ".join(badge_parts), transform=ax_psd.transAxes,
+            fontsize=7.5, color="#1e293b", va="bottom", ha="left",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#f8fafc", edgecolor="#cbd5e1", alpha=0.9),
+        )
+    ax_psd.set_title("1. Power Spectral Density & Modality Bands", fontweight="bold", fontsize=10)
+    ax_psd.set_xlabel("Frequency (Hz)" + (" [log]" if use_log_x else ""))
     ax_psd.set_ylabel("Power (dB)")
-    ax_psd.legend(fontsize=8, frameon=False)
-    ax_psd.grid(True, alpha=0.25)
+    ax_psd.legend(fontsize=7.5, frameon=True, facecolor="white", framealpha=0.8, loc="upper right")
+    ax_psd.grid(True, alpha=0.22)
 
-    # Panel 2: Per-channel robust MAD log-variance z-score
+    # =========================================================================
+    # Panel 2: Channel Health (Synced with full-recording qc_report + multi-flag)
+    # =========================================================================
     stds = _np.std(blk_a, axis=1)
-    lv = _np.log10(_np.maximum(stds ** 2, 1e-35))
-    med = float(_np.median(lv))
-    mad = float(_np.median(_np.abs(lv - med))) * 1.4826
-    z = (lv - med) / mad if mad > 1e-6 else _np.zeros_like(lv)
-    n_ch = len(z)
-    idx = _np.arange(n_ch)
-    colors = ["#ef4444" if (stds[i] <= 1e-30 or abs(z[i]) > 3.5) else "#3b82f6" for i in range(n_ch)]
-    ax_ch.bar(idx, z, color=colors, width=0.8, alpha=0.85)
-    ax_ch.axhline(3.5, color="#ef4444", ls="--", lw=0.8, alpha=0.6)
-    ax_ch.axhline(-3.5, color="#ef4444", ls="--", lw=0.8, alpha=0.6)
-    ax_ch.axhline(0.0, color="#64748b", lw=0.6, alpha=0.6)
-    if n_ch <= 24 and proc_channels and len(proc_channels) == n_ch:
-        ax_ch.set_xticks(idx)
-        ax_ch.set_xticklabels(proc_channels, rotation=60, fontsize=7)
+    rep_z_map = ch_health_rep.get("log_var_z") if isinstance(ch_health_rep.get("log_var_z"), dict) else None
+    if rep_z_map and all(c in rep_z_map for c in ch_names):
+        z = _np.array([float(rep_z_map[c]) for c in ch_names], dtype=_np.float64)
     else:
-        ax_ch.set_xlabel("Channel index")
-    ax_ch.set_ylabel("Robust MAD z-score (log-var)")
-    ax_ch.set_title("2. Channel Health (Red: |z|>3.5 or Flat)", fontweight="bold", fontsize=10)
-    ax_ch.grid(True, axis="y", alpha=0.25)
+        lv = _np.log10(_np.maximum(stds ** 2, 1e-35))
+        med = float(_np.median(lv))
+        mad = float(_np.median(_np.abs(lv - med))) * 1.4826
+        z = (lv - med) / mad if mad > 1e-6 else _np.zeros_like(lv)
 
-    # Panel 3: Window RMS stationarity envelope (across recording timeline)
-    win = max(8, int(round(max(proc_fs, 1.0) * (5.0 if proc_fs < 25.0 else 1.0))))
-    n_win = blk_a.shape[1] // win
-    if n_win >= 2:
-        tr = blk_a[:, : n_win * win].reshape(blk_a.shape[0], n_win, win)
-        w_rms = _np.sqrt(_np.mean(tr ** 2, axis=2))
-        w_med = _np.median(w_rms, axis=0)
-        w_p90 = _np.percentile(w_rms, 90, axis=0)
-        t_axis = (_np.arange(n_win) + 0.5) * (win / max(proc_fs, 1e-3))
-        ax_wave.fill_between(t_axis, w_med, w_p90, color="#93c5fd", alpha=0.45, label="Median–90th pct")
-        ax_wave.plot(t_axis, w_med, color="#1d4ed8", lw=1.4, label="Channel-median RMS")
-        ax_wave.set_xlabel("Time (s)")
+    flat_set = set(ch_health_rep.get("flat_channels") or [])
+    noisy_set = set(ch_health_rep.get("noisy_channels") or [])
+    kurt_set = set(ch_health_rep.get("high_kurtosis_channels") or [])
+    line_set = set(ch_health_rep.get("high_line_noise_channels") or [])
+    for i, cname in enumerate(ch_names):
+        if stds[i] <= 1e-30:
+            flat_set.add(cname)
+        elif abs(z[i]) > 3.5:
+            noisy_set.add(cname)
+
+    idx = _np.arange(n_ch_a)
+    colors = []
+    for i, cname in enumerate(ch_names):
+        if cname in flat_set or cname in noisy_set:
+            colors.append("#ef4444")
+        elif cname in kurt_set or cname in line_set:
+            colors.append("#f59e0b")
+        else:
+            colors.append("#3b82f6")
+    ax_ch.bar(idx, z, color=colors, width=0.78, alpha=0.88)
+    ax_ch.axhline(3.5, color="#ef4444", ls="--", lw=0.85, alpha=0.65)
+    ax_ch.axhline(-3.5, color="#ef4444", ls="--", lw=0.85, alpha=0.65)
+    ax_ch.axhline(0.0, color="#64748b", lw=0.6, alpha=0.6)
+
+    if n_ch_a <= 32:
+        ax_ch.set_xticks(idx)
+        ax_ch.set_xticklabels(ch_names, rotation=55, fontsize=7 if n_ch_a <= 20 else 6)
+        for i, cname in enumerate(ch_names):
+            tags = []
+            if cname in flat_set:
+                tags.append("F")
+            if cname in kurt_set:
+                tags.append("K")
+            if cname in line_set:
+                tags.append("L")
+            if tags:
+                y_off = z[i] + (0.25 if z[i] >= 0 else -0.45)
+                ax_ch.text(i, y_off, "".join(tags), ha="center", va="bottom" if z[i] >= 0 else "top", fontsize=6.5, fontweight="bold", color="#991b1b")
+    else:
+        ax_ch.set_xlabel(f"Channel index (N={n_ch_a})")
+    ax_ch.set_ylabel("Robust MAD z-score (log-var)")
+    y_ch_max = max(float(_np.max(z)) if z.size else 4.0, 4.0)
+    y_ch_min = min(float(_np.min(z)) if z.size else -4.0, -4.0)
+    ax_ch.set_ylim(y_ch_min * 1.12, y_ch_max * 1.24)
+    ch_set = set(ch_names)
+    n_bad = len((flat_set | noisy_set) & ch_set)
+    n_warn_ch = len(((kurt_set | line_set) & ch_set) - (flat_set | noisy_set))
+    ax_ch.set_title(
+        f"2. Channel Health ({n_ch_a - n_bad}/{n_ch_a} ok · {n_bad} red · {n_warn_ch} amber)",
+        fontweight="bold", fontsize=10,
+    )
+    ax_ch.text(
+        0.98, 0.96, "Red: |z|>3.5/Flat  Amber: Kurt(K)/Line(L)",
+        transform=ax_ch.transAxes, fontsize=7, color="#475569", va="top", ha="right",
+        bbox=dict(boxstyle="round,pad=0.2", facecolor="#f8fafc", edgecolor="#e2e8f0", alpha=0.9),
+    )
+    ax_ch.grid(True, axis="y", alpha=0.22)
+
+    # =========================================================================
+    # Panel 3: Full-Recording Temporal Amplitude Stationarity (0 -> full duration)
+    # =========================================================================
+    win_sec = 5.0 if proc_fs < 25.0 else max(1.0, min(5.0, dur_s / 150.0))
+    win = max(8, int(round(proc_fs * win_sec)))
+    max_wins = 180
+    total_wins = n_samp_a // win
+    if total_wins >= 2:
+        if total_wins <= max_wins:
+            starts = _np.arange(total_wins) * win
+        else:
+            starts = _np.linspace(0, n_samp_a - win, max_wins, dtype=int)
+        w_med = _np.empty(len(starts), dtype=_np.float64)
+        w_p90 = _np.empty(len(starts), dtype=_np.float64)
+        t_axis = _np.empty(len(starts), dtype=_np.float64)
+        for wi, s0 in enumerate(starts):
+            sl = _np.nan_to_num(_np.asarray(proc_arr[:, s0:s0 + win], dtype=_np.float64))
+            rms_ch = _np.sqrt(_np.mean(sl ** 2, axis=1))
+            w_med[wi] = float(_np.median(rms_ch))
+            w_p90[wi] = float(_np.percentile(rms_ch, 90))
+            t_axis[wi] = (s0 + 0.5 * win) / proc_fs
+
+        med_rms = float(_np.median(w_med))
+        mad_rms = float(_np.median(_np.abs(w_med - med_rms))) * 1.4826
+        burst_thr = med_rms + 3.5 * mad_rms if mad_rms > 1e-12 else med_rms * 2.5
+
+        ax_wave.fill_between(t_axis, w_med, w_p90, color="#93c5fd", alpha=0.42, label="Median–90th pct")
+        ax_wave.plot(t_axis, w_med, color="#1d4ed8", lw=1.35, label="Channel-median RMS")
+        ax_wave.axhline(burst_thr, color="#f59e0b", ls="--", lw=0.9, alpha=0.8, label="Burst thr (3.5 MAD)")
+
+        # Overlay rejected trial onsets if available
+        rej_list = trial_rej.get("rejected") or []
+        rej_ts = [float(r["onset_s"]) for r in rej_list if isinstance(r, dict) and r.get("onset_s") is not None]
+        if rej_ts:
+            y_top = float(_np.max(w_p90)) * 1.04
+            ax_wave.scatter(rej_ts, [y_top] * len(rej_ts), marker="v", s=24, color="#ef4444", zorder=5, label=f"Rejected trials ({len(rej_ts)})")
+            ax_wave.set_ylim(bottom=None, top=y_top * 1.24)
+        else:
+            ax_wave.set_ylim(bottom=None, top=float(_np.max(w_p90)) * 1.22)
+
+        ax_wave.set_xlabel(f"Time (s) — full recording ({dur_s:.0f}s)")
         ax_wave.set_ylabel("Window RMS")
-        ax_wave.legend(fontsize=8, frameon=False)
+        ax_wave.legend(fontsize=7.0, ncol=2, frameon=True, facecolor="white", framealpha=0.88, loc="upper left")
     else:
         ax_wave.text(0.5, 0.5, "Recording too short for windowed stationarity", ha="center", va="center", color="#64748b")
-    ax_wave.set_title("3. Temporal Amplitude Stationarity", fontweight="bold", fontsize=10)
-    ax_wave.grid(True, alpha=0.25)
+    ax_wave.set_title("3. Full-Recording Temporal Stationarity", fontweight="bold", fontsize=10)
+    ax_wave.grid(True, alpha=0.22)
 
-    # Panel 4: Quantitative QC Scorecard from qc_report.json
+    # =========================================================================
+    # Panel 4: Modality-Specific Domain Diagnostic (7 Modalities)
+    # =========================================================================
+    def _band_rel_per_ch(f_arr, p_ch, lo_hz, hi_hz):
+        m_tot = (f_arr > 0) & (f_arr <= nyq)
+        m_b = (f_arr >= lo_hz) & (f_arr <= hi_hz)
+        if not m_b.any() or not m_tot.any():
+            return _np.zeros(p_ch.shape[0], dtype=_np.float64)
+        tot = _np.maximum(_np.sum(p_ch[:, m_tot], axis=1), 1e-35)
+        return _np.sum(p_ch[:, m_b], axis=1) / tot
+
+    def _plot_band_before_after(ax_target, title_txt):
+        bb = spectral_rep.get("band_power_before") or {}
+        ba = spectral_rep.get("band_power_after") or {}
+        keys = list(ba.keys()) or list(bb.keys())
+        if not keys:
+            # Compute simple 3-band breakdown directly from pa_mean
+            keys = [b[0] for b in _band_defs.get(mod, [("low", 0.5, 8.0, ""), ("mid", 8.0, 30.0, ""), ("high", 30.0, min(80.0, nyq), "")]) if b[1] < nyq]
+            ba = {}
+            for b in _band_defs.get(mod, []):
+                if b[1] < nyq:
+                    ba[b[0]] = float(_np.mean(_band_rel_per_ch(fa, pa_ch, b[1], min(b[2], nyq))))
+        x = _np.arange(len(keys))
+        w = 0.36
+        if bb and ba:
+            vb = [100.0 * float(bb.get(k, 0.0)) for k in keys]
+            va = [100.0 * float(ba.get(k, 0.0)) for k in keys]
+            ax_target.bar(x - w / 2, vb, width=w, color="#94a3b8", alpha=0.85, label="Before")
+            ax_target.bar(x + w / 2, va, width=w, color="#2563eb", alpha=0.88, label="After")
+            ax_target.legend(fontsize=7.5, frameon=False)
+        else:
+            va = [100.0 * float(ba.get(k, 0.0)) for k in keys]
+            ax_target.bar(x, va, width=0.55, color="#2563eb", alpha=0.88)
+        ax_target.set_xticks(x)
+        ax_target.set_xticklabels(keys, rotation=25, fontsize=8)
+        ax_target.set_ylabel("Relative Power (%)")
+        ax_target.set_title(title_txt, fontweight="bold", fontsize=10)
+        ax_target.grid(True, axis="y", alpha=0.22)
+
+    if mod == "eeg":
+        # Built-in 10-20 / 10-10 normalized 2D scalp coordinates (zero MNE dependency)
+        _EEG_POS = {
+            "FP1": (-0.30, 0.86), "FPZ": (0.00, 0.90), "FP2": (0.30, 0.86),
+            "AF7": (-0.54, 0.72), "AF3": (-0.30, 0.68), "AFZ": (0.00, 0.70), "AF4": (0.30, 0.68), "AF8": (0.54, 0.72),
+            "F7": (-0.72, 0.50), "F5": (-0.52, 0.50), "F3": (-0.34, 0.48), "F1": (-0.17, 0.47), "FZ": (0.00, 0.47),
+            "F2": (0.17, 0.47), "F4": (0.34, 0.48), "F6": (0.52, 0.50), "F8": (0.72, 0.50),
+            "FT7": (-0.82, 0.24), "FC5": (-0.60, 0.25), "FC3": (-0.38, 0.24), "FC1": (-0.19, 0.24), "FCZ": (0.00, 0.24),
+            "FC2": (0.19, 0.24), "FC4": (0.38, 0.24), "FC6": (0.60, 0.25), "FT8": (0.82, 0.24),
+            "T7": (-0.88, 0.00), "T3": (-0.88, 0.00), "C5": (-0.64, 0.00), "C3": (-0.42, 0.00), "C1": (-0.21, 0.00),
+            "CZ": (0.00, 0.00), "C2": (0.21, 0.00), "C4": (0.42, 0.00), "C6": (0.64, 0.00), "T4": (0.88, 0.00), "T8": (0.88, 0.00),
+            "TP7": (-0.82, -0.24), "CP5": (-0.60, -0.25), "CP3": (-0.38, -0.24), "CP1": (-0.19, -0.24), "CPZ": (0.00, -0.24),
+            "CP2": (0.19, -0.24), "CP4": (0.38, -0.24), "CP6": (0.60, -0.25), "TP8": (0.82, -0.24),
+            "P7": (-0.72, -0.50), "T5": (-0.72, -0.50), "P5": (-0.52, -0.50), "P3": (-0.34, -0.48), "P1": (-0.17, -0.47),
+            "PZ": (0.00, -0.47), "P2": (0.17, -0.47), "P4": (0.34, -0.48), "P6": (0.52, -0.50), "P8": (0.72, -0.50), "T6": (0.72, -0.50),
+            "PO7": (-0.54, -0.72), "PO3": (-0.30, -0.68), "POZ": (0.00, -0.70), "PO4": (0.30, -0.68), "PO8": (0.54, -0.72),
+            "O1": (-0.30, -0.86), "OZ": (0.00, -0.90), "O2": (0.30, -0.86),
+        }
+        matched = []
+        for i, cname in enumerate(ch_names):
+            tok = _re.sub(r"^(?:EEG[\s_-]*)|(?:[\s_-]*(?:REF|AVG|A[12]|M[12]))$", "", cname.strip(), flags=_re.I).upper()
+            if tok in _EEG_POS:
+                matched.append((i, cname, _EEG_POS[tok][0], _EEG_POS[tok][1]))
+        if len(matched) >= 4:
+            # Plot alpha/mu (8-13 Hz) relative power scalp map with outlier highlights
+            band_lbl, b_lo, b_hi = ("α/μ (8–13 Hz)", 8.0, 13.0) if nyq > 14.0 else ("Primary Band", 1.0, max(2.0, nyq * 0.8))
+            ch_pow = _band_rel_per_ch(fa, pa_ch, b_lo, b_hi) * 100.0
+            xs = _np.array([m[2] for m in matched])
+            ys = _np.array([m[3] for m in matched])
+            vals = _np.array([ch_pow[m[0]] for m in matched])
+
+            gx = _np.linspace(-1.0, 1.0, 90)
+            gy = _np.linspace(-1.0, 1.0, 90)
+            GX, GY = _np.meshgrid(gx, gy)
+            R = _np.sqrt(GX ** 2 + GY ** 2)
+            # Smooth inverse-distance Gaussian-weighted interpolation inside head
+            d2 = (GX[:, :, None] - xs[None, None, :]) ** 2 + (GY[:, :, None] - ys[None, None, :]) ** 2
+            wts = _np.exp(-d2 / (2.0 * 0.30 ** 2)) + 1e-9
+            Z_grid = _np.sum(wts * vals[None, None, :], axis=2) / _np.sum(wts, axis=2)
+            Z_grid = _np.where(R <= 1.0, Z_grid, _np.nan)
+
+            im = ax_dom.imshow(Z_grid, extent=(-1.0, 1.0, -1.0, 1.0), origin="lower", cmap="RdYlBu_r", aspect="equal")
+            # Head outline, nose, ears
+            ax_dom.add_patch(_Circle((0, 0), 1.0, fill=False, edgecolor="#1e293b", lw=1.6))
+            ax_dom.plot([-0.10, 0.0, 0.10], [0.995, 1.11, 0.995], color="#1e293b", lw=1.5)
+            ax_dom.plot([-1.0, -1.06, -1.06, -1.0], [0.12, 0.08, -0.08, -0.12], color="#1e293b", lw=1.2)
+            ax_dom.plot([1.0, 1.06, 1.06, 1.0], [0.12, 0.08, -0.08, -0.12], color="#1e293b", lw=1.2)
+            for i_ch, cname, x0, y0 in matched:
+                is_bad = (cname in flat_set) or (cname in noisy_set)
+                ax_dom.scatter([x0], [y0], s=68 if is_bad else 24, facecolors="none" if is_bad else "#0f172a", edgecolors="#dc2626" if is_bad else "white", linewidths=2.0 if is_bad else 0.7, zorder=4)
+                if len(matched) <= 24:
+                    ax_dom.text(x0, y0 - 0.09, cname, ha="center", va="top", fontsize=6.5, fontweight="bold" if is_bad else "normal", color="#991b1b" if is_bad else "#0f172a")
+            cb = fig.colorbar(im, ax=ax_dom, fraction=0.042, pad=0.03)
+            cb.set_label(f"{band_lbl} Rel. Power (%)", fontsize=7.5)
+            ax_dom.set_xlim(-1.18, 1.18)
+            ax_dom.set_ylim(-1.12, 1.18)
+            ax_dom.axis("off")
+            ax_dom.set_title(f"4. EEG Scalp Topography ({band_lbl}; Red Ring = Flagged)", fontweight="bold", fontsize=10)
+        else:
+            _plot_band_before_after(ax_dom, "4. EEG Band Power (Before vs After)")
+
+    elif mod == "meg":
+        # Separate Magnetometers vs Gradiometers (scale-separated PSD + dispersion)
+        mag_idx, grad_idx = [], []
+        for i, cname in enumerate(ch_names):
+            cu = cname.upper()
+            if "MAG" in cu or (_re.match(r"^MEG\d+1$", cu)):
+                mag_idx.append(i)
+            elif "GRAD" in cu or (_re.match(r"^MEG\d+[23]$", cu)):
+                grad_idx.append(i)
+        if mag_idx and grad_idx:
+            pm = _np.mean(pa_ch[mag_idx], axis=0)
+            pg = _np.mean(pa_ch[grad_idx], axis=0)
+            # Normalize each sensor type by its median power so shapes compare cleanly
+            mm = (fa > 0) & (fa <= fmax_plot)
+            ax_dom.plot(fa[mm], 10.0 * _np.log10(pm[mm] / max(float(_np.median(pm[mm])), 1e-35)), color="#2563eb", lw=1.5, label=f"Magnetometers (n={len(mag_idx)})")
+            ax_dom.plot(fa[mm], 10.0 * _np.log10(pg[mm] / max(float(_np.median(pg[mm])), 1e-35)), color="#059669", lw=1.5, label=f"Gradiometers (n={len(grad_idx)})")
+            ax_dom.axvspan(0.0, min(2.0, fmax_plot), color="#fee2e2", alpha=0.35, label="Env drift (<2 Hz)")
+            ax_dom.set_xlabel("Frequency (Hz)")
+            ax_dom.set_ylabel("Normalized PSD (dB rel. median)")
+            ax_dom.legend(fontsize=7.5, frameon=False)
+            ax_dom.grid(True, alpha=0.22)
+            ax_dom.set_title("4. MEG Sensor-Type Spectral Profile (Mag vs Grad)", fontweight="bold", fontsize=10)
+        else:
+            pos_std = stds[stds > 0]
+            log_s = _np.log10(pos_std) if pos_std.size else _np.zeros(1)
+            ax_dom.hist(log_s, bins=min(24, max(6, len(log_s) // 4)), color="#2563eb", alpha=0.8, edgecolor="white")
+            ax_dom.axvline(float(_np.median(log_s)), color="#ef4444", ls="--", lw=1.1, label=f"Median={_np.median(log_s):.2f}")
+            ax_dom.set_xlabel("log10(Channel RMS)")
+            ax_dom.set_ylabel("Sensor Count")
+            ax_dom.legend(fontsize=8, frameon=False)
+            ax_dom.grid(True, alpha=0.22)
+            ax_dom.set_title("4. MEG Sensor Amplitude Dispersion", fontweight="bold", fontsize=10)
+
+    elif mod == "seeg":
+        # Group contacts by shaft prefix and display High-Gamma (70-150 Hz) shaft x contact heatmap
+        shafts = {}
+        for i, cname in enumerate(ch_names):
+            m = _re.match(r"^([A-Za-z]+[']?)[_-]?(\d+)$", cname.strip())
+            if m:
+                shafts.setdefault(m.group(1), []).append((int(m.group(2)), i, cname))
+        hg_lo, hg_hi = (70.0, min(150.0, nyq * 0.95)) if nyq > 75.0 else (max(10.0, nyq * 0.4), nyq * 0.95)
+        hg_lbl = "High-γ (70–150 Hz)" if nyq > 75.0 else f"High-band ({hg_lo:.0f}–{hg_hi:.0f} Hz)"
+        hg_db = 10.0 * _np.log10(_np.maximum(_band_rel_per_ch(fa, pa_ch, hg_lo, hg_hi), 1e-6))
+        if len(shafts) >= 2:
+            shaft_names = sorted(shafts.keys())[:16]
+            max_contacts = max(len(shafts[s]) for s in shaft_names)
+            mat = _np.full((len(shaft_names), max_contacts), _np.nan)
+            bad_coords = []
+            for r_i, sname in enumerate(shaft_names):
+                contacts = sorted(shafts[sname], key=lambda t: t[0])
+                for c_i, (_, ch_i, cname) in enumerate(contacts):
+                    mat[r_i, c_i] = hg_db[ch_i]
+                    if cname in flat_set or cname in noisy_set:
+                        bad_coords.append((c_i, r_i))
+            im = ax_dom.imshow(mat, aspect="auto", cmap="viridis")
+            for cx, ry in bad_coords:
+                ax_dom.scatter([cx], [ry], marker="x", s=45, color="#ef4444", lw=1.6)
+            ax_dom.set_yticks(_np.arange(len(shaft_names)))
+            ax_dom.set_yticklabels(shaft_names, fontsize=7.5)
+            ax_dom.set_xlabel("Contact # along shaft (red × = flagged)")
+            cb = fig.colorbar(im, ax=ax_dom, fraction=0.042, pad=0.03)
+            cb.set_label(f"{hg_lbl} (dB rel)", fontsize=7.5)
+            harm = (domain_rep.get("metrics") or {}).get("harmonic_ratios_db") or {}
+            if harm:
+                htxt = "  ".join(f"{k}:{v:.1f}dB" for k, v in list(harm.items())[:3])
+                ax_dom.text(0.02, 0.03, f"Harmonics: {htxt}", transform=ax_dom.transAxes, fontsize=7, color="white",
+                            bbox=dict(boxstyle="round,pad=0.2", facecolor="#0f172a", alpha=0.75))
+            ax_dom.set_title(f"4. sEEG Shaft × Contact Map ({hg_lbl})", fontweight="bold", fontsize=10)
+        else:
+            ax_dom.bar(idx, hg_db, color=["#ef4444" if (c in flat_set or c in noisy_set) else "#7c3aed" for c in ch_names], alpha=0.85)
+            ax_dom.set_ylabel(f"{hg_lbl} (dB rel)")
+            ax_dom.set_xlabel("Channel index")
+            ax_dom.grid(True, axis="y", alpha=0.22)
+            ax_dom.set_title(f"4. sEEG Per-Contact {hg_lbl}", fontweight="bold", fontsize=10)
+
+    elif mod == "ecog":
+        # Log-Log 1/f Aperiodic Spectral Fit (Before vs After) + High-Gamma highlight
+        f_hi = min(150.0, nyq * 0.95)
+        m_a = (fa >= 2.0) & (fa <= f_hi)
+        if fb is not None and pb_mean is not None:
+            m_b = (fb >= 2.0) & (fb <= f_hi)
+            if m_b.any():
+                ax_dom.plot(fb[m_b], 10.0 * _np.log10(pb_mean[m_b]), color="#94a3b8", lw=1.2, alpha=0.85, label="Before (raw)")
+        if m_a.any():
+            ya = 10.0 * _np.log10(pa_mean[m_a])
+            ax_dom.plot(fa[m_a], ya, color="#2563eb", lw=1.6, label="After (processed)")
+            # Fit 1/f slope in log10(f) vs log10(P), excluding line-noise notch
+            lx = _np.log10(fa[m_a])
+            ly = _np.log10(pa_mean[m_a])
+            fit_m = _np.ones_like(lx, dtype=bool)
+            for lhz in (50.0, 60.0, 100.0, 120.0):
+                fit_m &= ~((fa[m_a] >= lhz - 3.0) & (fa[m_a] <= lhz + 3.0))
+            if int(_np.sum(fit_m)) >= 5:
+                sl, ic = _np.polyfit(lx[fit_m], ly[fit_m], 1)
+                ax_dom.plot(fa[m_a], 10.0 * (sl * lx + ic), color="#059669", ls="--", lw=1.3, label=f"1/f fit (slope={sl:.2f})")
+            ax_dom.set_xscale("log")
+        if nyq > 75.0:
+            ax_dom.axvspan(70.0, min(150.0, f_hi), color="#fee2e2", alpha=0.35, label="High-γ (70–150 Hz)")
+        ax_dom.set_xlabel("Frequency (Hz) [log]")
+        ax_dom.set_ylabel("Power (dB)")
+        ax_dom.legend(fontsize=7.2, frameon=False)
+        ax_dom.grid(True, alpha=0.22)
+        ax_dom.set_title("4. ECoG 1/f Aperiodic Fit & High-Gamma Fidelity", fontweight="bold", fontsize=10)
+
+    elif mod == "fnirs":
+        # Per-channel cardiac coupling proxy (0.8-2.0 Hz peak above 0.25-0.65 Hz flank)
+        if nyq > 2.2:
+            card_m = (fa >= 0.8) & (fa <= 2.0)
+            ref_m = (fa >= 0.25) & (fa <= 0.65)
+            if card_m.any() and ref_m.any():
+                c_peaks = _np.max(pa_ch[:, card_m], axis=1)
+                r_meds = _np.maximum(_np.median(pa_ch[:, ref_m], axis=1), 1e-35)
+                sci_db = 10.0 * _np.log10(_np.maximum(c_peaks / r_meds, 1e-6))
+                c_cols = ["#059669" if v >= 3.0 else ("#f59e0b" if v >= 0.5 else "#ef4444") for v in sci_db]
+                ax_dom.bar(idx, sci_db, color=c_cols, width=0.78, alpha=0.88)
+                ax_dom.axhline(3.0, color="#059669", ls="--", lw=0.9, label="Good optode coupling (≥3 dB)")
+                if n_ch_a <= 24:
+                    ax_dom.set_xticks(idx)
+                    ax_dom.set_xticklabels(ch_names, rotation=55, fontsize=6.8)
+                else:
+                    ax_dom.set_xlabel(f"Optode channel (N={n_ch_a})")
+                ax_dom.set_ylabel("Cardiac Peak Prominence (dB)")
+                ax_dom.legend(fontsize=7.5, frameon=False)
+                ax_dom.grid(True, axis="y", alpha=0.22)
+                n_good_c = int(_np.sum(sci_db >= 3.0))
+                ax_dom.set_title(f"4. fNIRS Optode-Scalp Cardiac Coupling ({n_good_c}/{n_ch_a} ≥3 dB)", fontweight="bold", fontsize=10)
+            else:
+                _plot_band_before_after(ax_dom, "4. fNIRS Hemodynamic Band Breakdown")
+        else:
+            _plot_band_before_after(ax_dom, "4. fNIRS Hemodynamic Band Breakdown")
+
+    elif mod == "spike":
+        # Per-channel Peak-to-MAD SNR (bars) + Threshold Crossing Rate >4.5 sigma_MAD (line)
+        med_ch = _np.median(blk_a, axis=1, keepdims=True)
+        centered = _np.abs(blk_a - med_ch)
+        sigma_mad = _np.maximum(_np.median(centered, axis=1) / 0.6745, 1e-30)
+        peak_snr = _np.percentile(centered, 99.9, axis=1) / sigma_mad
+        blk_dur = max(float(blk_a.shape[1]) / proc_fs, 1e-3)
+        rate_hz = _np.sum(centered > (4.5 * sigma_mad[:, None]), axis=1) / blk_dur
+        s_cols = ["#059669" if v >= 4.5 else "#94a3b8" for v in peak_snr]
+        ax_dom.bar(idx, peak_snr, color=s_cols, width=0.8, alpha=0.82, label="Peak/σ_MAD SNR")
+        ax_dom.axhline(4.5, color="#ef4444", ls="--", lw=0.9, label="4.5σ spike thr")
+        ax_dom.set_ylabel("Peak-to-MAD SNR (σ)", color="#065f46")
+        ax_dom.set_xlabel(f"Probe channel (N={n_ch_a}; median σ_MAD={float(_np.median(sigma_mad)):.2e})")
+        ax_dom2 = ax_dom.twinx()
+        ax_dom2.plot(idx, rate_hz, color="#7c3aed", lw=1.2, alpha=0.85, label="Crossing rate (Hz)")
+        ax_dom2.set_ylabel("Crossing Rate >4.5σ (Hz)", color="#6d28d9", fontsize=8.5)
+        ax_dom.grid(True, axis="y", alpha=0.2)
+        ax_dom.set_title("4. Spike Probe Profile: SNR & Threshold-Crossing Rate", fontweight="bold", fontsize=10)
+
+    elif mod == "psg":
+        # Sleep macro-architecture spectrogram of EEG group + multi-signal group SNR badge
+        eeg_pat = _re.compile(r"(?:^|[\s_-])(?:eeg|fp|af|fz|cz|pz|oz|f[0-9]|c[0-9]|p[0-9]|o[0-9]|t[0-9])", _re.I)
+        eeg_idxs = [i for i, c in enumerate(ch_names) if eeg_pat.search(c)] or list(range(min(4, n_ch_a)))
+        sig_1d = _np.mean(blk_a[eeg_idxs], axis=0)
+        try:
+            from scipy.signal import spectrogram as _sp_spec
+            nper = int(min(sig_1d.size, max(32, min(2048, round(proc_fs * 4.0)))))
+            sf, st, Sxx = _sp_spec(sig_1d, fs=proc_fs, nperseg=nper, noverlap=nper // 2)
+            sm = (sf >= 0.5) & (sf <= min(30.0, nyq))
+            if sm.any() and st.size >= 2:
+                ax_dom.pcolormesh(st, sf[sm], 10.0 * _np.log10(_np.maximum(Sxx[sm], 1e-35)), shading="auto", cmap="magma")
+                ax_dom.axhline(4.0, color="#93c5fd", ls="--", lw=0.8, alpha=0.8)
+                ax_dom.axhline(12.0, color="#fde047", ls="--", lw=0.8, alpha=0.8)
+                ax_dom.axhline(16.0, color="#fde047", ls="--", lw=0.8, alpha=0.8)
+                ax_dom.set_xlabel("Sampled Timeline (s)")
+                ax_dom.set_ylabel("Frequency (Hz)")
+            else:
+                _plot_band_before_after(ax_dom, "4. PSG Band Power")
+        except Exception:
+            _plot_band_before_after(ax_dom, "4. PSG Band Power")
+        pg = (domain_rep.get("metrics") or {}).get("psg_channel_groups") or {}
+        if pg:
+            g_txt = "  |  ".join(f"{k}({v.get('n_channels', 0)}): {v.get('inband_snr_db', 0):.1f}dB" for k, v in list(pg.items())[:4])
+            ax_dom.text(0.02, 0.95, g_txt, transform=ax_dom.transAxes, fontsize=7, color="white", va="top",
+                        bbox=dict(boxstyle="round,pad=0.22", facecolor="#0f172a", alpha=0.78))
+        ax_dom.set_title("4. PSG Sleep Spectrogram (δ & σ Spindle) + Group SNR", fontweight="bold", fontsize=10)
+
+    else:
+        _plot_band_before_after(ax_dom, f"4. {mod.upper()} Band Power (Before vs After)")
+
+    # =========================================================================
+    # Panel 5: Adaptive Task/Trial QC OR Before/After Band Power + Correlation
+    # =========================================================================
+    rej_info = trial_rej.get("rejection") if isinstance(trial_rej.get("rejection"), dict) else {}
+    score_map = rej_info.get("score_max_z") if isinstance(rej_info.get("score_max_z"), dict) else {}
+    ts_segs = time_sep.get("segments") if isinstance(time_sep.get("segments"), list) else []
+    has_trials = bool(score_map)
+    has_tsep = bool(ts_segs)
+
+    if has_trials and has_tsep:
+        sub_gs = gs[1, 1].subgridspec(2, 1, hspace=0.52)
+        ax_tr = fig.add_subplot(sub_gs[0, 0])
+        ax_ts = fig.add_subplot(sub_gs[1, 0])
+    elif has_trials:
+        ax_tr = fig.add_subplot(gs[1, 1])
+        ax_ts = None
+    elif has_tsep:
+        ax_tr = None
+        ax_ts = fig.add_subplot(gs[1, 1])
+    else:
+        ax_tr = None
+        ax_ts = None
+
+    if ax_tr is not None:
+        t_keys = sorted(score_map.keys(), key=lambda k: int(k) if str(k).isdigit() else str(k))
+        t_idx = _np.arange(len(t_keys))
+        t_vals = _np.array([float(score_map[k]) for k in t_keys], dtype=_np.float64)
+        rej_reasons = rej_info.get("reasons") or {}
+        t_cols = ["#ef4444" if str(k) in rej_reasons else "#10b981" for k in t_keys]
+        ax_tr.bar(t_idx, t_vals, color=t_cols, width=0.82, alpha=0.88)
+        z_single = float((rej_info.get("params") or {}).get("z_single") or 5.0)
+        ax_tr.axhline(z_single, color="#ef4444", ls="--", lw=0.85, alpha=0.7)
+        per_cls = rej_info.get("per_class") or {}
+        cls_txt = " · ".join(f"{k}:{v.get('after', '?')}/{v.get('before', '?')}" for k, v in list(per_cls.items())[:4])
+        n_aft = rej_info.get("n_after", len(t_keys))
+        n_bef = rej_info.get("n_before", len(t_keys))
+        ax_tr.set_title(f"5a. Trial QC ({n_aft}/{n_bef} kept" + (f" · {cls_txt}" if cls_txt else "") + ")", fontweight="bold", fontsize=9.2)
+        ax_tr.set_ylabel("Max |z|", fontsize=8)
+        ax_tr.set_xlabel("Trial #", fontsize=8)
+        ax_tr.grid(True, axis="y", alpha=0.22)
+
+    if ax_ts is not None:
+        starts_s = [float(s.get("start_s", 0.0)) for s in ts_segs]
+        ends_s = [float(s.get("end_s", 0.0)) for s in ts_segs]
+        mids_s = [0.5 * (a + b) for a, b in zip(starts_s, ends_s)]
+        widths_s = [max(0.05, (b - a) * 0.82) for a, b in zip(starts_s, ends_s)]
+        f_vals = [float(s.get("max_f", 0.0)) for s in ts_segs]
+        p_vals = [float(s.get("p", 1.0)) for s in ts_segs]
+        f_cols = ["#059669" if p < 0.05 else "#94a3b8" for p in p_vals]
+        ax_ts.bar(mids_s, f_vals, width=widths_s, color=f_cols, alpha=0.88)
+        n_sig = sum(1 for p in p_vals if p < 0.05)
+        prefix = "5b." if ax_tr is not None else "5."
+        ax_ts.set_title(f"{prefix} Time Separability ({n_sig}/{len(p_vals)} windows p<0.05, green)", fontweight="bold", fontsize=9.2)
+        ax_ts.set_xlabel("Epoch Time (s)", fontsize=8)
+        ax_ts.set_ylabel("Max ANOVA F", fontsize=8)
+        ax_ts.grid(True, axis="y", alpha=0.22)
+
+    if ax_tr is None and ax_ts is None:
+        ax_p5 = fig.add_subplot(gs[1, 1])
+        bb = spectral_rep.get("band_power_before") or {}
+        ba = spectral_rep.get("band_power_after") or {}
+        if bb or ba:
+            _plot_band_before_after(ax_p5, "5. Physiological Band Power (Before vs After)")
+        elif n_ch_a >= 2:
+            # Inter-channel correlation matrix for bridging / shared-reference check
+            sub_n = min(n_ch_a, 32)
+            corr = _np.corrcoef(blk_a[:sub_n])
+            corr = _np.nan_to_num(corr, nan=0.0)
+            im_c = ax_p5.imshow(_np.abs(corr), vmin=0.0, vmax=1.0, cmap="magma", aspect="equal")
+            fig.colorbar(im_c, ax=ax_p5, fraction=0.042, pad=0.03, label="|r|")
+            ax_p5.set_title(f"5. Inter-Channel |r| Matrix (first {sub_n} ch)", fontweight="bold", fontsize=10)
+        else:
+            ax_p5.text(0.5, 0.5, "No task trials or band-power metadata", ha="center", va="center", color="#64748b")
+            ax_p5.set_title("5. Task / Band Audit", fontweight="bold", fontsize=10)
+
+    # =========================================================================
+    # Panel 6: Executive QC Scorecard + Domain & Trial Highlights
+    # =========================================================================
     ax_score.axis("off")
-    ax_score.set_title("4. Executive QC Scorecard", fontweight="bold", fontsize=10)
-    overall = ((qc_report or {}).get("metrics") or {}).get("overall") or {}
+    ax_score.set_title("6. Executive QC Scorecard", fontweight="bold", fontsize=10)
     checks = overall.get("checks") or []
-    grade_str = overall.get("letter_grade") or overall.get("grade") or "N/A"
+    grade_str = str(overall.get("letter_grade") or overall.get("grade") or "N/A")
     score_val = overall.get("score")
+    grade_col = "#059669" if grade_str in ("A", "B", "Pass") else ("#d97706" if grade_str == "C" else "#dc2626")
     header_txt = (
-        f"Grade: {grade_str} ({score_val:.0f}/100)  ·  Modality: {str(modality).upper()}"
+        f"Grade: {grade_str} ({score_val:.0f}/100)  ·  {mod.upper()}"
         if isinstance(score_val, (int, float))
-        else f"Status: {grade_str}  ·  Modality: {str(modality).upper()}"
+        else f"Status: {grade_str}  ·  {mod.upper()}"
     )
-    ax_score.text(0.02, 0.94, header_txt, fontsize=11, fontweight="bold", color="#0f172a", transform=ax_score.transAxes, va="top")
+    ax_score.text(
+        0.02, 0.96, header_txt, fontsize=11, fontweight="bold", color=grade_col,
+        transform=ax_score.transAxes, va="top",
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#f8fafc", edgecolor=grade_col, lw=1.2),
+    )
     color_map = {"PASS": "#059669", "WARN": "#d97706", "FAIL": "#dc2626"}
-    y = 0.80
+    y = 0.82
     if checks:
         for chk in checks[:6]:
             st = str(chk.get("status") or "PASS")
@@ -1250,18 +1843,40 @@ def _plot_qc_dashboard(proc_data, proc_fs, proc_channels, out_path, *, raw_d=Non
             lbl = str(chk.get("label") or chk.get("dimension") or "")
             val = str(chk.get("value") or "")
             det = str(chk.get("detail") or "")
-            if len(det) > 64:
-                det = det[:61] + "..."
-            ax_score.text(0.02, y, f"[{st}]", fontsize=8.5, fontweight="bold", color=col, transform=ax_score.transAxes, va="top", family="monospace")
-            ax_score.text(0.16, y, f"{lbl}: {val}", fontsize=8.5, fontweight="bold", color="#1e293b", transform=ax_score.transAxes, va="top")
-            ax_score.text(0.16, y - 0.055, det, fontsize=7.5, color="#475569", transform=ax_score.transAxes, va="top")
-            y -= 0.125
+            if len(det) > 66:
+                det = det[:63] + "..."
+            ax_score.text(0.02, y, f"[{st}]", fontsize=8.2, fontweight="bold", color=col, transform=ax_score.transAxes, va="top", family="monospace")
+            ax_score.text(0.16, y, f"{lbl}: {val}", fontsize=8.2, fontweight="bold", color="#1e293b", transform=ax_score.transAxes, va="top")
+            ax_score.text(0.16, y - 0.048, det, fontsize=7.2, color="#475569", transform=ax_score.transAxes, va="top")
+            y -= 0.112
     else:
         ax_score.text(0.02, 0.72, "Run code/qc.py before vis.py to populate scorecard.", fontsize=9, color="#64748b", transform=ax_score.transAxes, va="top")
 
-    fig.suptitle(f"EasyBCI Final QC Dashboard ({str(modality).upper()})", fontweight="bold", fontsize=12, y=0.995)
-    fig.tight_layout()
-    fig.savefig(str(out_path), dpi=130, facecolor="white", bbox_inches="tight")
+    # Compact Domain / Band / Trial highlights footer
+    hl_lines = []
+    ba_d = spectral_rep.get("band_power_after") or {}
+    if ba_d:
+        top_b = " · ".join(f"{k}={100.0 * float(v):.0f}%" for k, v in list(ba_d.items())[:5])
+        hl_lines.append(f"Bands: {top_b}")
+    if rej_info:
+        hl_lines.append(f"Trials: {rej_info.get('n_after', '?')}/{rej_info.get('n_before', '?')} kept ({rej_info.get('n_rejected', 0)} rejected)")
+    dom_m = domain_rep.get("metrics") or {}
+    dom_kv = [f"{k}={v}" for k, v in dom_m.items() if not isinstance(v, (dict, list))][:3]
+    if dom_kv:
+        hl_lines.append("Domain: " + " · ".join(dom_kv))
+    if hl_lines:
+        ax_score.text(
+            0.02, 0.03, "\n".join(hl_lines), transform=ax_score.transAxes,
+            fontsize=7.2, color="#334155", va="bottom", ha="left",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="#f1f5f9", edgecolor="#cbd5e1"),
+        )
+
+    steps_list = (qc_report or {}).get("steps") or []
+    step_str = " → ".join(str(s) for s in steps_list[:6]) + (" → …" if len(steps_list) > 6 else "")
+    sub_meta = f"{n_ch_a} ch · {proc_fs:g} Hz · {dur_s:.1f}s" + (f"  |  {step_str}" if step_str else "")
+    fig.suptitle(f"EasyBCI Final QC Dashboard ({mod.upper()})", fontweight="bold", fontsize=13, y=0.975)
+    fig.text(0.5, 0.938, sub_meta, ha="center", va="top", fontsize=8.5, color="#475569")
+    fig.savefig(str(out_path), dpi=140, facecolor="white", bbox_inches="tight")
     _plt.close(fig)
 # --- qc_dashboard_plot: end ---
 

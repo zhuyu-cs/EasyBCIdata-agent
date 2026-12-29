@@ -119,26 +119,3 @@ def evaluate(abs_path: str, *, source: str) -> Tuple[bool, Optional[dict]]:
         ],
     }
     return False, denial
-
-
-# Legacy API — kept for callers that use the old three-return-value signature
-def is_sensitive_write(
-    abs_path: str, *, source: str,
-) -> Tuple[bool, Optional[str], Optional[Path]]:
-    """Legacy compatibility: returns (is_blocked, reason, work_dir).
-
-    Under default-deny, everything inside work_dir (except middle_process/
-    and permitted patches) is sensitive.
-    """
-    wd = detect_work_dir(abs_path)
-    if wd is None:
-        return False, None, None
-    try:
-        rel = Path(abs_path).resolve(strict=False).relative_to(wd).as_posix()
-    except ValueError:
-        return False, None, wd
-    if rel == "middle_process" or rel.startswith("middle_process/"):
-        return False, None, wd
-    if proposal_confirmed(wd) and _is_existing_code_patch(abs_path, rel):
-        return False, None, wd
-    return True, f"default-deny: {rel}", wd

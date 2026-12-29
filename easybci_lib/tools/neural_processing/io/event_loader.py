@@ -8,7 +8,6 @@ Single entry point: load_events(path) → List[Dict] with standardized fields.
 
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 

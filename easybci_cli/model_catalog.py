@@ -301,26 +301,3 @@ def get_curated_openrouter_models() -> list[tuple[str, str]] | None:
         desc = str(m.get("description") or "")
         out.append((mid, desc))
     return out or None
-
-
-def get_curated_bci_team_models() -> list[str] | None:
-    """Stub — returns empty list.
-
-    Returns ``None`` when the manifest is unavailable.
-    """
-    block = _get_provider_block("bci_team")
-    if not block:
-        return None
-    out: list[str] = []
-    for m in block.get("models", []):
-        mid = str(m.get("id") or "").strip()
-        if mid:
-            out.append(mid)
-    return out or None
-
-
-def reset_cache() -> None:
-    """Clear the in-process cache. Used by tests and ``easybci model --refresh``."""
-    global _catalog_cache, _catalog_cache_source_mtime
-    _catalog_cache = None
-    _catalog_cache_source_mtime = 0.0

@@ -16,6 +16,8 @@ metadata:
 
 Spike sorting is the process of assigning each detected extracellular action potential (spike) to its source neuron. Unlike other preprocessing operators that transform continuous signals, spike sorting is a complete multi-stage pipeline that takes raw high-pass filtered extracellular recordings and produces a set of classified single units with spike times and quality metrics.
 
+**Execution boundary**: Spike sorting is **doc-only** inside EasyBCI (`spike_sorting` does not execute inside `pipeline.py` and does not replace Kilosort / SpikeInterface). Use EasyBCI's runnable `common_median_ref` + `bandpass` to prepare clean sorter inputs, run your external sorter, and apply runnable `unit_qc` for post-sort quality curation (ISI violation rate, presence ratio, amplitude cutoff), or use `threshold_spike` + `mua_binning` for sorting-free MUA.
+
 ## Pipeline Stages
 
 ```

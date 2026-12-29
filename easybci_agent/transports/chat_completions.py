@@ -10,7 +10,7 @@ reasoning configuration, temperature handling, and extra_body assembly.
 """
 
 import copy
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 from easybci_agent.lmstudio_reasoning import resolve_lmstudio_effort
 from easybci_agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
@@ -225,9 +225,6 @@ class ChatCompletionsTransport(ProviderTransport):
                 _profile, model, sanitized, tools, params
             )
 
-        # ── Legacy fallback (unregistered / unknown provider) ───────────
-        # Reached only when get_provider_profile() returned None.
-        # Known providers always go through the profile path above.
 
         # Developer role swap for models in DEVELOPER_ROLE_MODELS (GPT-5 family)
         model_lower = params.get("model_lower", (model or "").lower())
@@ -249,6 +246,18 @@ class ChatCompletionsTransport(ProviderTransport):
         if timeout is not None:
             api_kwargs["timeout"] = timeout
 
+        # Temperature & deterministic seed (legacy path)
+        if params.get("omit_temperature"):
+            pass
+        elif params.get("fixed_temperature") is not None:
+            api_kwargs["temperature"] = params["fixed_temperature"]
+        elif params.get("temperature") is not None:
+            api_kwargs["temperature"] = params["temperature"]
+
+        seed = params.get("seed")
+        if seed is not None:
+            api_kwargs["seed"] = int(seed)
+
         # Tools
         if tools:
             # Moonshot/Kimi uses a stricter flavored JSON Schema.  Rewriting
@@ -263,7 +272,6 @@ class ChatCompletionsTransport(ProviderTransport):
         ephemeral = params.get("ephemeral_max_output_tokens")
         max_tokens = params.get("max_tokens")
         anthropic_max_out = params.get("anthropic_max_output")
-        is_nvidia_nim = params.get("is_nvidia_nim", False)
         is_kimi = params.get("is_kimi", False)
         is_tokenhub = params.get("is_tokenhub", False)
         reasoning_config = params.get("reasoning_config")
@@ -321,7 +329,6 @@ class ChatCompletionsTransport(ProviderTransport):
         extra_body: dict[str, Any] = {}
 
         is_openrouter = params.get("is_openrouter", False)
-        is_bci_team = params.get("is_bci_team", False)
         is_github_models = params.get("is_github_models", False)
         provider_name = str(params.get("provider_name") or "").strip().lower()
         base_url = params.get("base_url")
@@ -434,6 +441,11 @@ class ChatCompletionsTransport(ProviderTransport):
             temp = params.get("temperature")
             if temp is not None:
                 api_kwargs["temperature"] = temp
+
+        # Deterministic seed (provider may strip unsupported params on retry)
+        seed = params.get("seed")
+        if seed is not None:
+            api_kwargs["seed"] = int(seed)
 
         # Timeout
         timeout = params.get("timeout")

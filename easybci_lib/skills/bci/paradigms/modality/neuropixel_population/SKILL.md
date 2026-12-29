@@ -84,10 +84,13 @@ skills.
 
 ## Recommended Pipeline
 
-### Offline path (single-unit precision)
+> **Governance boundary**: EasyBCI prepares raw AP/LFP streams (`bandpass`, `common_median_ref`) for external sorters (Kilosort / SpikeInterface) and evaluates post-sort units (`unit_qc`), or runs direct MUA (`threshold_spike` + `mua_binning`). Spike sorting itself is performed externally rather than inside `pipeline.py`.
+
+### Offline path (raw → sorter prep & post-sort unit QC)
 
 ```
-load_ap_band → bandpass:300,6000 → common_reference:median(global) →
+load_ap_band → bandpass:300,6000 → common_median_ref:global (or :shank) → [external Kilosort/SpikeInterface] → unit_qc:max_isi_viol=0.05,min_presence=0.5,max_amp_cutoff=0.1
+```
 spike_sorting:kilosort4 → quality_metrics → auto_curation → bin_spikes:25ms → decoder
 ```
 

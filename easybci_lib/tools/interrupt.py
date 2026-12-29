@@ -71,12 +71,6 @@ def is_interrupted() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Backward-compatible _interrupt_event proxy
-# ---------------------------------------------------------------------------
-# Some legacy call sites (code_execution_tool, process_registry, tests)
-# import _interrupt_event directly and call .is_set() / .set() / .clear().
-# This shim maps those calls to the per-thread functions above so existing
-# code keeps working while the underlying mechanism is thread-scoped.
 
 class _ThreadAwareEventProxy:
     """Drop-in proxy that maps threading.Event methods to per-thread state."""

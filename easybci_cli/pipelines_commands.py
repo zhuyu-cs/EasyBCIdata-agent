@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from typing import Any, Counter as CounterType, Dict, List
 
 from easybci_cli import cli_output
 from easybci_lib.constants import get_easybci_home

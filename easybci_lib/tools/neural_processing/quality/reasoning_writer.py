@@ -30,7 +30,7 @@ operator effects registry. Step-level rationale supplied by the agent
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable
+from typing import Any, Dict
 
 from easybci_lib.tools.neural_processing.preprocess.operator_effects import (
     get_effect as _get_operator_effect,

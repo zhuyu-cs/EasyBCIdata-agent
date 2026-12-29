@@ -7,7 +7,7 @@ quantitative differences, and recommends which pipeline is better.
 import copy
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import numpy as np
 

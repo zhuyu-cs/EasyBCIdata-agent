@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 
 from .decoder.catalog import norm_name
 from .preprocess.operator_vocab import CANONICAL_OPERATORS, OPERATOR_SYNONYMS
@@ -162,17 +161,6 @@ def find_all_proven_pipelines_dirs() -> List[Path]:
         if cand.is_dir():
             dirs.append(cand)
     return dirs
-
-
-def find_proven_pipelines_dir() -> Optional[Path]:
-    """Locate a proven-pipelines directory (first existing candidate).
-
-    Prefer :func:`find_all_proven_pipelines_dirs` — this single-dir variant is
-    kept for back-compat. Ordering now puts the user-space crystallize target
-    first so crystallized skills are no longer shadowed by the repo seed dir.
-    """
-    dirs = find_all_proven_pipelines_dirs()
-    return dirs[0] if dirs else None
 
 
 def scan_proven_pipelines(directory: Optional[Path] = None) -> List[ProvenPipelineEntry]:
@@ -363,7 +351,7 @@ def match_proven_pipelines(
                 match_reasons=reasons,
             ))
 
-    results.sort(key=lambda r: r.similarity, reverse=True)
+    results.sort(key=lambda r: (-r.similarity, r.entry.name))
 
     # Diversity penalty by lab_id — keep top-N from drifting toward one origin.
     try:
@@ -380,7 +368,7 @@ def match_proven_pipelines(
             max_per_origin=max_per_origin,
             library_lab_count=library_lab_count or None,
         )
-        results.sort(key=lambda r: r.similarity, reverse=True)
+        results.sort(key=lambda r: (-r.similarity, r.entry.name))
     except Exception:  # noqa: BLE001
         logger.debug("diversity penalty failed", exc_info=True)
 
@@ -395,7 +383,7 @@ def match_proven_pipelines(
             cohort_tag=cohort_tag,
             analysis_goal=analysis_goal,
         )
-        results.sort(key=lambda r: r.similarity, reverse=True)
+        results.sort(key=lambda r: (-r.similarity, r.entry.name))
     except Exception:  # noqa: BLE001
         logger.debug("negative penalty failed", exc_info=True)
     return results[:top_n]

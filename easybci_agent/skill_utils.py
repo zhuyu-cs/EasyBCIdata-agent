@@ -178,11 +178,6 @@ def _normalize_string_set(values) -> Set[str]:
 _EXTERNAL_DIRS_CACHE: Dict[Tuple[str, int], List[Path]] = {}
 
 
-def _external_dirs_cache_clear() -> None:
-    """Test hook — drop the in-process cache."""
-    _EXTERNAL_DIRS_CACHE.clear()
-
-
 def get_external_skills_dirs() -> List[Path]:
     """Read ``skills.external_dirs`` from config.yaml and return validated paths.
 

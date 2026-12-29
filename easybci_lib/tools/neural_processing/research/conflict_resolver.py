@@ -23,6 +23,9 @@ import json
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from easybci_agent.determinism import get_determinism_config
+from easybci_agent.web_snapshot import url_domain
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +77,8 @@ def resolve_conflicts(
     operator: str = "",
     modality: str = "",
     paradigm: str = "",
+    citations: Optional[List[Dict[str, Any]]] = None,
+    min_consensus_domains: Optional[int] = None,
     research_parameter: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Reconcile skill_defaults vs. web_recos at parameter level.
@@ -89,6 +94,14 @@ def resolve_conflicts(
         confidences override this if available; this is the global default.
     operator, modality, paradigm : str
         Forwarded to ``research_parameter`` when re-research fires.
+    citations : list of dict, optional
+        Supporting citations from web evidence. When provided, independent
+        domain consensus is checked against ``min_consensus_domains`` before
+        overriding a domain-skill default.
+    min_consensus_domains : int, optional
+        Minimum distinct domains required to override a domain-skill default
+        when ``citations`` is provided. Defaults to
+        ``determinism.consensus_min_domains``.
     research_parameter : callable, optional
         Override the re-research callback. Default is the real registry tool.
 
@@ -102,6 +115,7 @@ def resolve_conflicts(
         ``web_recommended``, ``decision``, ``reason``. Decisions:
           - ``follow_web`` (re-research confirmed)
           - ``ignore_web`` (web confidence < 0.5)
+          - ``ignore_web_insufficient_consensus`` (distinct domains < threshold)
           - ``ignore_web_inconclusive`` (re-research returned no value)
     """
     research_fn = research_parameter or _default_research_parameter
@@ -109,8 +123,21 @@ def resolve_conflicts(
     conflicts: List[Dict[str, Any]] = []
 
     web_recos = web_recos or {}
+    req_domains = (
+        max(1, int(min_consensus_domains))
+        if min_consensus_domains is not None
+        else get_determinism_config().consensus_min_domains
+    )
+    distinct_domains: Optional[int] = None
+    if citations is not None:
+        domains = {
+            url_domain(c.get("url", ""))
+            for c in citations
+            if isinstance(c, dict) and not c.get("extract_error") and url_domain(c.get("url", ""))
+        }
+        distinct_domains = len(domains)
 
-    for param, web_value in web_recos.items():
+    for param, web_value in sorted(web_recos.items()):
         if param not in final:
             # web-only key: adopt without conflict.
             final[param] = web_value
@@ -129,6 +156,21 @@ def resolve_conflicts(
                 "reason": (
                     f"web confidence {confidence:.2f} < {_HIGH_CONFIDENCE_THRESHOLD}; "
                     "keeping domain-skill default"
+                ),
+            })
+            continue
+
+        if distinct_domains is not None and distinct_domains < req_domains:
+            conflicts.append({
+                "param": param,
+                "skill_default": skill_value,
+                "web_recommended": web_value,
+                "decision": "ignore_web_insufficient_consensus",
+                "distinct_domains": distinct_domains,
+                "required_domains": req_domains,
+                "reason": (
+                    f"only {distinct_domains} independent domain(s) (< {req_domains} required); "
+                    "keeping domain-skill default for stability"
                 ),
             })
             continue

@@ -4,6 +4,7 @@ from easybci_lib.tools.neural_processing.preprocess.ops._common import (  # noqa
     _applied,
     _ch_types,
     _copy_d,
+    _data_rows,
     _has_position,
     _mne_apply,
     _not_applied,
@@ -218,4 +219,65 @@ def op_laplacian_ref(d, param):
     if method == "spline":
         out["meta"]["data_unit"] = "V/m^2"
     return out
+
+
+def op_common_median_ref(d, param):
+    """Common Median Reference (CMR): subtract per-sample spatial median.
+
+    Robust to outlier channels and large transient spikes on high-density
+    arrays. Never mutates ``d["data"]``.
+
+    param: ``mode`` (``global`` | ``shank``, default ``global``).
+    In ``shank`` mode, channels sharing a non-numeric shank prefix with at
+    least 3 contacts are median-referenced per shank; if fewer than 2 such
+    groups exist, falls back to ``global`` with a recorded decision note.
+    """
+    out = _copy_d(d)
+    cfg = _parse_kv(param, ("mode",), {"mode": "global"}, out["meta"], "common_median_ref")
+    mode = (cfg["mode"] or "global").strip().lower()
+    if mode not in ("global", "shank"):
+        _warn_meta(out["meta"], "[common_median_ref] unknown mode {!r}; falling back to 'global'".format(mode))
+        mode = "global"
+
+    data = np.asarray(d["data"], dtype=np.float64)
+    if data.ndim != 2 or data.shape[0] < 2:
+        return _not_applied(d, "common_median_ref", "too_few_channels",
+                            "needs at least 2 channels for common median reference")
+
+    channels = list(d.get("channels") or [])
+    rows = _data_rows(d)
+    if len(rows) < 2:
+        rows = list(range(data.shape[0]))
+
+    res = data.copy()
+    groups = []
+    effective_mode = mode
+    if mode == "shank":
+        by_prefix = {}
+        for idx in rows:
+            cname = str(channels[idx]) if idx < len(channels) else str(idx)
+            m = _rf_re.match(r"^(.*?)(\d+)$", cname.strip())
+            if m and m.group(1).strip():
+                by_prefix.setdefault(m.group(1).strip(), []).append(idx)
+        shank_groups = [idxs for _, idxs in sorted(by_prefix.items()) if len(idxs) >= 3]
+        if len(shank_groups) >= 2:
+            groups = shank_groups
+        else:
+            effective_mode = "global"
+            _warn_meta(out["meta"], "[common_median_ref] shank mode found <2 multi-contact groups; applied global CMR")
+            groups = [rows]
+    else:
+        groups = [rows]
+
+    touched = []
+    for idxs in groups:
+        sub = res[idxs]
+        med = np.nanmedian(sub, axis=0, keepdims=True)
+        res[idxs] = sub - med
+        touched.extend(channels[i] for i in idxs if i < len(channels))
+
+    out["data"] = res.astype(d["data"].dtype, copy=False)
+    out["meta"]["reference"] = "cmr:" + effective_mode
+    note_rank_reducer(out, "common_median_ref", 1, channels=touched)
+    return _applied(out, "common_median_ref", mode=effective_mode, n_groups=len(groups), n_channels=len(touched))
 # --- ops_reference: end ---

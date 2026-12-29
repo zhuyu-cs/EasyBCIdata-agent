@@ -33,11 +33,8 @@ so plugin-defined tools appear alongside the built-in tools.
 
 from __future__ import annotations
 
-import asyncio
-import importlib
 import importlib.metadata
 import importlib.util
-import inspect
 import logging
 import os
 import sys
@@ -290,27 +287,6 @@ class PluginContext:
     def __init__(self, manifest: PluginManifest, manager: "PluginManager"):
         self.manifest = manifest
         self._manager = manager
-        # Lazy-built host-owned LLM facade — see ctx.llm property below.
-        self._llm: Any = None
-
-    # -- host-owned LLM access ----------------------------------------------
-
-    @property
-    def llm(self) -> Any:
-        """Return the plugin's :class:`agent.plugin_llm.PluginLlm` facade.
-
-        Lets trusted plugins run host-owned chat or structured completions
-        against the user's active model and auth without bringing their
-        own provider keys. Override capability (model, agent id, auth
-        profile) is fail-closed by default and gated through
-        ``plugins.entries.<plugin_id>.llm.*`` config keys.
-
-        See :mod:`agent.plugin_llm` for the full surface."""
-        if self._llm is None:
-            from easybci_agent.plugin_llm import PluginLlm
-            plugin_id = self.manifest.key or self.manifest.name
-            self._llm = PluginLlm(plugin_id=plugin_id)
-        return self._llm
 
     # -- tool registration --------------------------------------------------
 
@@ -713,13 +689,6 @@ class PluginManager:
         logger.debug("  entrypoints: %d manifest(s)", len(ep_manifests))
         manifests.extend(ep_manifests)
 
-        # Load each manifest (skip user-disabled plugins).
-        # Later sources override earlier ones on key collision — user
-        # plugins take precedence over bundled, project plugins take
-        # precedence over user. Dedup here so we only load the final
-        # winner. Keys are path-derived (``web/firecrawl``,
-        # ``disk-cleanup``) so plugins don't collide even when both
-        # manifests say ``name: openai``.
         disabled = _get_disabled_plugins()
         enabled = _get_enabled_plugins()  # None = opt-in default (nothing enabled)
         winners: Dict[str, PluginManifest] = {}
@@ -1262,7 +1231,6 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
     return get_plugin_manager().invoke_hook(hook_name, **kwargs)
 
 
-
 _thread_tool_whitelist = threading.local()
 
 
@@ -1341,55 +1309,6 @@ def get_plugin_command_handler(name: str) -> Optional[Callable]:
     """Return the handler for a plugin-registered slash command, or ``None``."""
     entry = _ensure_plugins_discovered()._plugin_commands.get(name)
     return entry["handler"] if entry else None
-
-
-_PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS = 30.0
-
-
-def resolve_plugin_command_result(result: Any) -> Any:
-    """Resolve a plugin command return value, awaiting async handlers when needed.
-
-    Sync CLI/TUI dispatch sites call plugin handlers from plain functions.
-    If a handler is async, await it directly when no loop is running; if
-    we're already inside an active loop, run it in a helper thread with its
-    own loop so the caller still gets a concrete result synchronously. The
-    threaded path is bounded by a 30s timeout so a hung async handler cannot
-    wedge the terminal indefinitely.
-    """
-    if not inspect.isawaitable(result):
-        return result
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(result)
-
-    outcome: Dict[str, Any] = {}
-    failure: Dict[str, BaseException] = {}
-    done = threading.Event()
-
-    def _runner() -> None:
-        try:
-            outcome["value"] = asyncio.run(result)
-        except BaseException as exc:  # pragma: no cover - re-raised below
-            failure["exc"] = exc
-        finally:
-            done.set()
-
-    thread = threading.Thread(
-        target=_runner,
-        name="easybci-plugin-command-await",
-        daemon=True,
-    )
-    thread.start()
-    if not done.wait(timeout=_PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS):
-        raise TimeoutError(
-            "Plugin command async handler did not complete within "
-            f"{_PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS:.0f}s"
-        )
-    if "exc" in failure:
-        raise failure["exc"]
-    return outcome.get("value")
 
 
 def get_plugin_commands() -> Dict[str, dict]:

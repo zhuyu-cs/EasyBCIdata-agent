@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 # monkeypatch it, and per the repo's "imports at top" rule. This is
 # cycle-safe: citation_extractor only back-imports evidence_synthesizer
 # inside a function body, never at module load.
+from easybci_agent.determinism import canonical_digest
+from easybci_agent.web_snapshot import canonicalize_url
 from .citation_extractor import extract_citation
 from .confidence import compute_evidence_confidence
 
@@ -151,7 +153,7 @@ class EvidenceReport:
     raw_excerpts: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload = {
             "confidence": self.confidence,
             "recommendations": self.recommendations,
             "parameters": self.parameters,
@@ -160,6 +162,13 @@ class EvidenceReport:
             "citations": self.citations,
             "caveats": self.caveats,
         }
+        payload["evidence_digest"] = canonical_digest({
+            "recommendations": self.recommendations,
+            "parameters": self.parameters,
+            "parameters_extracted": self.parameters_extracted,
+            "citation_urls": [canonicalize_url(c.get("url", "")) for c in self.citations if isinstance(c, dict)],
+        })
+        return payload
 
 
 _SYNTHESIS_PROMPT = """\
@@ -243,46 +252,49 @@ def synthesize_evidence(
             url = r.get("url", "") or ""
             if not url:
                 continue
+            canon_url = canonicalize_url(url) or url
             relevance = float(r.get("_relevance", 0.0) or 0.0)
             whitelisted = bool(r.get("_whitelisted", False))
-            if url not in seen_urls:
-                seen_urls[url] = len(all_citations)
+            if canon_url not in seen_urls:
+                seen_urls[canon_url] = len(all_citations)
                 all_citations.append({
                     "url": url,
                     "title": title,
                     "snippet": desc,
+                    "_canon_url": canon_url,
                     "_raw_desc": desc,  # internal — used to build all_snippets
                     "_relevance": relevance,
                     "_whitelisted": whitelisted,
                 })
             else:
-                # Same URL surfaced by another query — keep the strongest signal.
-                existing = all_citations[seen_urls[url]]
+                # Same canonical URL surfaced by another query — keep the strongest signal.
+                existing = all_citations[seen_urls[canon_url]]
                 if relevance > existing.get("_relevance", 0.0):
                     existing["_relevance"] = relevance
+                if len(desc) > len(existing.get("_raw_desc") or ""):
+                    existing["_raw_desc"] = desc
+                    existing["snippet"] = desc
                 existing["_whitelisted"] = existing.get("_whitelisted", False) or whitelisted
 
-        # Track per-result-set extracted content keyed by any URL in the
-        # set, so the extraction helper can see full-page text. Multiple
-        # citations from the same result_set share one extracted_content.
+        # Track per-result-set extracted content keyed by canonical URL so
+        # the extraction helper sees full-page text deterministically.
         extracted = result_set.get("extracted_content", "") or ""
         if extracted:
             for r in results:
                 u = r.get("url", "") or ""
-                if u and u not in extracted_by_url:
-                    extracted_by_url[u] = extracted
+                cu = canonicalize_url(u) or u
+                if cu and cu not in extracted_by_url:
+                    extracted_by_url[cu] = extracted
 
     # Rank and keep only the top-K citations (whitelist > relevance > snippet
-    # richness). This is both the primary speed win (extract K instead of ~30)
-    # and the product requirement: web_evidence.json carries only the top-K
-    # most relevant sources' steps/params.
+    # richness > canonical URL tie-breaker for full determinism).
     all_citations.sort(
         key=lambda c: (
-            c.get("_whitelisted", False),
-            c.get("_relevance", 0.0),
-            len(c.get("_raw_desc") or c.get("snippet") or ""),
+            -int(bool(c.get("_whitelisted", False))),
+            -float(c.get("_relevance", 0.0)),
+            -len(c.get("_raw_desc") or c.get("snippet") or ""),
+            c.get("_canon_url") or c.get("url") or "",
         ),
-        reverse=True,
     )
     all_citations = all_citations[:_resolve_max_sources()]
 
@@ -295,7 +307,8 @@ def synthesize_evidence(
 
     def _extract_one(citation: Dict[str, Any]) -> tuple:
         url_for_extract = citation.get("url", "") or ""
-        full_text = extracted_by_url.get(url_for_extract, "")
+        canon_for_extract = citation.get("_canon_url") or canonicalize_url(url_for_extract) or url_for_extract
+        full_text = extracted_by_url.get(canon_for_extract, "")
         result = extract_citation(
             url=url_for_extract,
             question=question or "",
@@ -317,13 +330,6 @@ def synthesize_evidence(
         raw = citation.get("_raw_desc") or citation.get("snippet") or ""
         info = citation.get("key_information") or ""
         params = citation.get("key_params") or []
-        # The raw snippet is ALWAYS included — a weak-model extraction must
-        # never shadow real source text (root cause of the empty-recommendations
-        # regression). The key_information summary is appended only as an
-        # explicit hint, and only when the extraction demonstrably engaged with
-        # the source (it pulled structured key_params). A model refusal like
-        # "Not relevant to the question." has no key_params, so its unreliable
-        # summary is not forwarded — but the raw snippet still is.
         parts: List[str] = []
         if raw:
             parts.append(raw)
@@ -332,18 +338,27 @@ def synthesize_evidence(
         if parts:
             all_snippets.append(f"[{title}] " + " ".join(parts))
 
+    # Append any extracted content blobs in deterministic top-K citation order
+    # (then remaining sorted keys) so prompt order is invariant across runs.
+    emitted_extracted: set[str] = set()
+    for citation in all_citations:
+        cu = citation.get("_canon_url") or canonicalize_url(citation.get("url", ""))
+        ext_txt = extracted_by_url.get(cu)
+        if ext_txt and ext_txt not in emitted_extracted:
+            emitted_extracted.add(ext_txt)
+            all_snippets.append(ext_txt)
+    for cu in sorted(extracted_by_url):
+        ext_txt = extracted_by_url[cu]
+        if ext_txt and ext_txt not in emitted_extracted:
+            emitted_extracted.add(ext_txt)
+            all_snippets.append(ext_txt)
+
     # Strip internal fields so they don't leak to web_evidence.json
     for citation in all_citations:
+        citation.pop("_canon_url", None)
         citation.pop("_raw_desc", None)
         citation.pop("_relevance", None)
         citation.pop("_whitelisted", None)
-
-    # Append any extracted content blobs (full-fidelity; the LLM call is
-    # wrapped by call_llm_with_overflow_retry in _synthesize_with_llm,
-    # which handles context overflow by retrying with bounded input).
-    for extracted in extracted_by_url.values():
-        if extracted:
-            all_snippets.append(extracted)
 
     if not all_snippets:
         return EvidenceReport(confidence=0.0, rationale="Search returned no useful content.")
@@ -429,7 +444,7 @@ def _synthesize_with_llm(
             task="web_extract",
             timeout=_resolve_llm_timeout(),
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
+            temperature=0.0,
             max_tokens=_resolve_synthesis_max_tokens(),
             fallback_input_chars=64_000,
         )

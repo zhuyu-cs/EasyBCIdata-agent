@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,25 +26,102 @@ from typing import Any, Iterable, Mapping, Optional
 # Lazy-guarded heavy imports. Documented CLAUDE.md exception:
 # pynwb is an optional heavy dep, only loaded when this module is used.
 try:
+    from hdmf.backends.hdf5.h5_utils import H5DataIO
     from pynwb import NWBFile, NWBHDF5IO, TimeSeries
     from pynwb.ecephys import ElectricalSeries
     from pynwb.file import Subject
+    from pynwb.misc import Units
 except ImportError:
     from easybci_lib.tools.lazy_deps import ensure as _ensure_lazy
     _ensure_lazy("neural.pynwb")
+    from hdmf.backends.hdf5.h5_utils import H5DataIO  # noqa: E402
     from pynwb import NWBFile, NWBHDF5IO, TimeSeries  # noqa: E402
     from pynwb.ecephys import ElectricalSeries  # noqa: E402
     from pynwb.file import Subject  # noqa: E402
+    from pynwb.misc import Units  # noqa: E402
 
-import math
-
-# Modality-to-NWB processing module & container registry (extensible table, no if/else chains).
-_MODALITY_CONTAINER_MAP: dict[str, tuple[str, str]] = {
-    "fnirs": ("nirs", "timeseries"),
-    "nirs": ("nirs", "timeseries"),
-    "optical": ("nirs", "timeseries"),
+# Modality-to-NWB processing module, container kind & electrodes requirement
+# (extensible registry table; no modality if/else branches).
+_MODALITY_CONTAINER_MAP: dict[str, tuple[str, str, bool]] = {
+    "fnirs": ("nirs", "timeseries", False),
+    "nirs": ("nirs", "timeseries", False),
+    "optical": ("nirs", "timeseries", False),
 }
-_DEFAULT_NWB_CONTAINER = ("ecephys", "electrical_series")
+_DEFAULT_NWB_CONTAINER: tuple[str, str, bool] = ("ecephys", "electrical_series", True)
+
+_SPECIES_ALIASES: dict[str, str] = {
+    "human": "Homo sapiens",
+    "homo sapiens": "Homo sapiens",
+    "mouse": "Mus musculus",
+    "mus musculus": "Mus musculus",
+    "rat": "Rattus norvegicus",
+    "rattus norvegicus": "Rattus norvegicus",
+    "macaque": "Macaca mulatta",
+    "monkey": "Macaca mulatta",
+    "macaca mulatta": "Macaca mulatta",
+}
+_LATIN_BINOMIAL_RE = re.compile(r"^[A-Z][a-z]+ [a-z]+(?: [a-z]+)?$")
+_ISO_DURATION_RE = re.compile(
+    r"^P(?=\d|T\d)(?:\d+Y)?(?:\d+M)?(?:\d+W)?(?:\d+D)?(?:T(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)?$"
+)
+_SEX_MAP: dict[str, str] = {
+    "m": "M", "male": "M", "1": "M",
+    "f": "F", "female": "F", "2": "F",
+    "o": "O", "other": "O",
+    "u": "U", "unknown": "U", "0": "U",
+}
+
+
+def _normalize_species(raw: Any) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or val.lower() in ("unspecified", "unknown", "n/a", "none"):
+        return None
+    alias = _SPECIES_ALIASES.get(val.lower())
+    if alias:
+        return alias
+    if val.startswith("http://purl.obolibrary.org/obo/NCBITaxon_") or _LATIN_BINOMIAL_RE.match(val):
+        return val
+    return None
+
+
+def _normalize_sex(raw: Any, info: Any = None) -> str:
+    if raw is None and info is not None:
+        si = _info_get(info, "subject_info")
+        if isinstance(si, Mapping):
+            raw = si.get("sex")
+        elif si is not None:
+            raw = getattr(si, "sex", None)
+    if raw is None:
+        return "U"
+    return _SEX_MAP.get(str(raw).strip().lower(), "U")
+
+
+def _normalize_age(raw: Any) -> str:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if _ISO_DURATION_RE.match(val):
+            return val
+        if "/" in val:
+            lo, hi = val.split("/", 1)
+            lo_ok = (lo == "") or bool(_ISO_DURATION_RE.match(lo))
+            hi_ok = (hi == "") or bool(_ISO_DURATION_RE.match(hi))
+            if (lo or hi) and lo_ok and hi_ok:
+                return val
+    elif isinstance(raw, (int, float)) and math.isfinite(raw) and raw >= 0:
+        return f"P{int(round(raw))}Y"
+    return "P0D/"
+
+
+def _wrap_h5_data(arr: Any) -> Any:
+    """Wrap 2-D numeric arrays with gzip H5DataIO when non-empty."""
+    try:
+        if getattr(arr, "size", 0) > 0:
+            return H5DataIO(data=arr, compression="gzip", chunks=True)
+    except Exception:
+        pass
+    return arr
 
 logger = logging.getLogger(__name__)
 
@@ -218,85 +297,115 @@ def save_nwb(
         else "preprocessed by EasyBCIdata"
     )
 
-    identifier = (
-        f"{subject_id}/{out_path.stem}" if subject_id else uuid.uuid4().hex
-    )
+    modality = ""
+    if isinstance(meta, Mapping):
+        modality = (meta.get("modality") or "").strip().lower()
+
+    identifier = str(uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"easybci://nwb/{subject_id or 'unknown'}/{out_path.stem}/{modality or 'neural'}",
+    ))
+
+    raw_species = meta.get("species") if isinstance(meta, Mapping) else None
+    norm_species = _normalize_species(raw_species)
+    raw_sex = meta.get("sex") if isinstance(meta, Mapping) else None
+    norm_sex = _normalize_sex(raw_sex, info)
+    raw_age = meta.get("age") if isinstance(meta, Mapping) else None
+    norm_age = _normalize_age(raw_age)
+    subj_kw: dict[str, Any] = {
+        "subject_id": str(subject_id) if subject_id else "unknown",
+        "sex": norm_sex,
+        "age": norm_age,
+        "description": (
+            "Subject metadata propagated from recording."
+            if raw_age is not None or raw_sex is not None
+            else "Subject age/sex not present in source recording; defaults follow NWB ISO-8601 / unknown conventions."
+        ),
+    }
+    if norm_species is not None:
+        subj_kw["species"] = norm_species
 
     nwb = NWBFile(
         session_description=session_desc,
         identifier=identifier,
         session_start_time=session_start,
+        experiment_description=f"Neural signal governance ({analysis_goal or 'general'})",
         experimenter=meta.get("experimenter") if isinstance(meta, Mapping) else None,
         institution=meta.get("institution") if isinstance(meta, Mapping) else None,
         session_id=meta.get("session_id") if isinstance(meta, Mapping) else None,
-        subject=Subject(
-            subject_id=str(subject_id) if subject_id else "unknown",
-            species=(meta.get("species", "unspecified") if isinstance(meta, Mapping) else "unspecified"),
-        ),
+        subject=Subject(**subj_kw),
     )
 
-    device = nwb.create_device(name="EasyBCIdata-recording-device")
-    electrode_group = nwb.create_electrode_group(
-        name="preprocessed-group",
-        description="Channels carried through EasyBCIdata preprocessing.",
-        location="unspecified",
-        device=device,
+    device = nwb.create_device(
+        name="EasyBCIdata-recording-device",
+        description="Recording device metadata carried through EasyBCIdata preprocessing.",
     )
-    nwb.add_electrode_column(name="channel_name", description="Channel name.")
-    nwb.add_electrode_column(name="channel_type", description="Channel type.")
-    nwb.add_electrode_column(name="bad", description="Whether channel was flagged bad during QC.")
-
-    # Extract optional 3D coordinates (meters) from meta['channel_positions'] or mne_info.
-    positions: dict[str, tuple[float, float, float]] = {}
-    if isinstance(meta, Mapping) and isinstance(meta.get("channel_positions"), Mapping):
-        for k, v in meta["channel_positions"].items():
-            if isinstance(v, (list, tuple)) and len(v) >= 3:
-                try:
-                    xyz = (float(v[0]), float(v[1]), float(v[2]))
-                    if all(math.isfinite(c) for c in xyz):
-                        positions[str(k)] = xyz
-                except (TypeError, ValueError):
-                    pass
-    if not positions and info is not None:
-        chs = _info_get(info, "chs") or []
-        for ch_d in chs:
-            try:
-                cname = str(ch_d["ch_name"])
-                loc = ch_d["loc"][:3]
-                xyz = (float(loc[0]), float(loc[1]), float(loc[2]))
-                if all(math.isfinite(c) for c in xyz) and any(c != 0.0 for c in xyz):
-                    positions[cname] = xyz
-            except Exception:
-                continue
-
-    bad_set = set(str(c) for c in (meta.get("bad_channels") or [])) if isinstance(meta, Mapping) else set()
     filtering_desc = ", ".join(str(s) for s in (meta.get("steps") or [])) if isinstance(meta, Mapping) else "preprocessed"
     ref_desc = str(meta.get("reference") or "unspecified") if isinstance(meta, Mapping) else "unspecified"
-    for name, ctype in zip(ch_names, ch_types):
-        xyz = positions.get(str(name))
-        kw_el: dict[str, Any] = {
-            "location": "unspecified",
-            "group": electrode_group,
-            "channel_name": str(name),
-            "channel_type": str(ctype),
-            "filtering": filtering_desc or "preprocessed",
-            "bad": str(name) in bad_set,
-        }
-        if xyz is not None:
-            kw_el["x"], kw_el["y"], kw_el["z"] = xyz
-        nwb.add_electrode(**kw_el)
-    electrode_region = nwb.create_electrode_table_region(
-        region=list(range(n_ch)),
-        description="All preprocessed channels",
-    )
-
-    modality = ""
-    if isinstance(meta, Mapping):
-        modality = (meta.get("modality") or "").strip().lower()
 
     # NWB 2.x standard compliance: preprocessed signals live inside a
-    # ProcessingModule (never raw acquisition).
-    proc_name, container_kind = _MODALITY_CONTAINER_MAP.get(modality, _DEFAULT_NWB_CONTAINER)
+    # ProcessingModule (never raw acquisition); optical modalities skip
+    # electrophysiology electrode tables.
+    proc_name, container_kind, needs_electrodes = _MODALITY_CONTAINER_MAP.get(modality, _DEFAULT_NWB_CONTAINER)
+
+    electrode_region = None
+    if needs_electrodes:
+        electrode_group = nwb.create_electrode_group(
+            name="preprocessed-group",
+            description="Channels carried through EasyBCIdata preprocessing.",
+            location="unspecified",
+            device=device,
+        )
+        nwb.add_electrode_column(name="channel_name", description="Channel name.")
+        nwb.add_electrode_column(name="channel_type", description="Channel type.")
+        nwb.add_electrode_column(name="bad", description="Whether channel was flagged bad during QC.")
+
+        # Extract optional 3D coordinates (meters) from meta['channel_positions'] or mne_info.
+        positions: dict[str, tuple[float, float, float]] = {}
+        if isinstance(meta, Mapping) and isinstance(meta.get("channel_positions"), Mapping):
+            for k, v in meta["channel_positions"].items():
+                if isinstance(v, (list, tuple)) and len(v) >= 3:
+                    try:
+                        xyz = (float(v[0]), float(v[1]), float(v[2]))
+                        if all(math.isfinite(c) for c in xyz):
+                            positions[str(k)] = xyz
+                    except (TypeError, ValueError):
+                        pass
+        if not positions and info is not None:
+            chs = _info_get(info, "chs") or []
+            for ch_d in chs:
+                try:
+                    cname = str(ch_d["ch_name"])
+                    loc = ch_d["loc"][:3]
+                    xyz = (float(loc[0]), float(loc[1]), float(loc[2]))
+                    if all(math.isfinite(c) for c in xyz) and any(c != 0.0 for c in xyz):
+                        positions[cname] = xyz
+                except Exception:
+                    continue
+
+        bad_set = set(str(c) for c in (meta.get("bad_channels") or [])) if isinstance(meta, Mapping) else set()
+        has_any_pos = bool(positions)
+        for name, ctype in zip(ch_names, ch_types):
+            xyz = positions.get(str(name))
+            kw_el: dict[str, Any] = {
+                "location": "unspecified",
+                "group": electrode_group,
+                "channel_name": str(name),
+                "channel_type": str(ctype),
+                "filtering": filtering_desc or "preprocessed",
+                "bad": str(name) in bad_set,
+            }
+            if has_any_pos:
+                if xyz is not None:
+                    kw_el["x"], kw_el["y"], kw_el["z"] = xyz
+                else:
+                    kw_el["x"], kw_el["y"], kw_el["z"] = (float("nan"), float("nan"), float("nan"))
+            nwb.add_electrode(**kw_el)
+        electrode_region = nwb.create_electrode_table_region(
+            region=list(range(n_ch)),
+            description="All preprocessed channels",
+        )
+
     proc_mod = nwb.create_processing_module(
         name=proc_name,
         description=f"Preprocessed {modality or 'neural'} signals (ref={ref_desc}; steps={filtering_desc})",
@@ -304,17 +413,18 @@ def save_nwb(
     if container_kind == "timeseries":
         ts_obj = TimeSeries(
             name="preprocessed",
-            data=data.T,
+            data=_wrap_h5_data(data.T),
             unit=str(meta.get("data_unit") or "a.u.") if isinstance(meta, Mapping) else "a.u.",
             rate=sfreq,
             starting_time=0.0,
-            description="Continuous post-pipeline signal",
+            description="Continuous post-pipeline optical signal",
+            comments=json.dumps({"ch_names": ch_names, "ch_types": ch_types}, ensure_ascii=False),
         )
         proc_mod.add(ts_obj)
     else:
         es = ElectricalSeries(
             name="preprocessed",
-            data=data.T,
+            data=_wrap_h5_data(data.T),
             electrodes=electrode_region,
             rate=sfreq,
             starting_time=0.0,
@@ -357,6 +467,8 @@ def save_nwb(
             "modality": modality or "",
             "steps": list(_steps) if _steps else [],
             "dropped_channels": list(_dropped) if _dropped else [],
+            "channel_names": list(ch_names),
+            "channel_types": list(ch_types),
         }
         nwb.add_scratch(
             json.dumps(_prov, ensure_ascii=False),
@@ -372,8 +484,33 @@ def save_nwb(
     spike_times = payload.get("spike_times")
     if modality in ("spike", "spikes", "unit", "units"):
         if spike_times:
+            if sfreq > 0 and nwb.units is None:
+                nwb.units = Units(
+                    name="units",
+                    description="Spike-sorted units",
+                    resolution=1.0 / sfreq,
+                )
+            unit_qc_rows = (
+                (meta.get("unit_qc") or {}).get("units")
+                if isinstance(meta, Mapping) and isinstance(meta.get("unit_qc"), Mapping)
+                else None
+            )
+            has_qc_cols = isinstance(unit_qc_rows, list) and len(unit_qc_rows) == len(spike_times)
+            if has_qc_cols:
+                nwb.add_unit_column(name="isi_violation_rate", description="Fraction of inter-spike intervals below refractory period.")
+                nwb.add_unit_column(name="presence_ratio", description="Fraction of time bins containing at least one spike.")
+                nwb.add_unit_column(name="amplitude_cutoff", description="Estimated fraction of spikes missed below amplitude threshold (-1 if unavailable).")
+                nwb.add_unit_column(name="qc_label", description="Unit quality classification (good / noise).")
             for i, st in enumerate(spike_times):
-                nwb.add_unit(spike_times=list(st), id=i)
+                ukw: dict[str, Any] = {"spike_times": list(st), "id": i}
+                if has_qc_cols:
+                    row = unit_qc_rows[i] if isinstance(unit_qc_rows[i], Mapping) else {}
+                    ukw["isi_violation_rate"] = float(row.get("isi_violation_rate", float("nan")))
+                    ukw["presence_ratio"] = float(row.get("presence_ratio", float("nan")))
+                    ac = row.get("amplitude_cutoff")
+                    ukw["amplitude_cutoff"] = float(ac) if ac is not None else -1.0
+                    ukw["qc_label"] = str(row.get("qc_label", "good"))
+                nwb.add_unit(**ukw)
         else:
             logger.warning(
                 "save_nwb: modality is %r but payload['spike_times'] is empty "

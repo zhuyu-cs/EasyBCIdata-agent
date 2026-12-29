@@ -1,12 +1,7 @@
-"""EasyBCI execution environment backends.
+"""EasyBCI execution environment backends (local and Docker).
 
-Each backend provides the same interface (BaseEnvironment ABC) for running
-shell commands in a specific execution context: local, Docker, SSH,
-Singularity, Modal, Daytona, or Vercel Sandbox. (Modal additionally has
-direct modes, selected via terminal.modal_mode.)
-
-The terminal_tool.py factory (_create_environment) selects the backend
-based on the TERMINAL_ENV configuration.
+Each backend implements :class:`BaseEnvironment` for executing shell commands
+while keeping raw neural data on the local host.
 """
 
 from easybci_lib.tools.environments.base import BaseEnvironment

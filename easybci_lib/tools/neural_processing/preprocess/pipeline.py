@@ -1001,7 +1001,6 @@ def _step_ica(d: Dict, param: str) -> Dict:
     Uses MNE's FastICA with automatic component count selection (0.999 variance).
     Components correlated with EOG/ECG channels are excluded.
     """
-    import mne
     from mne.preprocessing import ICA
 
     raw = _ensure_raw(d)
@@ -1030,7 +1029,7 @@ def _step_ica(d: Dict, param: str) -> Dict:
             logger.info("ICA %s detection failed: %s", atype, e)
 
     if exclude_indices:
-        ica.exclude = list(set(exclude_indices))
+        ica.exclude = sorted(set(exclude_indices))
         logger.info("ICA excluding %d component(s): %s", len(ica.exclude), ica.exclude)
         ica.apply(raw, verbose=False)
     else:
@@ -1046,7 +1045,6 @@ def _step_interpolate_bads(d: Dict) -> Dict:
     or by the MNE Raw info. After interpolation, the channels remain
     in the data but with interpolated values replacing the bad data.
     """
-    import mne
 
     raw = _ensure_raw(d)
 

@@ -78,11 +78,6 @@ def set_session_context(session_id: str) -> None:
     _session_context.session_id = session_id
 
 
-def clear_session_context() -> None:
-    """Clear the session ID for the current thread."""
-    _session_context.session_id = None
-
-
 # ---------------------------------------------------------------------------
 # Record factory — injects session_tag into every LogRecord at creation
 # ---------------------------------------------------------------------------
@@ -142,7 +137,7 @@ class _ComponentFilter(logging.Filter):
 # Used by _ComponentFilter and exposed for ``easybci logs --component``.
 COMPONENT_PREFIXES = {
     "gateway": ("gateway",),
-    "agent": ("agent", "run_agent", "model_tools", "batch_runner"),
+    "agent": ("agent", "easybci_agent", "run_agent", "model_tools", "batch_runner"),
     "tools": ("tools",),
     "cli": ("easybci_cli", "cli"),
 }

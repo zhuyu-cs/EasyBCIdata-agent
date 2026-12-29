@@ -140,8 +140,6 @@ _JWT_RE = re.compile(
     r"(?:\.[A-Za-z0-9_=-]{4,}){0,2}"   # Optional payload and/or signature
 )
 
-# URLs containing query strings — matches `scheme://...?...[# or end]`.
-# Used to scan text for URLs whose query params may contain secrets.
 _URL_WITH_QUERY_RE = re.compile(
     r"(https?|wss?|ftp)://"          # scheme
     r"([^\s/?#]+)"                    # authority (may include userinfo)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from easybci_agent.i18n import t
 from easybci_cli import cli_output
@@ -114,47 +114,3 @@ def cmd_revoke_internalization(args: Any) -> int:
         lines=result.removed_lines,
     ))
     return 0
-
-
-# ----------------------------------------------------- Dashboard REST wrappers
-
-
-def list_internalizations_dict() -> List[Dict[str, Any]]:
-    ki = _load_internalizer()
-    return [
-        {
-            "internalization_id": e.internalization_id,
-            "skill_name": e.skill_name,
-            "confidence": e.confidence,
-            "internalized_at": e.internalized_at,
-            "verified": e.verified,
-            "legacy": not e.internalization_id,
-        }
-        for e in ki.get_all()
-    ]
-
-
-def get_internalization_dict(internalization_id: str) -> Optional[Dict[str, Any]]:
-    ki = _load_internalizer()
-    for e in ki.get_all():
-        if e.internalization_id == internalization_id:
-            return e.to_dict()
-    return None
-
-
-def revoke_internalization_dict(
-    internalization_id: str,
-    reason: str,
-    allow_unsafe: bool,
-) -> Dict[str, Any]:
-    ki = _load_internalizer()
-    result = ki.revoke(
-        internalization_id=internalization_id,
-        reason=reason,
-        allow_unsafe=allow_unsafe,
-    )
-    return {
-        "skill_path": result.skill_path,
-        "internalization_id": result.internalization_id,
-        "removed_lines": result.removed_lines,
-    }

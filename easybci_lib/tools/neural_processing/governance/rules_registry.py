@@ -5,7 +5,7 @@ import datetime as _dt
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from easybci_lib.tools.neural_processing.governance.alignment_check import (
     check_evoked_alignment,

@@ -19,4 +19,3 @@ from .event_loader import load_events, detect_time_unit
 from .sidecar_detector import detect_sidecar_files, build_event_source_report
 from .label_classifier import classify_label_type, LabelType
 from .bids_detector import detect_bids_structure
-from .hierarchical_labels import parse_hierarchical_labels, HierarchicalLabels

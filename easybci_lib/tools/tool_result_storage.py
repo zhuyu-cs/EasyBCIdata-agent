@@ -25,7 +25,6 @@ Defense against context-window overflow operates at three levels:
 import logging
 import os
 import shlex
-import uuid
 
 from easybci_lib.tools.budget_config import (
     DEFAULT_PREVIEW_SIZE_CHARS,
@@ -66,13 +65,6 @@ def generate_preview(content: str, max_chars: int = DEFAULT_PREVIEW_SIZE_CHARS) 
     if last_nl > max_chars // 2:
         truncated = truncated[:last_nl + 1]
     return truncated, True
-
-
-def _heredoc_marker(content: str) -> str:
-    """Return a heredoc delimiter that doesn't collide with content."""
-    if HEREDOC_MARKER not in content:
-        return HEREDOC_MARKER
-    return f"EASYBCI_PERSIST_{uuid.uuid4().hex[:8]}"
 
 
 def _write_to_sandbox(content: str, remote_path: str, env) -> bool:

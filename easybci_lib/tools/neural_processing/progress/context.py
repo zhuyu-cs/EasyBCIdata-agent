@@ -25,13 +25,6 @@ def set_active_tracker(tracker, daemon=None, stage_anchor=None) -> None:
     _STAGE_ANCHOR_CB = stage_anchor
 
 
-def clear_active_tracker() -> None:
-    global _ACTIVE_TRACKER, _ACTIVE_DAEMON, _STAGE_ANCHOR_CB
-    _ACTIVE_TRACKER = None
-    _ACTIVE_DAEMON = None
-    _STAGE_ANCHOR_CB = None
-
-
 def get_active_tracker():
     return _ACTIVE_TRACKER
 

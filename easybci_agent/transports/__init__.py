@@ -10,7 +10,6 @@ from easybci_agent.transports.types import (
     NormalizedResponse,
     ToolCall,
     Usage,
-    build_tool_call,
     map_finish_reason,
 )  # noqa: F401
 
@@ -56,9 +55,5 @@ def _discover_transports() -> None:
         pass
     try:
         import easybci_agent.transports.chat_completions  # noqa: F401
-    except ImportError:
-        pass
-    try:
-        import easybci_agent.transports.bedrock  # noqa: F401
     except ImportError:
         pass

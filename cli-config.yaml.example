@@ -574,17 +574,40 @@ web:
     # total_budget_seconds: hard wall-clock cap for one research call. On
     #   timeout, research fails open and the pipeline uses registry defaults
     #   (identical to the "web unavailable" path). This is the backstop.
-    total_budget_seconds: 60
-    # llm_timeout_seconds: per-call timeout for the research chain's auxiliary
-    #   LLM calls (query planner, per-citation extraction, synthesis). Kept
-    #   SHORT here so these don't inherit the long auxiliary.web_extract.timeout.
+    total_budget_seconds: 240
+    # llm_timeout_seconds: per-call timeout for per-citation extraction LLM
+    #   calls so they do not inherit the long auxiliary.web_extract.timeout.
     llm_timeout_seconds: 25
     # search_timeout_seconds: per-call wall-clock cap for a single Exa search
     #   or content-extract HTTP request (the exa-py SDK sets no timeout itself).
     search_timeout_seconds: 15
     # max_extract_citations: how many top-ranked citations get a per-citation
-    #   LLM extraction. Fewer = fewer blocking LLM calls = lower latency.
-    max_extract_citations: 4
+    #   LLM extraction.
+    max_extract_citations: 10
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reproducibility & Determinism
+# ─────────────────────────────────────────────────────────────────────────────
+# Controls non-model determinism across prompts, web search, research synthesis,
+# and execution artifacts. Env overrides: EASYBCI_DETERMINISTIC, EASYBCI_SEED,
+# EASYBCI_WEB_MODE, EASYBCI_WEB_SNAPSHOT.
+determinism:
+  # When true, pins LLM temperature=0.0 + seed, freezes volatile wall-clock /
+  # session-id lines in the system prompt, disables background prewarm races,
+  # and uses deterministic template queries instead of LLM query planning.
+  enabled: false
+  seed: 42
+  # Web evidence policy:
+  #   record — reuse canonical disk snapshot on hit; record on miss (default)
+  #   replay — strictly offline replay from snapshot; never hits the network
+  #   frozen — skip live web search and rely solely on local domain skills
+  #   live   — always query live providers (still deduplicated & canonicalized)
+  #   off    — disable web search/extract completely
+  web_mode: record
+  # Optional explicit snapshot JSON file or directory (empty = ~/.easybci/cache/web_snapshots).
+  web_snapshot_path: ""
+  # Minimum distinct domains agreeing before web evidence overrides a domain skill default.
+  consensus_min_domains: 2
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Gateway Streaming

@@ -35,32 +35,6 @@ def _normalize_step(failed_step: str, failed_params: Dict[str, Any]) -> tuple[st
     return op, out
 
 
-def build_negative_from_qc_fail(
-    *,
-    modality: str,
-    paradigm: str,
-    cohort_tag: str,
-    analysis_goal: str,
-    failed_step: str,
-    failed_params: Dict[str, Any],
-    failure_evidence: str,
-    fingerprint_hash: str,
-    lab_id: str = "local",
-) -> NegativeExample:
-    op, params = _normalize_step(failed_step, failed_params)
-    return NegativeExample(
-        id=_make_id("qc_fail", modality, paradigm, op or failed_step, fingerprint_hash),
-        modality=modality, paradigm=paradigm, cohort_tag=cohort_tag,
-        analysis_goal=analysis_goal,
-        failed_step=op, failed_params=params,
-        failure_mode="qc_fail",
-        failure_evidence=failure_evidence,
-        fingerprint_hash=fingerprint_hash,
-        recorded_at=_dt.datetime.utcnow().isoformat() + "Z",
-        lab_id=lab_id, severity="soft",
-    )
-
-
 def build_negative_from_user(
     *,
     modality: str,
@@ -81,32 +55,6 @@ def build_negative_from_user(
         failed_step=op, failed_params=params,
         failure_mode="user_rejected",
         failure_evidence=user_reason,
-        fingerprint_hash=fingerprint_hash,
-        recorded_at=_dt.datetime.utcnow().isoformat() + "Z",
-        lab_id=lab_id, severity="soft",
-    )
-
-
-def build_negative_from_auto_flag(
-    *,
-    modality: str,
-    paradigm: str,
-    cohort_tag: str,
-    analysis_goal: str,
-    failed_step: str,
-    failed_params: Dict[str, Any],
-    auto_flag_reason: str,
-    fingerprint_hash: str,
-    lab_id: str = "local",
-) -> NegativeExample:
-    op, params = _normalize_step(failed_step, failed_params)
-    return NegativeExample(
-        id=_make_id("auto", modality, paradigm, op or failed_step, auto_flag_reason[:32]),
-        modality=modality, paradigm=paradigm, cohort_tag=cohort_tag,
-        analysis_goal=analysis_goal,
-        failed_step=op, failed_params=params,
-        failure_mode="auto_flagged",
-        failure_evidence=auto_flag_reason,
         fingerprint_hash=fingerprint_hash,
         recorded_at=_dt.datetime.utcnow().isoformat() + "Z",
         lab_id=lab_id, severity="soft",

@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from easybci_lib.resource_budget import blas_lock_source as _blas_lock_source
-from easybci_lib.tools.neural_processing._seed import EASYBCI_SEED
 from easybci_lib.tools.neural_processing.export.layout_spec import work_dir_of as _work_dir_of
 from easybci_lib.tools.neural_processing.output.format_policy import is_invasive
 from easybci_lib.tools.neural_processing.io import raw_input as _raw_input
@@ -189,6 +188,25 @@ def inserted_step_reason(step: Any, *, analysis_goal: Optional[str]) -> str:
     return _tr("plan.inserted.other", goal=goal)
 
 
+_ROUTED_PHYSIO_TOKENS = frozenset({"eog", "emg", "ecg", "ekg", "resp", "spo2", "pleth"})
+
+
+def _has_routed_physio_step(steps: List[Any]) -> bool:
+    """True when any step explicitly routes processing to a physiological channel type.
+
+    Signals that EOG / EMG / ECG / respiratory channels are intentional primary
+    signals (e.g. multi-channel sleep / multimodal recordings) and must not be
+    auto-stripped by ``drop_nondata_channels:data_only``.
+    """
+    for s in steps:
+        if _step_op(s) != "bandpass":
+            continue
+        parts = [p.strip().lower() for p in _step_param(s).split(",") if p.strip()]
+        if len(parts) >= 3 and parts[2] in _ROUTED_PHYSIO_TOKENS:
+            return True
+    return False
+
+
 def _goal_clean_output(
     steps: List[Any],
     *,
@@ -280,6 +298,14 @@ def _goal_clean_output(
 
     # --- Injection 2: drop_nondata_channels:data_only -----------------------
     if not triggers_data_only:
+        return out
+
+    # Preserve physiological channels when the pipeline explicitly routes
+    # filtering to EOG/EMG/ECG/Resp (markers_only strips pure triggers only).
+    if _has_routed_physio_step(out):
+        has_cleanup = any(_step_op(s) == _CLEANUP_OP for s in out)
+        if not has_cleanup:
+            out.insert(0, "drop_nondata_channels:markers_only")
         return out
 
     if not out:
@@ -455,7 +481,8 @@ def _apply_chunked_filter_inplace(data, sfreq, kind, params, budget_mb=None,
             return data
         b, a = iirnotch(freq / ny, Q=30.0)
         sos = tf2sos(b, a)
-        lo_cutoff_hz = max(freq * 0.5, 1.0)
+        # Decay rate of a Q-factor IIR notch is governed by its -3 dB bandwidth (freq / Q).
+        lo_cutoff_hz = max(freq / 30.0, 0.25)
     elif kind == "bandpass":
         lo = params.get("lo"); hi = params.get("hi")
         if lo is not None and hi is not None:
@@ -516,11 +543,11 @@ def _apply_chunked_filter_inplace(data, sfreq, kind, params, budget_mb=None,
             except (TypeError, ValueError):
                 overlap_sec = None
         if overlap_sec is None:
-            # Auto: 6 e-folds of the slowest transient (~ 6 / fc seconds) so
-            # chunked sosfiltfilt stays numerically equivalent (< 1e-5 * std)
-            # across arbitrary chunk sizes without excessive memory overhead.
+            # Auto: ~8 / fc seconds (> 19 nepers for 4th-order Butterworth poles)
+            # so chunked sosfiltfilt stays numerically equivalent (< 1e-5 * std)
+            # even when raw DC/drift amplitude exceeds post-filter AC std by >50x.
             if lo_cutoff_hz and lo_cutoff_hz > 0:
-                overlap_sec = max(2.0, min(24.0, 6.0 / lo_cutoff_hz))
+                overlap_sec = max(2.0, min(32.0, 8.0 / lo_cutoff_hz))
             else:
                 overlap_sec = 2.0
     overlap = max(1, int(sfreq * overlap_sec))
@@ -1612,6 +1639,8 @@ _OPS = {{
     "reref_channels": op_reref_channels,
     "mastoid_reference": op_mastoid_reference,
     "laplacian_ref": op_laplacian_ref,
+    "common_median_ref": op_common_median_ref,
+    "unit_qc": op_unit_qc,
     "maxwell_filter": op_maxwell_filter,
     "ctf_grad_comp": op_ctf_grad_comp,
     "optical_density": op_optical_density,
@@ -1710,6 +1739,8 @@ def _load_inputs(work_dir, argv):
     to the timestamp parsed from the stem.
     """
     routing = work_dir / "middle_process" / "inputs_routing.json"
+    if not routing.is_file():
+        routing = Path(__file__).resolve().parent / "inputs_routing.json"
     if routing.is_file():
         try:
             data = json.loads(routing.read_text(encoding="utf-8"))
@@ -2527,9 +2558,11 @@ def _format_inspection_hints(report) -> str:
 _NWB_HELPERS_BLOCK = '''
 # --- NWB output helpers (inlined; mirrors easybci_lib/.../nwb_writer.py) ---
 try:
+    from hdmf.backends.hdf5.h5_utils import H5DataIO as _H5DataIO_nwb
     from pynwb import NWBFile, NWBHDF5IO, TimeSeries
     from pynwb.ecephys import ElectricalSeries
     from pynwb.file import Subject
+    from pynwb.misc import Units as _Units_nwb
     _PYNWB_OK = True
 except ImportError:
     _PYNWB_OK = False
@@ -2537,23 +2570,89 @@ except ImportError:
         import subprocess as _sp_nwb, sys as _sys_nwb, os as _os_nwb
         if _os_nwb.environ.get("EASYBCI_DISABLE_LAZY_INSTALLS") != "1":
             _sp_nwb.check_call([_sys_nwb.executable, "-m", "pip", "install", "pynwb==3.1.3", "hdmf==4.3.1"])
+            from hdmf.backends.hdf5.h5_utils import H5DataIO as _H5DataIO_nwb
             from pynwb import NWBFile, NWBHDF5IO, TimeSeries
             from pynwb.ecephys import ElectricalSeries
             from pynwb.file import Subject
+            from pynwb.misc import Units as _Units_nwb
             _PYNWB_OK = True
     except Exception:
         _PYNWB_OK = False
 
 _NWB_MODALITY_CONTAINER_MAP = {
-    "fnirs": ("nirs", "timeseries"),
-    "nirs": ("nirs", "timeseries"),
-    "optical": ("nirs", "timeseries"),
+    "fnirs": ("nirs", "timeseries", False),
+    "nirs": ("nirs", "timeseries", False),
+    "optical": ("nirs", "timeseries", False),
 }
-_NWB_DEFAULT_CONTAINER = ("ecephys", "electrical_series")
+_NWB_DEFAULT_CONTAINER = ("ecephys", "electrical_series", True)
 
 from datetime import datetime as _dt_nwb, timezone as _tz_nwb
 from collections.abc import Mapping as _Mapping_nwb
+import json as _json_nwb
+import math as _math_nwb
+import re as _re_nwb
+import sys as _sys_nwb
 import uuid as _uuid_nwb
+
+_NWB_SPECIES_ALIASES = {
+    "human": "Homo sapiens", "homo sapiens": "Homo sapiens",
+    "mouse": "Mus musculus", "mus musculus": "Mus musculus",
+    "rat": "Rattus norvegicus", "rattus norvegicus": "Rattus norvegicus",
+    "macaque": "Macaca mulatta", "monkey": "Macaca mulatta", "macaca mulatta": "Macaca mulatta",
+}
+_NWB_LATIN_RE = _re_nwb.compile(r"^[A-Z][a-z]+ [a-z]+(?: [a-z]+)?$")
+_NWB_ISO_DUR_RE = _re_nwb.compile(
+    r"^P(?=\\d|T\\d)(?:\\d+Y)?(?:\\d+M)?(?:\\d+W)?(?:\\d+D)?(?:T(?:\\d+H)?(?:\\d+M)?(?:\\d+(?:\\.\\d+)?S)?)?$"
+)
+_NWB_SEX_MAP = {"m": "M", "male": "M", "1": "M", "f": "F", "female": "F", "2": "F", "o": "O", "other": "O", "u": "U", "unknown": "U", "0": "U"}
+
+
+def _nwb_normalize_species(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or val.lower() in ("unspecified", "unknown", "n/a", "none"):
+        return None
+    if val.lower() in _NWB_SPECIES_ALIASES:
+        return _NWB_SPECIES_ALIASES[val.lower()]
+    if val.startswith("http://purl.obolibrary.org/obo/NCBITaxon_") or _NWB_LATIN_RE.match(val):
+        return val
+    return None
+
+
+def _nwb_normalize_sex(raw, info=None):
+    if raw is None and info is not None:
+        si = _nwb_info_get(info, "subject_info")
+        if isinstance(si, _Mapping_nwb):
+            raw = si.get("sex")
+        elif si is not None:
+            raw = getattr(si, "sex", None)
+    if raw is None:
+        return "U"
+    return _NWB_SEX_MAP.get(str(raw).strip().lower(), "U")
+
+
+def _nwb_normalize_age(raw):
+    if isinstance(raw, str):
+        val = raw.strip()
+        if _NWB_ISO_DUR_RE.match(val):
+            return val
+        if "/" in val:
+            lo, hi = val.split("/", 1)
+            if (lo or hi) and ((lo == "") or bool(_NWB_ISO_DUR_RE.match(lo))) and ((hi == "") or bool(_NWB_ISO_DUR_RE.match(hi))):
+                return val
+    elif isinstance(raw, (int, float)) and _math_nwb.isfinite(raw) and raw >= 0:
+        return "P{}Y".format(int(round(raw)))
+    return "P0D/"
+
+
+def _nwb_wrap_h5(arr):
+    try:
+        if getattr(arr, "size", 0) > 0:
+            return _H5DataIO_nwb(data=arr, compression="gzip", chunks=True)
+    except Exception:
+        pass
+    return arr
 
 # Conservative alias lists — first non-None/non-empty match wins. Mirror of
 # easybci_lib/tools/neural_processing/output/nwb_writer.py.
@@ -2687,48 +2786,80 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
     session_start = _nwb_coerce_session_start(meas_date)
 
     session_desc = (analysis_goal + " \\u2014 preprocessed by EasyBCIdata") if analysis_goal else "preprocessed by EasyBCIdata"
-    identifier = (str(subject_id) + "/" + out_path.stem) if subject_id else _uuid_nwb.uuid4().hex
+    _mod_norm = (modality or "").strip().lower()
+    identifier = str(_uuid_nwb.uuid5(
+        _uuid_nwb.NAMESPACE_URL,
+        "easybci://nwb/" + str(subject_id or "unknown") + "/" + out_path.stem + "/" + (_mod_norm or "neural"),
+    ))
+    _raw_sp = meta_d.get("species") if isinstance(meta_d, _Mapping_nwb) else None
+    _norm_sp = _nwb_normalize_species(_raw_sp)
+    _raw_sex = meta_d.get("sex") if isinstance(meta_d, _Mapping_nwb) else None
+    _norm_sex = _nwb_normalize_sex(_raw_sex, info)
+    _raw_age = meta_d.get("age") if isinstance(meta_d, _Mapping_nwb) else None
+    _norm_age = _nwb_normalize_age(_raw_age)
+    _subj_kw = {
+        "subject_id": str(subject_id) if subject_id else "unknown",
+        "sex": _norm_sex,
+        "age": _norm_age,
+        "description": (
+            "Subject metadata propagated from recording."
+            if _raw_age is not None or _raw_sex is not None
+            else "Subject age/sex not present in source recording; defaults follow NWB ISO-8601 / unknown conventions."
+        ),
+    }
+    if _norm_sp is not None:
+        _subj_kw["species"] = _norm_sp
     nwb = NWBFile(
         session_description=session_desc,
         identifier=identifier,
         session_start_time=session_start,
-        subject=Subject(subject_id=str(subject_id) if subject_id else "unknown", species="unspecified"),
+        experiment_description="Neural signal governance (" + (analysis_goal or "general") + ")",
+        subject=Subject(**_subj_kw),
     )
-    device = nwb.create_device(name="EasyBCIdata-recording-device")
-    eg = nwb.create_electrode_group(name="preprocessed-group", description="EasyBCIdata preprocessing channels.", location="unspecified", device=device)
-    nwb.add_electrode_column(name="channel_name", description="MNE channel name.")
-    nwb.add_electrode_column(name="channel_type", description="MNE channel type.")
-    _pos_map = {}
-    if info is not None:
-        for _chd in (_nwb_info_get(info, "chs") or []):
-            try:
-                _loc = _chd["loc"][:3]
-                _xyz = (float(_loc[0]), float(_loc[1]), float(_loc[2]))
-                if all(np.isfinite(_c) for _c in _xyz) and any(_c != 0.0 for _c in _xyz):
-                    _pos_map[str(_chd["ch_name"])] = _xyz
-            except Exception:
-                continue
+    device = nwb.create_device(
+        name="EasyBCIdata-recording-device",
+        description="Recording device metadata carried through EasyBCIdata preprocessing.",
+    )
     _filt_desc = ", ".join(str(_s) for _s in (steps or [])) or "preprocessed"
-    for _name, _ctype in zip(ch_names, ch_types):
-        _el_kw = {"location": "unspecified", "group": eg, "channel_name": str(_name),
-                  "channel_type": str(_ctype), "filtering": _filt_desc}
-        if str(_name) in _pos_map:
-            _el_kw["x"], _el_kw["y"], _el_kw["z"] = _pos_map[str(_name)]
-        nwb.add_electrode(**_el_kw)
-    region = nwb.create_electrode_table_region(region=list(range(n_ch)), description="All preprocessed channels")
-    _mod_norm = (modality or "").strip().lower()
-    _proc_name, _container_kind = _NWB_MODALITY_CONTAINER_MAP.get(_mod_norm, _NWB_DEFAULT_CONTAINER)
+    _proc_name, _container_kind, _needs_electrodes = _NWB_MODALITY_CONTAINER_MAP.get(_mod_norm, _NWB_DEFAULT_CONTAINER)
+    region = None
+    if _needs_electrodes:
+        eg = nwb.create_electrode_group(name="preprocessed-group", description="EasyBCIdata preprocessing channels.", location="unspecified", device=device)
+        nwb.add_electrode_column(name="channel_name", description="MNE channel name.")
+        nwb.add_electrode_column(name="channel_type", description="MNE channel type.")
+        _pos_map = {}
+        if info is not None:
+            for _chd in (_nwb_info_get(info, "chs") or []):
+                try:
+                    _loc = _chd["loc"][:3]
+                    _xyz = (float(_loc[0]), float(_loc[1]), float(_loc[2]))
+                    if all(np.isfinite(_c) for _c in _xyz) and any(_c != 0.0 for _c in _xyz):
+                        _pos_map[str(_chd["ch_name"])] = _xyz
+                except Exception:
+                    continue
+        _has_any_pos = bool(_pos_map)
+        for _name, _ctype in zip(ch_names, ch_types):
+            _el_kw = {"location": "unspecified", "group": eg, "channel_name": str(_name),
+                      "channel_type": str(_ctype), "filtering": _filt_desc}
+            if _has_any_pos:
+                if str(_name) in _pos_map:
+                    _el_kw["x"], _el_kw["y"], _el_kw["z"] = _pos_map[str(_name)]
+                else:
+                    _el_kw["x"], _el_kw["y"], _el_kw["z"] = (float("nan"), float("nan"), float("nan"))
+            nwb.add_electrode(**_el_kw)
+        region = nwb.create_electrode_table_region(region=list(range(n_ch)), description="All preprocessed channels")
     _proc_mod = nwb.create_processing_module(
         name=_proc_name,
         description="Preprocessed continuous " + (_mod_norm or "neural") + " signal",
     )
     if _container_kind == "timeseries":
         _unit_str = (meta_d.get("data_unit") if isinstance(meta_d, _Mapping_nwb) else None) or "a.u."
-        _ts_obj = TimeSeries(name="preprocessed", data=data_arr.T, unit=str(_unit_str), rate=sfreq,
-                             starting_time=0.0, description="Continuous post-pipeline signal")
+        _ts_obj = TimeSeries(name="preprocessed", data=_nwb_wrap_h5(data_arr.T), unit=str(_unit_str), rate=sfreq,
+                             starting_time=0.0, description="Continuous post-pipeline optical signal",
+                             comments=_json_nwb.dumps({"ch_names": ch_names, "ch_types": ch_types}, ensure_ascii=False))
         _proc_mod.add(_ts_obj)
     else:
-        es = ElectricalSeries(name="preprocessed", data=data_arr.T, electrodes=region, rate=sfreq,
+        es = ElectricalSeries(name="preprocessed", data=_nwb_wrap_h5(data_arr.T), electrodes=region, rate=sfreq,
                               starting_time=0.0, filtering=_filt_desc,
                               description="Continuous post-pipeline signal")
         _proc_mod.add(es)
@@ -2779,23 +2910,23 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
                         reason="bad_segment", trial_index=-1)
             if _trials:
                 nwb.add_scratch(
-                    json.dumps(_trials, ensure_ascii=False, default=str),
+                    _json_nwb.dumps(_trials, ensure_ascii=False, default=str),
                     name="easybci_trials",
                     description="EasyBCIdata trial decision (JSON): epoch window, kept/rejected trials, rejection report",
                 )
         except Exception as _tr_exc:
-            print("[nwb] WARNING: trial table not written: {}".format(_tr_exc), file=sys.stderr)
+            print("[nwb] WARNING: trial table not written: {}".format(_tr_exc), file=_sys_nwb.stderr)
     _rank_d = meta_d.get("easybci_data_rank") if isinstance(meta_d, _Mapping_nwb) else None
     if _rank_d:
         try:
             nwb.add_scratch(
-                json.dumps(_rank_d, ensure_ascii=False, default=str),
+                _json_nwb.dumps(_rank_d, ensure_ascii=False, default=str),
                 name="easybci_data_rank",
                 description="EasyBCIdata effective data rank at float32 precision (JSON); "
                             "pass rank explicitly to covariance-based methods",
             )
         except Exception as _rk_exc:
-            print("[nwb] WARNING: data rank not written: {}".format(_rk_exc), file=sys.stderr)
+            print("[nwb] WARNING: data rank not written: {}".format(_rk_exc), file=_sys_nwb.stderr)
     _unit_d = meta_d.get("data_unit") if isinstance(meta_d, _Mapping_nwb) else None
     if _unit_d:
         try:
@@ -2805,7 +2936,7 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
                 description="EasyBCIdata signal unit of the preprocessed series",
             )
         except Exception as _un_exc:
-            print("[nwb] WARNING: data unit not written: {}".format(_un_exc), file=sys.stderr)
+            print("[nwb] WARNING: data unit not written: {}".format(_un_exc), file=_sys_nwb.stderr)
     if _bad_spans_s:
         try:
             nwb.add_scratch(
@@ -2829,9 +2960,11 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
             "steps": list(steps) if steps else [],
             "dropped_channels": list(meta_d.get("dropped_channels", []))
                 if isinstance(meta_d, _Mapping_nwb) else [],
+            "channel_names": list(ch_names),
+            "channel_types": list(ch_types),
         }
         nwb.add_scratch(
-            json.dumps(_prov, ensure_ascii=False),
+            _json_nwb.dumps(_prov, ensure_ascii=False),
             name="easybci_provenance",
             description="EasyBCIdata preprocessing provenance (JSON): analysis_goal, modality, ordered steps, dropped_channels",
         )
@@ -2839,8 +2972,27 @@ def _save_nwb_inline(*, data_dict, subject_id, out_path,
         pass
     spike_times = data_dict.get("spike_times") if isinstance(data_dict, _Mapping_nwb) else None
     if _mod_l in ("spike", "spikes", "unit", "units") and spike_times:
+        if sfreq > 0 and nwb.units is None:
+            nwb.units = _Units_nwb(name="units", description="Spike-sorted units", resolution=1.0 / sfreq)
+        _uqc_rows = ((meta_d.get("unit_qc") or {}).get("units")
+                     if isinstance(meta_d, _Mapping_nwb) and isinstance(meta_d.get("unit_qc"), _Mapping_nwb)
+                     else None)
+        _has_uqc = isinstance(_uqc_rows, list) and len(_uqc_rows) == len(spike_times)
+        if _has_uqc:
+            nwb.add_unit_column(name="isi_violation_rate", description="Fraction of inter-spike intervals below refractory period.")
+            nwb.add_unit_column(name="presence_ratio", description="Fraction of time bins containing at least one spike.")
+            nwb.add_unit_column(name="amplitude_cutoff", description="Estimated fraction of spikes missed below amplitude threshold (-1 if unavailable).")
+            nwb.add_unit_column(name="qc_label", description="Unit quality classification (good / noise).")
         for _i, _st in enumerate(spike_times):
-            nwb.add_unit(spike_times=list(_st), id=_i)
+            _ukw = {"spike_times": list(_st), "id": _i}
+            if _has_uqc:
+                _row = _uqc_rows[_i] if isinstance(_uqc_rows[_i], _Mapping_nwb) else {}
+                _ukw["isi_violation_rate"] = float(_row.get("isi_violation_rate", float("nan")))
+                _ukw["presence_ratio"] = float(_row.get("presence_ratio", float("nan")))
+                _ac = _row.get("amplitude_cutoff")
+                _ukw["amplitude_cutoff"] = float(_ac) if _ac is not None else -1.0
+                _ukw["qc_label"] = str(_row.get("qc_label", "good"))
+            nwb.add_unit(**_ukw)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with NWBHDF5IO(str(out_path), "w") as io:
         io.write(nwb)
@@ -3562,6 +3714,8 @@ def _load_inputs(work_dir, argv):
     that contains a matching ``_preprocessed.nwb``.
     """
     routing = work_dir / "middle_process" / "inputs_routing.json"
+    if not routing.is_file():
+        routing = Path(__file__).resolve().parent / "inputs_routing.json"
     if routing.is_file():
         try:
             data = json.loads(routing.read_text(encoding="utf-8"))
@@ -4198,6 +4352,8 @@ def _vis_one(work_dir, inp):
 
 def _load_inputs(work_dir, argv):
     routing = work_dir / "middle_process" / "inputs_routing.json"
+    if not routing.is_file():
+        routing = Path(__file__).resolve().parent / "inputs_routing.json"
     if routing.is_file():
         try:
             data = json.loads(routing.read_text(encoding="utf-8"))
@@ -4458,11 +4614,17 @@ def _plot_timeseries_before_after(raw_d, proc_d, out_path, *, n_ch_cap=8, secs=2
 
     panel_h = max(3.0, n_ch * 0.35)
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, panel_h * 2 + 1.5))
+    raw_ch_names = list(raw_d.get("channels") or channels or [])
+    proc_ch_names = list(proc_d.get("channels") or channels or [])
     for i in range(n_ch):
         ax1.plot(t_b, centered_b[i] + i * scale_b, color="#3b82f6",
                  linewidth=0.4, alpha=0.85)
         ax2.plot(t_a, centered_a[i] + i * scale_a, color="#000000",
                  linewidth=0.4, alpha=0.85)
+    ax1.set_yticks([i * scale_b for i in range(n_ch)])
+    ax1.set_yticklabels([str(raw_ch_names[i]) if i < len(raw_ch_names) else "ch{{}}".format(i) for i in range(n_ch)], fontsize=8)
+    ax2.set_yticks([i * scale_a for i in range(n_ch)])
+    ax2.set_yticklabels([str(proc_ch_names[i]) if i < len(proc_ch_names) else "ch{{}}".format(i) for i in range(n_ch)], fontsize=8)
     ax1.set_title("BEFORE preprocessing (raw)", fontweight="bold", color="#1e40af")
     ax1.set_ylabel("Channels")
     ax1.set_xlim(0, secs)
@@ -4578,6 +4740,8 @@ def _vis_one(work_dir, inp):
 
 def _load_inputs(work_dir, argv):
     routing = work_dir / "middle_process" / "inputs_routing.json"
+    if not routing.is_file():
+        routing = Path(__file__).resolve().parent / "inputs_routing.json"
     if routing.is_file():
         try:
             data = json.loads(routing.read_text(encoding="utf-8"))
@@ -4961,7 +5125,13 @@ def _remap_events_after_reject(events, rejected_intervals, fs):
 
 def _routing_path(work_dir):
     env = _os.environ.get("EASYBCI_ROUTING_PATH")
-    return Path(env) if env else work_dir / "middle_process" / "inputs_routing.json"
+    if env:
+        return Path(env)
+    mp_r = work_dir / "middle_process" / "inputs_routing.json"
+    if mp_r.is_file():
+        return mp_r
+    local_r = Path(__file__).resolve().parent / "inputs_routing.json"
+    return local_r if local_r.is_file() else mp_r
 
 
 def _ai_ready_root(work_dir):
@@ -5479,6 +5649,8 @@ def main():
 
     code_dir = Path(__file__).resolve().parent
     routing = Path(work_dir) / "middle_process" / "inputs_routing.json"
+    if not routing.is_file():
+        routing = code_dir / "inputs_routing.json"
     multi = routing.is_file() and raw is None
 
     for stage, script_name in zip(STAGES, SCRIPTS):
@@ -5936,21 +6108,6 @@ segmentation:
 """
 
 
-def generate_visualize_script() -> str:
-    """REMOVED — superseded by generate_vis_script (vis.py refactor).
-
-    This function previously emitted a before/after visualize.py that was
-    never written to disk (no caller in repo_builder or _handle_generate_code).
-    Kept as a stub raising NotImplementedError so any latent external caller
-    surfaces immediately instead of getting empty figures.
-    """
-    raise NotImplementedError(
-        "generate_visualize_script was removed; use generate_vis_script "
-        "(emits code/vis.py with the 4-figure continuous template or the "
-        "single-figure spike template)."
-    )
-
-
 def generate_requirements() -> str:
     """Generate requirements.txt with pinned versions."""
     return """# Auto-generated by EasyBCIdata
@@ -5961,258 +6118,3 @@ scikit-learn>=1.3
 matplotlib>=3.7
 pyyaml>=6.0
 """
-
-
-def _classify_steps(steps: List[str]) -> tuple:
-    """Classify steps into MNE-chainable vs numpy-only operations.
-
-    Returns (mne_steps, numpy_before, numpy_after).
-    MNE steps are chained on a single Raw object.
-    numpy_before runs before MNE (fill_nan).
-    numpy_after runs after MNE (scale, clip).
-    """
-    mne_ops = {"notch", "bandpass", "hilbert", "resample", "bipolar_ref", "drop_bads", "pick_channels"}
-    numpy_before_ops = {"fill_nan"}
-    numpy_after_ops = {"scale", "clip"}
-
-    mne_steps = []
-    numpy_before = []
-    numpy_after = []
-
-    for step_str in steps:
-        step_name = step_str.split(":", 1)[0].strip()
-        if step_name in mne_ops:
-            mne_steps.append(step_str)
-        elif step_name in numpy_before_ops:
-            numpy_before.append(step_str)
-        elif step_name in numpy_after_ops:
-            numpy_after.append(step_str)
-        else:
-            numpy_after.append(step_str)
-
-    return mne_steps, numpy_before, numpy_after
-
-
-def _generate_mne_chain_step(step_name: str, param: str, modality: str) -> List[str]:
-    """Generate a single MNE operation line (chained on existing Raw object)."""
-    if step_name == "notch":
-        freq_list = [f.strip() for f in (param or "50").split(",")]
-        if len(freq_list) == 1:
-            return [f"raw.notch_filter({freq_list[0]}.0, verbose=False)"]
-        freqs_str = ", ".join(f"{f}.0" for f in freq_list)
-        return [f"raw.notch_filter([{freqs_str}], verbose=False)"]
-
-    elif step_name == "bandpass":
-        parts = param.split(",")
-        l_freq = parts[0] if parts[0] else "None"
-        h_freq = parts[1] if len(parts) > 1 and parts[1] else "None"
-        return [f"raw.filter(l_freq={l_freq}, h_freq={h_freq}, verbose=False)"]
-
-    elif step_name == "hilbert":
-        return ["raw.apply_hilbert(envelope=True)"]
-
-    elif step_name == "resample":
-        target = param or "256"
-        return [f"raw.resample({target}.0, verbose=False)"]
-
-    elif step_name == "bipolar_ref":
-        return [
-            "anodes = list(raw.ch_names[:-1])",
-            "cathodes = list(raw.ch_names[1:])",
-            "raw = mne.set_bipolar_reference(raw, anodes, cathodes, verbose=False)",
-        ]
-
-    elif step_name == "drop_bads":
-        if param:
-            bads = [f'"{ch.strip()}"' for ch in param.split(",")]
-            bads_str = ", ".join(bads)
-            return [f"raw.drop_channels([{bads_str}])"]
-        return []
-
-    elif step_name == "pick_channels":
-        if param:
-            names = [f'"{ch.strip()}"' for ch in param.split(",")]
-            names_str = ", ".join(names)
-            return [f"raw.pick_channels([{names_str}])"]
-        return []
-
-    return [f"# Unknown MNE step: {step_name}"]
-
-
-def _generate_numpy_step(step_name: str, param: str) -> List[str]:
-    """Generate numpy-only preprocessing step code."""
-    if step_name == "scale":
-        if param == "robust":
-            return [
-                "from sklearn.preprocessing import RobustScaler",
-                "scaler = RobustScaler()",
-                "data = scaler.fit_transform(data.T).T.astype(np.float32)",
-            ]
-        elif param == "standard":
-            return [
-                "from sklearn.preprocessing import StandardScaler",
-                "scaler = StandardScaler()",
-                "data = scaler.fit_transform(data.T).T.astype(np.float32)",
-            ]
-        else:
-            return [f"data = data * {param}"]
-
-    elif step_name == "clip":
-        return [f"data = np.clip(data, -{param}, {param})"]
-
-    elif step_name == "fill_nan":
-        val = param or "0"
-        return [f"data = np.nan_to_num(data, nan={val}, posinf={val}, neginf={val})"]
-
-    return [f"# Unknown numpy step: {step_name}:{param}"]
-
-
-def _generate_step_code(step_name: str, param: str, modality: str) -> List[str]:
-    """Generate Python code lines for a single preprocessing step (legacy fallback)."""
-    generators = {
-        "notch": _gen_notch,
-        "bandpass": _gen_bandpass,
-        "hilbert": _gen_hilbert,
-        "resample": _gen_resample,
-        "scale": _gen_scale,
-        "clip": _gen_clip,
-        "fill_nan": _gen_fill_nan,
-        "bipolar_ref": _gen_bipolar_ref,
-        "drop_bads": _gen_drop_bads,
-        "pick_channels": _gen_pick_channels,
-    }
-    gen = generators.get(step_name)
-    if gen:
-        return gen(param, modality)
-    return [f"# Unknown step: {step_name}:{param}"]
-
-
-def _gen_notch(param: str, modality: str) -> List[str]:
-    freqs = param or "50"
-    freq_list = [f.strip() for f in freqs.split(",")]
-    if len(freq_list) == 1:
-        return [
-            f"info = mne.create_info(len(channels), sfreq, ch_types='{modality}')",
-            "raw = mne.io.RawArray(data, info, verbose=False)",
-            f"raw.notch_filter({freq_list[0]}.0, verbose=False)",
-            "data = raw.get_data().astype(np.float32)",
-        ]
-    freqs_str = ", ".join(f"{f}.0" for f in freq_list)
-    return [
-        f"info = mne.create_info(len(channels), sfreq, ch_types='{modality}')",
-        "raw = mne.io.RawArray(data, info, verbose=False)",
-        f"raw.notch_filter([{freqs_str}], verbose=False)",
-        "data = raw.get_data().astype(np.float32)",
-    ]
-
-
-def _gen_bandpass(param: str, modality: str) -> List[str]:
-    parts = param.split(",")
-    l_freq = parts[0] if parts[0] else "None"
-    h_freq = parts[1] if len(parts) > 1 and parts[1] else "None"
-    return [
-        f"info = mne.create_info(len(channels), sfreq, ch_types='{modality}')",
-        "raw = mne.io.RawArray(data, info, verbose=False)",
-        f"raw.filter(l_freq={l_freq}, h_freq={h_freq}, verbose=False)",
-        "data = raw.get_data().astype(np.float32)",
-    ]
-
-
-def _gen_hilbert(param: str, modality: str) -> List[str]:
-    return [
-        f"info = mne.create_info(len(channels), sfreq, ch_types='{modality}')",
-        "raw = mne.io.RawArray(data, info, verbose=False)",
-        "raw.apply_hilbert(envelope=True)",
-        "data = raw.get_data().astype(np.float32)",
-    ]
-
-
-def _gen_resample(param: str, modality: str) -> List[str]:
-    target = param or "256"
-    return [
-        f"info = mne.create_info(len(channels), sfreq, ch_types='{modality}')",
-        "raw = mne.io.RawArray(data, info, verbose=False)",
-        f"raw.resample({target}.0, verbose=False)",
-        "data = raw.get_data().astype(np.float32)",
-        f"sfreq = {target}.0",
-    ]
-
-
-def _gen_scale(param: str, modality: str) -> List[str]:
-    if param == "robust":
-        return [
-            "from sklearn.preprocessing import RobustScaler",
-            "scaler = RobustScaler()",
-            "data = scaler.fit_transform(data.T).T.astype(np.float32)",
-        ]
-    elif param == "standard":
-        return [
-            "from sklearn.preprocessing import StandardScaler",
-            "scaler = StandardScaler()",
-            "data = scaler.fit_transform(data.T).T.astype(np.float32)",
-        ]
-    else:
-        return [f"data = data * {param}"]
-
-
-def _gen_clip(param: str, modality: str) -> List[str]:
-    return [f"data = np.clip(data, -{param}, {param})"]
-
-
-def _gen_fill_nan(param: str, modality: str) -> List[str]:
-    val = param or "0"
-    return [f"data = np.nan_to_num(data, nan={val}, posinf={val}, neginf={val})"]
-
-
-def _gen_bipolar_ref(param: str, modality: str) -> List[str]:
-    return [
-        f"info = mne.create_info(channels, sfreq, ch_types='seeg')",
-        "raw = mne.io.RawArray(data, info, verbose=False)",
-        "# Auto-derive bipolar pairs from neighboring contacts",
-        "anodes = channels[:-1]",
-        "cathodes = channels[1:]",
-        "raw = mne.set_bipolar_reference(raw, anodes, cathodes, verbose=False)",
-        "data = raw.get_data().astype(np.float32)",
-        "channels = list(raw.ch_names)",
-    ]
-
-
-def _gen_drop_bads(param: str, modality: str) -> List[str]:
-    if param:
-        bads = [f'"{ch.strip()}"' for ch in param.split(",")]
-        bads_str = ", ".join(bads)
-        return [
-            f"bad_channels = [{bads_str}]",
-            "keep_idx = [i for i, ch in enumerate(channels) if ch not in bad_channels]",
-            "data = data[keep_idx]",
-            "channels = [channels[i] for i in keep_idx]",
-        ]
-    # No explicit list → reproduce the runtime variance-outlier auto-detection
-    # (mirrors DataProfile._analyze_channels) so the standalone script drops the
-    # same channels the pipeline did, instead of emitting a no-op comment.
-    return [
-        "# Auto-detect bad channels by variance outliers (flat / extreme).",
-        "_stds = data.std(axis=1)",
-        "_median_std = float(np.median(_stds))",
-        "if _median_std > 0:",
-        "    _bad_mask = (_stds < _median_std * 0.01) | (_stds > _median_std * 5) | (_stds < _median_std * 0.1)",
-        "else:",
-        "    _bad_mask = np.ones(data.shape[0], dtype=bool)",
-        "bad_channels = [channels[i] for i in np.where(_bad_mask)[0]]",
-        "keep_idx = [i for i, ch in enumerate(channels) if ch not in bad_channels]",
-        "data = data[keep_idx]",
-        "channels = [channels[i] for i in keep_idx]",
-    ]
-
-
-def _gen_pick_channels(param: str, modality: str) -> List[str]:
-    if not param:
-        return ["# No channel selection specified"]
-    names = [f'"{ch.strip()}"' for ch in param.split(",")]
-    names_str = ", ".join(names)
-    return [
-        f"pick_names = [{names_str}]",
-        "pick_idx = [i for i, ch in enumerate(channels) if ch in pick_names]",
-        "data = data[pick_idx]",
-        "channels = [channels[i] for i in pick_idx]",
-    ]

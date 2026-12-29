@@ -10,7 +10,6 @@ without polluting the shared type.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,11 +36,6 @@ class ToolCall:
     arguments: str  # JSON string
     provider_data: dict[str, Any] | None = field(default=None, repr=False)
 
-    # ── Backward compatibility ──────────────────────────────────
-    # The agent loop reads tc.function.name / tc.function.arguments
-    # throughout run_agent.py (45+ sites).  These properties let
-    # NormalizedResponse pass through without the _nr_to_assistant_message
-    # shim, while keeping ToolCall's canonical fields flat.
     @property
     def type(self) -> str:
         return "function"
@@ -108,9 +102,6 @@ class NormalizedResponse:
     usage: Usage | None = None
     provider_data: dict[str, Any] | None = field(default=None, repr=False)
 
-    # ── Backward compatibility ──────────────────────────────────
-    # The shim _nr_to_assistant_message() mapped these from provider_data.
-    # These properties let NormalizedResponse pass through directly.
     @property
     def reasoning_content(self) -> str | None:
         pd = self.provider_data or {}
@@ -125,21 +116,6 @@ class NormalizedResponse:
 # ---------------------------------------------------------------------------
 # Factory helpers
 # ---------------------------------------------------------------------------
-
-
-def build_tool_call(
-    id: str | None,
-    name: str,
-    arguments: Any,
-    **provider_fields: Any,
-) -> ToolCall:
-    """Build a ``ToolCall``, auto-serialising *arguments* if it's a dict.
-
-    Any extra keyword arguments are collected into ``provider_data``.
-    """
-    args_str = json.dumps(arguments) if isinstance(arguments, dict) else str(arguments)
-    pd = dict(provider_fields) if provider_fields else None
-    return ToolCall(id=id, name=name, arguments=args_str, provider_data=pd)
 
 
 def map_finish_reason(reason: str | None, mapping: dict[str, str]) -> str:

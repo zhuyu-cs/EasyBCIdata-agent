@@ -10,7 +10,6 @@ heavy Segment/EventStore class hierarchy — just return numpy arrays.
 """
 
 import logging
-import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np

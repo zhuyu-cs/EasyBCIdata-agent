@@ -441,10 +441,6 @@ def _supports_media_in_tool_results(provider: str, model: str) -> bool:
     if not p:
         return False
 
-    # Aggregators that route to multiple vendors — assume support since
-    # users on these aggregators are typically using vision-capable
-    # frontier models. Falling back to text would be a regression for
-    # them.
     _AGGREGATORS = {
         "openrouter", "vertex", "bedrock", "anthropic-vertex",
         "google-vertex",
@@ -922,7 +918,6 @@ def check_vision_requirements() -> bool:
         return client is not None
     except Exception:
         return False
-
 
 
 if __name__ == "__main__":
